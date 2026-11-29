@@ -2207,9 +2207,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Profile plans available in the phase model (not all phases are implemented):", result.stdout)
     self.assertIn("readiness: setup -> preflight", result.stdout)
     self.assertIn("qualification: setup -> preflight", result.stdout)
-    for command in ("publish", "deploy", "configure", "integration-test", "verify", "teardown"):
+    for command in ("deploy", "configure", "integration-test", "verify", "teardown"):
       with self.subTest(command=command):
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
+    self.assertIn("publish             transfer the two exact run-intent-pinned images", result.stdout)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):
@@ -2505,7 +2506,7 @@ raise SystemExit(int(os.environ.get("MAVEN_BUILD_EXIT", "0")))
     original = (self.run_directory(run_id) / "manifest.json").read_bytes()
     self.rejection(2, "invalid phase order; next phase is build", "test", *dev)
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "b" * 64)
-    self.rejection(2, "phase is not supported by run profile", "publish", *dev, *auth)
+    self.rejection(2, "publish requires a readiness or qualification run", "publish", *dev, *auth)
     self.rejection(3, "provider build or image readback failed", "build", *dev)
     self.rejection(3, "provider build or image readback failed", "build", *dev)
     self.assertEqual(original, (self.run_directory(run_id) / "manifest.json").read_bytes())
@@ -3413,6 +3414,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
         self.rejection(2, f"{command} requires an approval reference and 64-character SHA-256",
                        *args, "--allow-live")
         authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
+                      else "publish requires --config" if command == "publish"
                       else "invalid phase order; next phase is preflight")
         self.rejection(2, authorized, *args, "--allow-live", "--approval-ref", "audit-ref",
                        "--approval-sha256", "a" * 64)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from hashlib import sha256
@@ -12,6 +13,7 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -51,7 +53,7 @@ PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
-  "publish": "deferred/unavailable: remote image transfer is not supported by this candidate",
+  "publish": "transfer the two exact run-intent-pinned images to unique target refs over Tailscale SSH; deployment and Registry promotion remain separate",
   "deploy": "deferred/unavailable: remote services are not started by this candidate",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
@@ -459,7 +461,7 @@ def checked_run(args) -> tuple[dict, dict | None]:
     raise Rejected("run profile does not match")
   config = None
   if args.config is not None:
-    if getattr(args, "command", None) == "full":
+    if getattr(args, "command", None) in ("full", "publish"):
       config, config_raw = load_config_source(args.config, state["profile"])
       config_digest = sha256(config_raw).hexdigest()
     else:
@@ -468,6 +470,161 @@ def checked_run(args) -> tuple[dict, dict | None]:
     if config_digest != state["config_sha256"]:
       raise Rejected("run configuration readback conflict")
   return state, config
+
+
+def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
+  """Validate the same-run seal and target before any publish side effect."""
+  if state["profile"] not in LIVE_PROFILES:
+    raise Rejected("publish requires a readiness or qualification run")
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      raw = read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600)
+      source_raw = read_regular("source-manifest.json", dir_fd=directory,
+                                max_bytes=SOURCE_MANIFEST_MAX_RAW, expected_mode=0o600)
+    intent = parse_json(raw)
+    source = parse_json(source_raw)
+    if type(intent) is not dict or type(source) is not dict:
+      raise ValueError
+    bindings = {field: intent[field] for field in (
+        "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer",
+        "target", "operations", "case_ids", "assigned_operators", "window")}
+    validate_persisted_full_intent(state, bindings)
+    marker_expected = canonical_json({"version": 1, "run_id": state["run_id"],
+        "intent_sha256": sha256(raw).hexdigest(),
+        "source_manifest_sha256": sha256(source_raw).hexdigest()})
+    with open_directory(RESERVATIONS) as reservations:
+      marker = read_regular(f"{state['run_id']}.full-sealed", dir_fd=reservations,
+                            expected_mode=0o600)
+    target_record = intent["target"]
+    username, host = target_record["os_account"], target_record["dns_name"]
+    if (marker != marker_expected
+        or intent["run_id"] != state["run_id"]
+        or intent["status"] != "verified" or intent["scope"] != "local-only"
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", username) is None
+        or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host) is None):
+      raise ValueError
+    remote = config.get("remote", {})
+    if (type(remote) is not dict
+        or ("target_dns_name" in remote and remote["target_dns_name"] != host)
+        or ("target_user" in remote and remote["target_user"] != username)):
+      raise ValueError
+    return intent, f"{username}@{host}"
+  except Rejected:
+    raise
+  except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    raise Rejected("run-intent readback conflict") from None
+
+
+PUBLISH_REMOTE_HELPER = """import json, subprocess, sys
+image_id, ref = sys.argv[1:3]
+def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+def inspect(ref):
+  exists = run([\"podman\", \"image\", \"exists\", ref])
+  if exists.returncode == 1: return None
+  if exists.returncode: raise RuntimeError()
+  result = run([\"podman\", \"image\", \"inspect\", \"--format\", \"{{.Id}}\", ref])
+  value = result.stdout.decode().strip()
+  if value == image_id.removeprefix(\"sha256:\"): value = \"sha256:\" + value
+  if result.returncode or value != image_id: raise RuntimeError()
+  return value
+try:
+  if inspect(ref) is not None: raise RuntimeError()
+  loaded = run([\"podman\", \"load\"])
+  if loaded.returncode or inspect(image_id) != image_id: raise RuntimeError()
+  tagged = run([\"podman\", \"tag\", image_id, ref])
+  if tagged.returncode or inspect(ref) != image_id: raise RuntimeError()
+  print(json.dumps({\"ok\": True, \"image_id\": image_id, \"target_ref\": ref}, sort_keys=True))
+except Exception:
+  print(json.dumps({\"ok\": False, \"category\": \"image_transfer_failed\"}, sort_keys=True))
+  sys.exit(2)
+"""
+
+
+def transfer_publish_image(target: str, image_id: str, target_ref: str) -> dict:
+  """Stream a pinned local image to its run-unique ref over Tailscale SSH."""
+  if (type(target) is not str or target.count("@") != 1
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target.split("@", 1)[0]) is None
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target.split("@", 1)[1]) is None
+      or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or re.fullmatch(r"decent-keycloak:publish-[0-9a-f]{32}-(?:provider|rp-fixture)", target_ref) is None):
+    raise Rejected("publish input invalid")
+  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, target_ref])
+  save = remote = None
+  try:
+    save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if save.stdout is None:
+      raise RuntimeError
+    remote = subprocess.Popen(["tailscale", "ssh", target, remote_command],
+        stdin=save.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    save.stdout.close()
+    output, _ = remote.communicate(timeout=900)
+    if remote.returncode != 0:
+      raise RuntimeError
+    save_status = save.wait(timeout=30)
+    if save_status != 0:
+      raise RuntimeError
+    response = parse_json(output.strip().splitlines()[-1])
+    if response != {"ok": True, "image_id": image_id, "target_ref": target_ref}:
+      raise RuntimeError
+    return response
+  except BaseException:
+    for process in (remote, save):
+      if process is not None and process.poll() is None:
+        process.kill()
+        try:
+          process.communicate()
+        except Exception:
+          pass
+    raise
+  finally:
+    if save is not None and save.poll() is None:
+      save.kill()
+      save.wait()
+
+
+def perform_publish(args, state: dict, config: dict | None) -> None:
+  """Record one non-retryable publication attempt and verify durable outcome."""
+  if config is None:
+    raise Rejected("publish requires --config")
+  intent, target = publish_target_and_intent(state, config)
+  images = {"provider": intent["provider_image_id"], "rp-fixture": intent["rp_fixture_image_id"]}
+  refs = {name: f"decent-keycloak:publish-{state['run_id']}-{name}" for name in images}
+  receipt = {"version": 1, "run_id": state["run_id"], "status": "started",
+      "images": {name: {"image_id": images[name], "target_ref": refs[name], "status": "not_started"}
+                 for name in images}}
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      write_exclusive(directory, "publish-attempt.json", canonical_json(receipt))
+      if read_regular("publish-attempt.json", dir_fd=directory) != canonical_json(receipt):
+        raise Rejected("publish state readback conflict")
+  except FileExistsError:
+    raise Rejected("publish attempt already recorded; outcome is not retryable") from None
+  except OSError:
+    raise Rejected("publish state storage unavailable") from None
+  outcome = "complete"
+  for name in images:
+    receipt["images"][name]["status"] = "attempted"
+    try:
+      result = transfer_publish_image(target, images[name], refs[name])
+      if result != {"ok": True, "image_id": images[name], "target_ref": refs[name]}:
+        raise RuntimeError
+      receipt["images"][name]["status"] = "verified"
+    except BaseException as error:
+      receipt["images"][name]["status"] = "outcome_unknown"
+      outcome = "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "partial"
+      break
+  receipt["status"] = outcome
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      write_exclusive(directory, "publish.json", canonical_json(receipt))
+      if read_regular("publish.json", dir_fd=directory) != canonical_json(receipt):
+        raise Rejected("publish receipt readback conflict")
+  except (OSError, FileExistsError):
+    raise Rejected("publish receipt readback conflict") from None
+  if outcome != "complete":
+    raise Rejected("publish transfer failed; outcome recorded")
+  print("publish verified; transfer receipt recorded")
 
 
 def new_run(args) -> tuple[dict, dict]:
@@ -523,6 +680,9 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
     # No deployment adapter/readback exists in this foundation. Phase history
     # cannot authorize deletion of resources after a partial remote mutation.
     raise Rejected("teardown requires exact run-owned deployment readback")
+  elif phase == "publish":
+    if profile not in LIVE_PROFILES:
+      raise Rejected("publish requires a readiness or qualification run")
   elif phase == "preflight":
     # Preflight is read-only, so it may be repeated at any lifecycle point.
     pass
@@ -1322,7 +1482,9 @@ those remote probes.
 
 Remote-mutating/resuming commands are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-They remain unavailable in this candidate. Before any such invocation, an
+Only `publish` is implemented here, and only for sealed provider/RP fixture
+images; other remote phases remain unavailable. Before any remote-mutating
+invocation, an
 operator must verify current active owner approval out of band for the exact
 artifact hashes, target, operations/cases, and windows, and supply
 `--approval-ref REF` plus `--approval-sha256 HASH` (64 hexadecimal characters)
@@ -2603,6 +2765,9 @@ def main(argv: list[str] | None = None) -> int:
       elif phase == "test":
         guard_phase(phase, state, config)
         perform_test(state, config)
+      elif phase == "publish":
+        guard_phase(phase, state, config)
+        perform_publish(args, state, config)
       else:
         attempt_phase(phase, state, config)
     return 0

@@ -89,6 +89,7 @@ class LifecycleCliTest(unittest.TestCase):
 
   def test_issue61_native_role_contract_is_in_canonical_python_suite(self):
     self.assertIn("scripts.test_issue61_native_roles", lifecycle.PYTHON_TESTS)
+    self.assertIn("scripts.test_keycloakctl_publish", lifecycle.PYTHON_TESTS)
 
   def test_python_suite_fetches_hash_locked_wheels_then_installs_offline(self):
     with mock.patch.object(lifecycle, "run", return_value=0) as run, \
