@@ -2177,14 +2177,15 @@ with patch.object(cli, 'ROOT', root), \
         "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
         "scripts.test_keycloakctl scripts.test_oidc_rp_fixture -v` — **124 tests passed** "
-        "(103 keycloakctl, 21 RP fixture); this is historical evidence for that earlier snapshot only, not this candidate.",
+        "(103 keycloakctl, 21 RP fixture); this is historical evidence for that earlier snapshot only.",
         migration_map)
     self.assertIn(
         "scripts.test_keycloakctl scripts.test_keycloakctl_publish scripts.test_oidc_rp_fixture -v` ran **151 tests and passed**",
         migration_map)
-    self.assertIn("The canonical offline run for the current candidate is retained at `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
-    self.assertIn("same source revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
-    self.assertIn("A standalone smoke of the exact provider image passed five times; the subsequent canonical run passed", migration_map)
+    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
+    self.assertIn("The canonical offline result for this evidence-corrected candidate, including its generated run ID and stage map, is recorded in the PR description.", migration_map)
+    self.assertIn("same revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
+    self.assertIn("A standalone smoke of that exact provider image passed five times; the subsequent canonical run passed", migration_map)
     self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
     self.assertIn("The local source manifest snapshots repository-relative tracked and untracked regular files and contained symlinks, recording mode and content SHA-256, while excluding generated/runtime state.",
                   migration_map)
@@ -2197,8 +2198,8 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The current candidate's canonical offline receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json` records source revision `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2`, a clean worktree with zero untracked files", migration_map)
-    self.assertIn("An earlier same-revision attempt `80b7692172e6470ea6d3d569c0d15440` failed at `image-smoke` for an unknown reason; the subsequent canonical run passed.", migration_map)
+    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The PR description records the exact-revision canonical offline receipt and stage outcomes for this evidence-corrected candidate.", migration_map)
+    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` passed all local stages (receipt `553d93f459df4712b8d60404a4f6f887.json`, cleanup `not_run`)", migration_map)
     self.assertIn("Hosted CI has not run; the broader criterion remains incomplete.", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
