@@ -552,5 +552,56 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual(2, len(calls))
 
 
+class AtomicReplaceOwnershipTest(unittest.TestCase):
+  def test_collision_preserves_competing_temp_and_destination(self):
+    with tempfile.TemporaryDirectory(prefix="publish-atomic-collision-") as tmp:
+      root = Path(tmp)
+      destination = root / "receipt.json"
+      destination.write_bytes(b"existing destination")
+      collision = root / (".receipt.json." + "a" * 32 + ".tmp")
+      collision.write_bytes(b"other writer's temp")
+      unrelated = root / ".receipt.json.unrelated.tmp"
+      unrelated.write_bytes(b"unrelated temp")
+      fd = cli.os.open(root, cli.os.O_RDONLY | getattr(cli.os, "O_DIRECTORY", 0))
+      try:
+        with patch.object(cli, "uuid4", return_value=type("FixedUUID", (), {"hex": "a" * 32})()):
+          with self.assertRaises(FileExistsError):
+            cli.replace_regular_atomic(fd, "receipt.json", b"replacement")
+      finally:
+        cli.os.close(fd)
+      self.assertEqual(b"other writer's temp", collision.read_bytes())
+      self.assertEqual(b"existing destination", destination.read_bytes())
+      self.assertEqual(b"unrelated temp", unrelated.read_bytes())
+
+  def test_interrupted_owned_temp_is_removed_without_touching_collision(self):
+    with tempfile.TemporaryDirectory(prefix="publish-atomic-interrupt-") as tmp:
+      root = Path(tmp)
+      destination = root / "receipt.json"
+      destination.write_bytes(b"existing destination")
+      collision = root / (".receipt.json." + "b" * 32 + ".tmp")
+      collision.write_bytes(b"other writer's temp")
+      owned_temp = root / (".receipt.json." + "c" * 32 + ".tmp")
+      fd = cli.os.open(root, cli.os.O_RDONLY | getattr(cli.os, "O_DIRECTORY", 0))
+      real_write = cli.os.write
+      calls = 0
+      def partial_then_fail(target_fd, data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+          return real_write(target_fd, data[:1])
+        raise OSError("simulated interrupted temp write")
+      try:
+        with patch.object(cli, "uuid4", return_value=type("FixedUUID", (), {"hex": "c" * 32})()), \
+             patch.object(cli.os, "write", side_effect=partial_then_fail):
+          with self.assertRaisesRegex(OSError, "simulated interrupted temp write"):
+            cli.replace_regular_atomic(fd, "receipt.json", b"replacement")
+      finally:
+        cli.os.close(fd)
+      self.assertEqual(b"existing destination", destination.read_bytes())
+      self.assertEqual(b"other writer's temp", collision.read_bytes())
+      self.assertFalse(owned_temp.exists())
+      self.assertEqual([collision.name], sorted(path.name for path in root.glob(".*.tmp")))
+
+
 if __name__ == "__main__":
   unittest.main()

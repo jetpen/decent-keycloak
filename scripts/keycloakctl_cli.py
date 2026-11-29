@@ -402,17 +402,34 @@ def write_exclusive(directory: int, name: str, data: bytes) -> None:
 def replace_regular_atomic(directory: int, name: str, data: bytes) -> None:
   """Durably replace a regular receipt through a private same-directory temp."""
   temporary = f".{name}.{uuid4().hex}.tmp"
+  owned = False
+  fd = None
   try:
-    write_exclusive(directory, temporary, data)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+    owned = True
+    offset = 0
+    while offset < len(data):
+      written = os.write(fd, data[offset:])
+      if written <= 0:
+        raise OSError("short write to publish state temp")
+      offset += written
+    os.fsync(fd)
+    os.close(fd)
+    fd = None
     os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    owned = False
     os.fsync(directory)
     if read_regular(name, dir_fd=directory) != data:
       raise Rejected("publish state readback conflict")
   finally:
-    try:
-      os.unlink(temporary, dir_fd=directory)
-    except FileNotFoundError:
-      pass
+    if fd is not None:
+      os.close(fd)
+    if owned:
+      try:
+        os.unlink(temporary, dir_fd=directory)
+      except FileNotFoundError:
+        pass
 
 
 def read_run(run_id: str) -> dict:
