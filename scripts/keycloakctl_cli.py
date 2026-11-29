@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import zipfile
-import xml.etree.ElementTree as ET
+from scripts import keycloakctl_local_gates
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -1499,6 +1499,7 @@ def perform_test(state: dict, config: dict | None) -> None:
   environment["PYTHONDONTWRITEBYTECODE"] = "1"
   environment["GIT_TERMINAL_PROMPT"] = "0"
   environment["MAVEN_SKIP_RC"] = "1"
+  before_surefire = keycloakctl_local_gates.surefire_report_snapshot(root=ROOT)
   java_tests_command = ["mvn", "--offline", "--batch-mode", "--no-transfer-progress", "package"]
   try:
     java_tests = subprocess.run(java_tests_command, cwd=ROOT, env=environment,
@@ -1510,7 +1511,10 @@ def perform_test(state: dict, config: dict | None) -> None:
     record_test_failure(state, "java-tests")
     raise Unavailable("offline Java test suite failed")
 
-  surefire_command = [sys.executable, "scripts/lifecycle.py", "verify-surefire"]
+  before_json = json.dumps({str(path): list(facts) for path, facts in before_surefire.items()},
+                           sort_keys=True, separators=(",", ":"))
+  surefire_command = [sys.executable, "-m", "scripts.keycloakctl_local_gates",
+                      "verify-surefire", "--before-json", before_json]
   try:
     surefire = subprocess.run(surefire_command, cwd=ROOT, env=environment,
         capture_output=True, text=True, check=False, timeout=120)
@@ -1522,7 +1526,7 @@ def perform_test(state: dict, config: dict | None) -> None:
     raise Unavailable("Surefire verification failed")
 
   try:
-    python_tests = subprocess.run([sys.executable, "scripts/lifecycle.py", "python-tests"],
+    python_tests = subprocess.run([sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-tests"],
         cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=900)
   except (OSError, subprocess.TimeoutExpired):
     record_test_failure(state, "python-tests")
@@ -1531,7 +1535,7 @@ def perform_test(state: dict, config: dict | None) -> None:
     record_test_failure(state, "python-tests")
     raise Unavailable("Python acceptance suite failed")
 
-  compile_command = [sys.executable, "scripts/lifecycle.py", "python-compile"]
+  compile_command = [sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-compile"]
   try:
     python_compile = subprocess.run(compile_command, cwd=ROOT, env=environment,
         capture_output=True, text=True, check=False, timeout=120)
@@ -1584,7 +1588,7 @@ def perform_test(state: dict, config: dict | None) -> None:
     record_test_failure(state, "rp-fixture-smoke")
     raise Unavailable("RP fixture image service CLI smoke failed")
 
-  diff_command = [sys.executable, "scripts/lifecycle.py", "diff-check"]
+  diff_command = [sys.executable, "-m", "scripts.keycloakctl_local_gates", "diff-check"]
   try:
     diff_check = subprocess.run(diff_command, cwd=ROOT, env=environment,
         capture_output=True, text=True, check=False, timeout=120)
@@ -1750,38 +1754,15 @@ def acceptance_source_provenance() -> dict:
 
 
 def surefire_report_snapshot() -> dict[Path, tuple[int, int, int]]:
-  reports = sorted((ROOT / "target/surefire-reports").glob("TEST-*.xml"))
-  return {report: (report.stat().st_mtime_ns, report.stat().st_ctime_ns, report.stat().st_size)
-          for report in reports}
+  return keycloakctl_local_gates.surefire_report_snapshot(root=ROOT)
 
 
 def verify_surefire_reports(before_maven: dict[Path, tuple[int, int, int]] | None = None) -> int:
-  reports = sorted((ROOT / "target/surefire-reports").glob("TEST-*.xml"))
-  if not reports:
-    print("Surefire produced no XML reports", file=sys.stderr)
-    return 2
-  if before_maven is not None:
-    after_maven = surefire_report_snapshot()
-    stale = [report for report in reports
-             if before_maven.get(report) == after_maven.get(report)]
-    if stale:
-      print("Surefire reports were not refreshed by this Maven invocation", file=sys.stderr)
-      return 2
-  suites = []
-  try:
-    for report in reports:
-      root = ET.parse(report).getroot()
-      suites.extend([root] if root.tag == "testsuite" else root.findall(".//testsuite"))
-    if not suites:
-      print("Surefire reports contain no testsuite records", file=sys.stderr)
-      return 2
-    totals = {key: sum(int(suite.attrib.get(key, "0")) for suite in suites)
-              for key in ("tests", "failures", "errors", "skipped")}
-  except (ET.ParseError, OSError, ValueError) as error:
-    print(f"invalid Surefire report: {type(error).__name__}", file=sys.stderr)
-    return 2
-  print("Surefire totals: " + ", ".join(f"{key}={value}" for key, value in totals.items()))
-  return 0 if totals["tests"] > 0 and all(totals[key] == 0 for key in ("failures", "errors", "skipped")) else 1
+  return keycloakctl_local_gates.verify_surefire_reports(before_maven, root=ROOT)
+
+
+def verify_diff_check() -> int:
+  return keycloakctl_local_gates.verify_diff_check(root=ROOT)
 
 
 def verify_provider_registration() -> int:
@@ -1958,10 +1939,9 @@ def run_acceptance_command(stage: str, before=None) -> int:
   if stage == "maven":
     command = ["mvn", "--batch-mode", "--no-transfer-progress", "package"]
   elif stage == "python-tests":
-    from scripts.lifecycle import run_python_tests
-    return run_python_tests()
+    return keycloakctl_local_gates.run_python_tests(root=ROOT)
   elif stage == "python-compile":
-    command = [sys.executable, "scripts/lifecycle.py", "python-compile"]
+    return keycloakctl_local_gates.compile_sources(root=ROOT)
   else:
     return 1
   try:
