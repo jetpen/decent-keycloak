@@ -82,7 +82,7 @@ class PublishDispatchTest(unittest.TestCase):
       if bundle is None:
         raise AssertionError("fake build receipt missing")
       receipt = {"version": 2, "run_id": state["run_id"], "status": "complete",
-          "build_sha256": bundle["digest"], "test_source_sha256": cli.test_source_digest(),
+          "build_sha256": bundle["digest"], "test_source_sha256": "a" * 64,
           "config_sha256": state["config_sha256"],
           "provider_image_id": bundle["records"]["provider"]["image_id"],
           "steps": [{"name": name, "status": "pass"} for name in cli.TEST_STEPS]}
