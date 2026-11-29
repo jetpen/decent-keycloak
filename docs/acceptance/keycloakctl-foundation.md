@@ -33,9 +33,10 @@ dev_id=$(./keycloakctl setup --profile dev --config config/keycloakctl/dev.json)
 # Set these to the access-controlled baseline/projection files supplied for this run.
 : "${BASELINE_FILE:?set to the access-controlled baseline JSON}"
 : "${PROJECTION_FILE:?set to the access-controlled case projection JSON}"
-./keycloakctl full --profile dev --new-run --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE"
+: "${RUN_PLAN_FILE:?set to the restricted per-run plan JSON}"
+./keycloakctl full --profile dev --new-run --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
 # Set full_id to the ID printed by full --new-run.
-./keycloakctl full --profile dev --run-id "$full_id" --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE"
+./keycloakctl full --profile dev --run-id "$full_id" --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
 ```
 
 Use the ID printed by the corresponding setup or `full --new-run`. `setup` with
@@ -67,8 +68,21 @@ image. `--network=none` applies to build steps, not image acquisition.
 The run manifest records format version, run ID, profile, config digest and
 completed `setup` phase. For runs created by `setup`, the digest is over canonical
 JSON; local-only `full --new-run` binds the exact supplied config bytes instead.
-Resume that `full` run with byte-identical config, including whitespace and member
-order, or start a new run. Reservations bind the exact manifest bytes; missing or
+Resume that `full` run with byte-identical config, baseline, projection, and run-plan
+inputs, including exact bytes, or start a new run. The run-plan binds opaque
+per-run assigned-operator IDs and a separate normal/cleanup-grace interval; these
+are input references, not authenticated identities, approval, or an active window.
+After local phases and sealing, the run-intent contains the source fingerprint and
+completes only after the intent, source manifest, and mode-0600 completion marker
+are read back. The marker is stored with the run payload under `target/` and is
+checked with that payload on resume; it does not provide same-UID tamper resistance. Runtime target binding is deliberately bounded: `remote.target_dns_name`
+matches baseline `target.dns_name`, `remote.target_user` matches `target.os_account`,
+and `remote.target_ip` matches baseline `target.ip_address` when specified.
+`target_host` remains an SSH alias and `proxy_ip` a separate hop; no mapping to
+baseline target identity is inferred for those fields.
+Its declared operation set is only `local-preflight`, `local-build`, and
+`local-test`; readiness/qualification profiles name later intent, not completed
+readiness/qualification work. Reservations bind the exact manifest bytes; missing or
 conflicting readback is rejected, not repaired, and never releases the ID. Verified
 `build.json` and `test.json` receipts provide the local phase cursor without
 rewriting the reserved manifest. Test evidence binds test inputs, build receipt,
@@ -110,7 +124,22 @@ exactly `true`. Probe output is
 not printed, no images are built/pulled/run/removed, no Tailscale command is
 invoked, and no run state is written. Success prints only `preflight passed`.
 
-## Historical remote-phase design reference (not implemented by this candidate)
+## Current local-only `full` behavior
+
+For `dev`, `ci`, `readiness`, and `qualification`, `full` validates the
+run-plan, performs local preflight, build, and test, seals the local run-intent,
+and stops before `publish` or any other remote mutation. The readiness and
+qualification profile names select input scope only; neither executes live
+readiness or qualification work. A sealed intent is not owner approval. The new
+run-plan and intent schemas declare canonical UTC date-time syntax and
+`date-time` format, but Draft 2020-12 treats format as annotation by default; use
+a format checker to reject invalid calendar dates. This CLI does so, and checks
+chronology at runtime with exact fractional precision.
+
+The older phase-sequencing description below is retained as historical design
+context and is superseded by the adopted #73 run-intent contract above.
+
+## Historical remote-phase design reference (superseded by the adopted #73 run-intent contract)
 
 The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. Remote readiness execution, qualification cases, publish, deploy, and teardown remain deferred.
 
@@ -157,23 +186,22 @@ fixture's hash-locked Python dependencies from the verified wheelhouse, then run
 receipt records the ordered steps and binds completion to the test inputs, build
 receipt, config, and provider image. Each failed stage stops later work and writes
 a durable `failure-*.json` step receipt; a failed attempt does not create
-`test.json`. Resume validates the existing source-bound success receipt rather
+`test.json`. Resumed local phases run in a temporary source snapshot made from the
+validated manifest and exact caller-selected config/baseline/projection/run-plan
+bytes. Changes to the original checkout during the run do not alter those phase
+inputs; a fresh source capture/readback check is required before sealing. Existing
+build/test receipts are accepted only when their source/config/image fingerprints
+match the sealed run; otherwise they are preserved and the invocation is refused.
+
 The PR workflow invokes `./keycloakctl acceptance --profile offline`; this invokes the same bounded local acceptance stages documented above.
 Other existing lifecycle capabilities remain unmigrated, so
 `scripts/lifecycle.py` stays until their replacement and caller parity are
 verified.
-- `readiness`: `setup → preflight → build → test → publish → deploy → configure → verify readiness → teardown`.
-  The first `full` invocation runs read-only preflight and leaves the manifest at
-  `setup`. Since preflight does not persist a completion marker, another `full`
-  invocation repeats preflight; it does not continue to later phases in this
-  slice. Build and test remain implemented only for local profiles. Intended
-  readiness evidence is a non-qualifying synthetic standard Code + PKCE smoke,
-  with no wallet or Registry work.
-- `qualification`: same preparation through `configure`, then a manual Android
-  evidence checkpoint, `integration-test` for the fixed ten cases, and
-  `verify qualification` against same-run evidence. Teardown remains explicit;
-  no Android management, optional signup/OID4VP cases or diagnostic evidence can
-  qualify a run. The Android checkpoint and evidence ingestion are not implemented.
+- `readiness`: historical proposed phase sequence `setup → preflight → build → test → publish → deploy → configure → verify readiness → teardown`.
+  This remote sequence is not the current `full` behavior; `full` stops after
+  local intent sealing. Intended readiness evidence was a non-qualifying
+  synthetic standard Code + PKCE smoke, with no wallet or Registry work.
+The historical sequence for qualification includes preparation through `configure`, then a manual Android evidence checkpoint, `integration-test` for the fixed ten cases, and `verify qualification` against same-run evidence. Those phases are not implemented here: no Android management, optional signup/OID4VP cases or diagnostic evidence can qualify a run, and evidence ingestion remains open.
 - Standalone phases take `--run-id`. Read-only `preflight` may be repeated with
   the same run/config at any point and never advances phase state. `teardown`
   refuses unless exact run-owned deployment resources have been independently

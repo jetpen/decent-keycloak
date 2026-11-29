@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:decent-keycloak:issue-74:local-run-intent:v1",
+  "title": "Candidate-local Issue #74 run-intent",
+  "description": "Closed offline candidate schema; not the unadopted #73 proposal. It does not authenticate owners or operators, prove readiness, authorize actions, or enable remote execution.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["document_type", "schema_version", "run_id", "profile", "config_sha256", "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window", "build_sha256", "test_source_sha256", "source_manifest_sha256", "source_manifest_count", "cli_helper_sha256", "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256", "test_receipt_sha256", "status", "scope"],
+  "properties": {
+    "document_type": {"const": "keycloakctl-local-run-intent"},
+    "schema_version": {"type": "integer", "const": 1},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
+    "config_sha256": {"$ref": "#/$defs/sha256"},
+    "baseline_sha256": {"$ref": "#/$defs/sha256"},
+    "projection_sha256": {"$ref": "#/$defs/sha256"},
+    "run_plan_sha256": {"$ref": "#/$defs/sha256"},
+    "baseline_pointer": {"$ref": "#/$defs/baselinePointer"},
+    "target": {"$ref": "#/$defs/target"},
+    "operations": {"$ref": "#/$defs/operations"},
+    "case_ids": {"$ref": "#/$defs/profileCases"},
+    "assigned_operators": {"$ref": "#/$defs/assignedOperators"},
+    "window": {"$ref": "#/$defs/window"},
+    "build_sha256": {"$ref": "#/$defs/sha256"},
+    "test_source_sha256": {"$ref": "#/$defs/sha256"},
+    "source_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "source_manifest_count": {"type": "integer", "minimum": 0},
+    "cli_helper_sha256": {"$ref": "#/$defs/sha256"},
+    "provider_image_id": {"$ref": "#/$defs/imageId"},
+    "rp_fixture_image_id": {"$ref": "#/$defs/imageId"},
+    "build_receipt_sha256": {"$ref": "#/$defs/sha256"},
+    "test_receipt_sha256": {"$ref": "#/$defs/sha256"},
+    "status": {"const": "verified"},
+    "scope": {"const": "local-only"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "imageId": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "nonEmpty": {"type": "string", "minLength": 1},
+    "requiredCaseIds": {
+      "type": "array",
+      "prefixItems": [{"const": "LOGIN-01"}, {"const": "TLS-01"}, {"const": "TLS-02"}, {"const": "NEG-01"}, {"const": "NEG-02"}, {"const": "NEG-03"}, {"const": "NEG-04"}, {"const": "NEG-05"}, {"const": "NEG-06"}, {"const": "NEG-07"}],
+      "items": false, "minItems": 10, "maxItems": 10, "uniqueItems": true
+    },
+    "profileCases": {"oneOf": [{"$ref": "#/$defs/requiredCaseIds"}, {"type": "array", "maxItems": 0}]},
+    "baselinePointer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["baseline_id", "revision", "sha256"],
+      "properties": {"baseline_id": {"$ref": "#/$defs/nonEmpty"}, "revision": {"type": "integer", "minimum": 1}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["tailscale_node_id", "dns_name", "os_account"],
+      "properties": {
+        "tailscale_node_id": {"$ref": "#/$defs/nonEmpty"},
+        "dns_name": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?![\\s\\S])"},
+        "ip_address": {"oneOf": [{"type": "string", "format": "ipv4"}, {"type": "string", "format": "ipv6"}]},
+        "os_account": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,31}$"}
+      }
+    },
+    "assignedOperators": {
+      "type": "object", "additionalProperties": false,
+      "required": ["principals", "scope_ref"],
+      "properties": {
+        "principals": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmpty"}, "description": "Opaque per-run assigned operator identifiers; not authenticated or granted access."},
+        "scope_ref": {"$ref": "#/$defs/nonEmpty", "description": "Opaque per-run assigned operator scope reference; not authenticated."}
+      }
+    },
+    "operations": {"const": ["local-preflight", "local-build", "local-test"]},
+    "window": {
+      "type": "object",
+      "description": "This schema declares canonical UTC date-time syntax and the date-time format. Draft 2020-12 format is an annotation unless consumers enable a format checker; consumers must enforce calendar validity. keycloakctl full enables its strict checker and enforces chronological interval relationships.",
+      "additionalProperties": false,
+      "required": ["starts_at", "ends_at", "cleanup_grace"],
+      "properties": {
+        "starts_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
+        "ends_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
+        "cleanup_grace": {
+          "type": "object", "additionalProperties": false,
+          "required": ["starts_at", "ends_at"],
+          "properties": {
+            "starts_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
+            "ends_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"}
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"profile": {"enum": ["dev", "ci", "readiness"]}}, "required": ["profile"]},
+      "then": {"properties": {"operations": {"const": ["local-preflight", "local-build", "local-test"]}, "case_ids": {"const": []}}}
+    },
+    {
+      "if": {"properties": {"profile": {"const": "qualification"}}, "required": ["profile"]},
+      "then": {"properties": {"operations": {"const": ["local-preflight", "local-build", "local-test"]}, "case_ids": {"$ref": "#/$defs/requiredCaseIds"}}}
+    }
+  ]
+}
