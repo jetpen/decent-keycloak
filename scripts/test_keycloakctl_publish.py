@@ -168,6 +168,22 @@ class PublishDispatchTest(unittest.TestCase):
           "--approval-sha256", "a" * 64))
     self.assertEqual(2, len(calls))
 
+  def test_progress_persistence_failure_prevents_external_transfer(self):
+    calls = []
+    with (
+        patch.object(cli, "replace_regular_atomic", side_effect=OSError("simulated storage failure")),
+        patch.object(cli, "transfer_publish_image", side_effect=lambda *args, **kwargs: calls.append(args)),
+        redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live", "--approval-ref", "audit-only",
+          "--approval-sha256", "a" * 64)
+    self.assertEqual(2, result)
+    self.assertIn("publish state storage unavailable", self.stderr.getvalue())
+    self.assertEqual([], calls)
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual("not_started", attempt["images"]["provider"]["status"])
+    self.assertFalse((run_dir / "publish.json").exists())
+
   def test_readback_mismatch_is_sanitized_and_blocks_replay(self):
     marker = "readback-secret-74"
     calls = []
@@ -219,6 +235,50 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertFalse((run_dir / "publish.json").exists())
     self.assertFalse((self.root / "fake-external-calls").exists())
 
+
+  def test_sigkill_during_first_transfer_persists_unresolved_before_side_effect_and_never_retries(self):
+    import os
+    import signal
+    import subprocess
+    import shutil
+    bin_dir = self.root.with_name(self.root.name + "-sigkill-fake-bin")
+    bin_dir.mkdir()
+    self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+    calls_dir = self.root / ".keycloakctl"
+    calls_dir.mkdir(exist_ok=True)
+    calls_path = calls_dir / "fake-external-calls"
+    mutation_path = calls_dir / "remote-mutation-marker"
+    (bin_dir / "podman").write_text(
+        "#!/bin/sh\nprintf 'podman\\n' >> \"$FAKE_CALLS\"\nprintf 'fake archive'\n")
+    (bin_dir / "tailscale").write_text(
+        "#!/bin/sh\nprintf 'tailscale\\n' >> \"$FAKE_CALLS\"\nprintf 'side-effect-applied\\n' > \"$REMOTE_MUTATION\"\n"
+        "kill -9 \"$PPID\"\nsleep 1\n")
+    for tool in ("podman", "tailscale"):
+      (bin_dir / tool).chmod(0o755)
+    environment = dict(os.environ)
+    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
+    environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+    environment["FAKE_CALLS"] = str(calls_path)
+    environment["REMOTE_MUTATION"] = str(mutation_path)
+    command = [sys.executable, str(self.root / "keycloakctl"), "publish",
+        "--run-id", self.run_id, "--config", str(self.config_path), "--allow-live",
+        "--approval-ref", "audit-only", "--approval-sha256", "a" * 64]
+    result = subprocess.run(command, cwd=self.root, env=environment,
+        capture_output=True, text=True, check=False)
+    self.assertEqual(-signal.SIGKILL, result.returncode,
+        f"return={result.returncode} stderr={result.stderr!r} calls={calls_path.read_text() if calls_path.exists() else None!r} marker={mutation_path.exists()}")
+    self.assertEqual("side-effect-applied\n", mutation_path.read_text())
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+    self.assertFalse((run_dir / "publish.json").exists())
+    calls_before = calls_path.read_text()
+    self.assertIn("tailscale\n", calls_before)
+    retry = subprocess.run(command, cwd=self.root, env=environment,
+        capture_output=True, text=True, check=False)
+    self.assertEqual(2, retry.returncode)
+    self.assertIn("publish attempt already recorded", retry.stderr)
+    self.assertEqual(calls_before, calls_path.read_text())
 
   def test_keycloakctl_executable_uses_fake_transport_for_both_pinned_images(self):
     import os

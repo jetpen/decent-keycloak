@@ -399,6 +399,22 @@ def write_exclusive(directory: int, name: str, data: bytes) -> None:
   os.fsync(directory)
 
 
+def replace_regular_atomic(directory: int, name: str, data: bytes) -> None:
+  """Durably replace a regular receipt through a private same-directory temp."""
+  temporary = f".{name}.{uuid4().hex}.tmp"
+  try:
+    write_exclusive(directory, temporary, data)
+    os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    os.fsync(directory)
+    if read_regular(name, dir_fd=directory) != data:
+      raise Rejected("publish state readback conflict")
+  finally:
+    try:
+      os.unlink(temporary, dir_fd=directory)
+    except FileNotFoundError:
+      pass
+
+
 def read_run(run_id: str) -> dict:
   if re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
     raise Rejected("invalid run ID")
@@ -710,6 +726,11 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
   outcome = "complete"
   for name in images:
     receipt["images"][name]["status"] = "attempted"
+    try:
+      with open_directory((*RUNS, state["run_id"])) as directory:
+        replace_regular_atomic(directory, "publish-attempt.json", canonical_json(receipt))
+    except (OSError, FileExistsError):
+      raise Rejected("publish state storage unavailable") from None
     try:
       result = transfer_publish_image(target, images[name], refs[name],
           intent_sha256=intent_sha256, target_dns=intent["target"]["dns_name"],
