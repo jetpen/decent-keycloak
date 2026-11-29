@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PublishDispatchTest(unittest.TestCase):
   def setUp(self):
+    if self._testMethodName in (
+        "test_target_ref_created_during_load_is_not_overwritten",
+        "test_contributor_docs_describe_limited_publish_scope",
+    ):
+      return
     self.root_tmp = tempfile.TemporaryDirectory(prefix="keycloakctl-publish-")
     self.root = Path(self.root_tmp.name)
     self.root_patch = patch.object(cli, "ROOT", self.root)
@@ -274,6 +279,53 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual([], calls)
     run_dir = self.root / "target/keycloakctl/runs" / state["run_id"]
     self.assertFalse((run_dir / "publish-attempt.json").exists())
+
+  def test_target_ref_created_during_load_is_not_overwritten(self):
+    import types
+    image_id = "sha256:" + "1" * 64
+    competing_id = "sha256:" + "9" * 64
+    ref = "decent-keycloak:publish-" + "a" * 32 + "-provider"
+    commands = []
+    ref_id = None
+    def fake_run(command, **_kwargs):
+      nonlocal ref_id
+      commands.append(command)
+      if command == ["podman", "image", "exists", ref]:
+        return types.SimpleNamespace(returncode=0 if ref_id else 1, stdout=b"")
+      if command == ["podman", "image", "exists", image_id]:
+        return types.SimpleNamespace(returncode=0, stdout=b"")
+      if command == ["podman", "load"]:
+        # Model another publisher installing the ref after our initial check.
+        ref_id = competing_id
+        return types.SimpleNamespace(returncode=0, stdout=b"")
+      if command == ["podman", "image", "inspect", "--format", "{{.Id}}", image_id]:
+        return types.SimpleNamespace(returncode=0, stdout=image_id.encode())
+      if command == ["podman", "image", "inspect", "--format", "{{.Id}}", ref]:
+        return types.SimpleNamespace(returncode=0, stdout=ref_id.encode())
+      if command[:2] == ["podman", "tag"]:
+        ref_id = image_id
+        return types.SimpleNamespace(returncode=0, stdout=b"")
+      raise AssertionError(command)
+    fake_subprocess = types.SimpleNamespace(run=fake_run, PIPE=-1, DEVNULL=-3)
+    output = io.StringIO()
+    with patch.dict(sys.modules, {"subprocess": fake_subprocess}), \
+         patch.object(sys, "argv", ["remote-helper", image_id, ref]), \
+         redirect_stdout(output):
+      with self.assertRaises(SystemExit) as exited:
+        exec(compile(cli.PUBLISH_REMOTE_HELPER, "<publish-remote-helper>", "exec"), {})
+    self.assertEqual(2, exited.exception.code)
+    self.assertEqual(competing_id, ref_id)
+    self.assertIn(["podman", "load"], commands)
+    self.assertEqual(2, commands.count(["podman", "image", "exists", ref]), repr(commands))
+    self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
+    self.assertEqual({"ok": False, "category": "image_transfer_failed"}, json.loads(output.getvalue()))
+
+  def test_contributor_docs_describe_limited_publish_scope(self):
+    text = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    self.assertIn("transfer of the sealed provider and RP fixture images", text)
+    self.assertIn("separate out-of-band owner approval", text)
+    self.assertIn("No live operation was performed", text)
+    self.assertNotIn("publication are deferred", text)
 
   def test_target_ref_conflict_stops_before_load_or_tag(self):
     import types

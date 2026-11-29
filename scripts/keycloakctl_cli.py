@@ -515,7 +515,7 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
     raise Rejected("run-intent readback conflict") from None
 
 
-PUBLISH_REMOTE_HELPER = """import json, subprocess, sys
+PUBLISH_REMOTE_HELPER = """import fcntl, hashlib, json, os, stat, subprocess, sys, tempfile
 image_id, ref = sys.argv[1:3]
 def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
 def inspect(ref):
@@ -527,16 +527,29 @@ def inspect(ref):
   if value == image_id.removeprefix(\"sha256:\"): value = \"sha256:\" + value
   if result.returncode or value != image_id: raise RuntimeError()
   return value
+lock_fd = None
 try:
+  lock_name = \"decent-keycloak-publish-\" + hashlib.sha256(ref.encode()).hexdigest() + \".lock\"
+  lock_fd = os.open(os.path.join(tempfile.gettempdir(), lock_name),
+      os.O_CREAT | os.O_RDWR | getattr(os, \"O_NOFOLLOW\", 0), 0o600)
+  lock_stat = os.fstat(lock_fd)
+  if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.getuid(): raise RuntimeError()
+  fcntl.flock(lock_fd, fcntl.LOCK_EX)
   if inspect(ref) is not None: raise RuntimeError()
   loaded = run([\"podman\", \"load\"])
   if loaded.returncode or inspect(image_id) != image_id: raise RuntimeError()
+  # Recheck after load while holding the per-ref reservation lock. All helpers
+  # serialize on this lock, so a competing publication cannot create then be
+  # overwritten during the load/tag window.
+  if inspect(ref) is not None: raise RuntimeError()
   tagged = run([\"podman\", \"tag\", image_id, ref])
   if tagged.returncode or inspect(ref) != image_id: raise RuntimeError()
   print(json.dumps({\"ok\": True, \"image_id\": image_id, \"target_ref\": ref}, sort_keys=True))
 except Exception:
   print(json.dumps({\"ok\": False, \"category\": \"image_transfer_failed\"}, sort_keys=True))
   sys.exit(2)
+finally:
+  if lock_fd is not None: os.close(lock_fd)
 """
 
 
