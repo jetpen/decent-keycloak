@@ -306,8 +306,13 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
     config = parse_json(config_raw)
     if (type(plan) is not dict or type(config) is not dict
         or config.get("profile") != profile or plan["profile"] != profile
+        or type(plan["schema_version"]) is not int
+        or plan["schema_version"] not in (1, 2)
         or plan["scope"] != "local-only"
         or plan["operations"] != ["local-preflight", "local-build", "local-test"]
+        or (plan["schema_version"] == 1 and "planned_remote_operations" in plan)
+        or (plan["schema_version"] == 2 and
+            (profile not in LIVE_PROFILES or plan.get("planned_remote_operations") != ["publish"]))
         or plan["case_ids"] != (expected_ids if profile == "qualification" else [])):
       raise ValueError
     normal_start, normal_start_fraction = parse_intent_datetime(plan["window"]["starts_at"])
@@ -322,7 +327,7 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         or (cleanup_start == normal_end and cleanup_start_fraction < normal_end_fraction)
         or type(baseline) is not dict):
       raise ValueError
-    return {
+    resolved = {
         "baseline_pointer": {"baseline_id": baseline["baseline_id"],
                              "revision": baseline["revision"],
                              "sha256": sha256(baseline_raw).hexdigest()},
@@ -331,6 +336,9 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         "assigned_operators": plan["assigned_operators"],
         "window": plan["window"], "run_plan_sha256": sha256(plan_raw).hexdigest()
     }
+    if plan["schema_version"] == 2:
+      resolved["planned_remote_operations"] = plan["planned_remote_operations"]
+    return resolved
   except Rejected:
     raise
   except Exception:
@@ -521,6 +529,8 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
     bindings = {field: intent[field] for field in (
         "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer",
         "target", "operations", "case_ids", "assigned_operators", "window")}
+    if "planned_remote_operations" in intent:
+      bindings["planned_remote_operations"] = intent["planned_remote_operations"]
     validate_persisted_full_intent(state, bindings)
     marker_expected = canonical_json({"version": 1, "run_id": state["run_id"],
         "intent_sha256": sha256(raw).hexdigest(),
@@ -533,6 +543,8 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
     if (marker != marker_expected
         or intent["run_id"] != state["run_id"]
         or intent["status"] != "verified" or intent["scope"] != "local-only"
+        or intent.get("schema_version") != 2
+        or intent.get("planned_remote_operations") != ["publish"]
         or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", username) is None
         or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host) is None):
       raise ValueError
@@ -2130,18 +2142,22 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
                        "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256",
                        "test_receipt_sha256", "status", "scope", "run_plan_sha256",
                        "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window"}
+      intent_schema_version = 2 if "planned_remote_operations" in artifact_hashes else 1
+      if intent_schema_version == 2:
+        expected_keys.add("planned_remote_operations")
       validate_run_intent_document(intent)
       if (type(intent) is not dict or intent.keys() != expected_keys
           or "run_plan_sha256" not in artifact_hashes
           or intent["document_type"] != "keycloakctl-local-run-intent"
-          or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
+          or type(intent["schema_version"]) is not int or intent["schema_version"] != intent_schema_version
           or intent["run_id"] != state["run_id"] or intent["profile"] != state["profile"]
           or intent["config_sha256"] != state["config_sha256"]
           or intent["baseline_sha256"] != artifact_hashes["baseline_sha256"]
           or intent["projection_sha256"] != artifact_hashes["projection_sha256"]
           or any(intent[field] != artifact_hashes[field] for field in
                  ("run_plan_sha256", "baseline_pointer", "target", "operations",
-                  "case_ids", "assigned_operators", "window"))
+                  "case_ids", "assigned_operators", "window", "planned_remote_operations")
+                  if field in artifact_hashes)
           or any(type(intent[field]) is not str
                  or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
                  for field in ("build_sha256", "test_source_sha256", "cli_helper_sha256",
@@ -2737,7 +2753,7 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
   source_sha256 = sha256(source_manifest_raw).hexdigest()
   intent = {
       "document_type": "keycloakctl-local-run-intent",
-      "schema_version": 1,
+      "schema_version": 2 if "planned_remote_operations" in plan else 1,
       "run_id": state["run_id"],
       "profile": state["profile"],
       "config_sha256": state["config_sha256"],

@@ -1071,6 +1071,30 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertFalse((root / "target/keycloakctl/runs").exists())
         self.assertFalse((root / ".keycloakctl/run-ids").exists())
 
+  def test_runtime_rejects_empty_unsupported_and_non_live_remote_operation_scope(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-run-plan-remote-scope-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _, config_raw, baseline_path, projection_path = self._full_artifact_fixture(
+            root, profile="readiness")
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["schema_version"] = 2
+        plan["planned_remote_operations"] = ["publish"]
+        baseline_raw, projection_raw = baseline_path.read_bytes(), projection_path.read_bytes()
+        self.assertEqual(["publish"], keycloakctl_cli.validate_run_plan_bytes(
+            keycloakctl_cli.canonical_json(plan), "readiness", baseline_raw,
+            projection_raw, config_raw)["planned_remote_operations"])
+        for profile, operations in (("readiness", []), ("readiness", ["deploy"]),
+                                    ("dev", ["publish"])):
+          candidate = json.loads(json.dumps(plan))
+          candidate["profile"] = profile
+          candidate["planned_remote_operations"] = operations
+          with self.subTest(profile=profile, operations=operations):
+            with self.assertRaisesRegex(keycloakctl_cli.Rejected, "invalid local run plan"):
+              keycloakctl_cli.validate_run_plan_bytes(keycloakctl_cli.canonical_json(candidate),
+                  profile, baseline_raw, projection_raw, config_raw)
+
   def test_run_intent_schema_is_closed_and_formats_are_enforced(self):
     schema = json.loads((ROOT / "config/keycloakctl/issue74-run-intent.schema.json").read_bytes())
     plan_schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
@@ -1151,6 +1175,29 @@ class FullLocalOnlyTest(unittest.TestCase):
                              "cleanup_grace": {"starts_at": (fixed_time.replace(year=fixed_time.year + 1)).isoformat().replace("+00:00", "Z"),
                                                "ends_at": (fixed_time.replace(year=fixed_time.year + 1, month=12)).isoformat().replace("+00:00", "Z")}}}
     self.assertEqual([], list(plan_schema_validator.iter_errors(plan_value)))
+    versioned_plan = json.loads(json.dumps(plan_value))
+    versioned_plan["schema_version"] = 2
+    versioned_plan["planned_remote_operations"] = ["publish"]
+    self.assertEqual([], list(plan_schema_validator.iter_errors(versioned_plan)))
+    for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
+                                   (["publish", "deploy"], "qualification"),
+                                   (["publish"], "dev")):
+      candidate = json.loads(json.dumps(versioned_plan))
+      candidate["planned_remote_operations"] = bad_scope
+      candidate["profile"] = bad_profile
+      with self.subTest(versioned_plan=candidate):
+        self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
+    versioned_intent = json.loads(json.dumps(minimal))
+    versioned_intent["schema_version"] = 2
+    versioned_intent["planned_remote_operations"] = ["publish"]
+    self.assertEqual([], list(validator.iter_errors(versioned_intent)))
+    for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
+                                   (["publish"], "ci")):
+      candidate = json.loads(json.dumps(versioned_intent))
+      candidate["planned_remote_operations"] = bad_scope
+      candidate["profile"] = bad_profile
+      with self.subTest(versioned_intent=candidate):
+        self.assertTrue(list(validator.iter_errors(candidate)))
     window_paths = (
         ("starts_at",), ("ends_at",), ("cleanup_grace", "starts_at"),
         ("cleanup_grace", "ends_at"))

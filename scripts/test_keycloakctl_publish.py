@@ -40,10 +40,17 @@ class PublishDispatchTest(unittest.TestCase):
     self.helper.setUp()
     self.addCleanup(self.helper.doCleanups)
     self.addCleanup(self.root_tmp.cleanup)
-    self.config, self.config_raw, self.baseline, self.projection = \
-        self.helper._full_artifact_fixture(self.root,
-            config_raw=cli.canonical_json({"version": 1, "profile": "readiness", "engine": "podman"}),
-            profile="readiness")
+    profile = ("qualification" if self._testMethodName ==
+               "test_qualification_v2_seals_publish_intent_for_later_dispatch" else "readiness")
+    self.config, self.config_raw, self.baseline, self.projection = self.helper._full_artifact_fixture(
+        self.root, config_raw=cli.canonical_json({"version": 1, "profile": profile, "engine": "podman"}),
+        profile=profile)
+    if self._testMethodName != "test_v1_local_only_intent_cannot_authorize_publish":
+      plan_path = self.root / "target/keycloakctl-local-run-plan.json"
+      plan = json.loads(plan_path.read_bytes())
+      plan["schema_version"] = 2
+      plan["planned_remote_operations"] = ["publish"]
+      plan_path.write_bytes(cli.canonical_json(plan))
     self.config_path = self.root / "runtime.json"
     self.config_path.write_bytes(self.config_raw)
     import shutil
@@ -88,10 +95,15 @@ class PublishDispatchTest(unittest.TestCase):
           "steps": [{"name": name, "status": "pass"} for name in cli.TEST_STEPS]}
       with cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as directory:
         cli.write_exclusive(directory, "test.json", cli.canonical_json(receipt))
-    with patch.object(cli, "perform_local_preflight"), patch.object(cli, "perform_build", side_effect=fake_build), \
-         patch.object(cli, "perform_test", side_effect=fake_test), \
-         redirect_stdout(self.stdout), redirect_stderr(self.stderr):
-      result = cli.main(["full", "--profile", "readiness", "--new-run", "--config", str(self.config_path),
+    with (patch.object(cli, "perform_local_preflight"),
+          patch.object(cli, "perform_build", side_effect=fake_build),
+          patch.object(cli, "perform_test", side_effect=fake_test),
+          patch.object(cli, "perform_publish", side_effect=AssertionError("full reached publish")),
+          patch.object(cli, "transfer_publish_image", create=True,
+                       side_effect=AssertionError("full reached transport")),
+          patch.object(cli, "perform_preflight", side_effect=AssertionError("full reached remote preflight")),
+          redirect_stdout(self.stdout), redirect_stderr(self.stderr)):
+      result = cli.main(["full", "--profile", self.config["profile"], "--new-run", "--config", str(self.config_path),
           "--baseline", str(self.baseline), "--projection", str(self.projection), "--run-plan",
           str(self.root / "target/keycloakctl-local-run-plan.json")])
     self.assertEqual(0, result, self.stderr.getvalue())
@@ -103,6 +115,54 @@ class PublishDispatchTest(unittest.TestCase):
   def _state_files(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
     return {path.name: path.read_bytes() for path in run_dir.iterdir() if path.is_file()}
+
+  def test_intent_seals_planned_publish_scope_and_resume_rejects_scope_mutation(self):
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent_path = run_dir / "run-intent.json"
+    sealed = json.loads(intent_path.read_bytes())
+    self.assertEqual(2, sealed["schema_version"])
+    self.assertEqual(["publish"], sealed["planned_remote_operations"])
+    before = intent_path.read_bytes()
+    source_before = (run_dir / "source-manifest.json").read_bytes()
+    plan_path = self.root / "target/keycloakctl-local-run-plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    plan["planned_remote_operations"] = []
+    plan_path.write_bytes(cli.canonical_json(plan))
+    with (patch.object(cli, "perform_local_preflight", side_effect=AssertionError("preflight reached")),
+          patch.object(cli, "perform_build", side_effect=AssertionError("build reached")),
+          patch.object(cli, "perform_test", side_effect=AssertionError("test reached")),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = cli.main(["full", "--profile", "readiness", "--run-id", self.run_id,
+          "--config", str(self.config_path), "--baseline", str(self.baseline),
+          "--projection", str(self.projection), "--run-plan", str(plan_path)])
+    self.assertEqual(2, result)
+    self.assertIn("invalid local run plan", self.stderr.getvalue())
+    self.assertEqual(before, intent_path.read_bytes())
+    self.assertEqual(source_before, (run_dir / "source-manifest.json").read_bytes())
+
+  def test_v1_local_only_intent_cannot_authorize_publish(self):
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent = json.loads((run_dir / "run-intent.json").read_bytes())
+    self.assertEqual(1, intent["schema_version"])
+    self.assertNotIn("planned_remote_operations", intent)
+    calls = []
+    with (patch.object(cli, "transfer_publish_image", create=True,
+                       side_effect=lambda *args, **kwargs: calls.append(args)),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live", "--approval-ref", "audit-only",
+          "--approval-sha256", "a" * 64)
+    self.assertEqual(2, result)
+    self.assertEqual([], calls)
+    self.assertIn("run-intent readback conflict", self.stderr.getvalue())
+    self.assertFalse((run_dir / "publish-attempt.json").exists())
+
+  def test_qualification_v2_seals_publish_intent_for_later_dispatch(self):
+    assert self.run_id is not None
+    intent_path = self.root / "target/keycloakctl/runs" / self.run_id / "run-intent.json"
+    intent = json.loads(intent_path.read_bytes())
+    self.assertEqual("qualification", intent["profile"])
+    self.assertEqual(2, intent["schema_version"])
+    self.assertEqual(["publish"], intent["planned_remote_operations"])
 
   def test_missing_or_malformed_authorization_has_zero_calls_and_no_publish_state(self):
     before = self._state_files()

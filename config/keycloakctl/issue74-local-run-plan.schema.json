@@ -8,10 +8,11 @@
   "required": ["document_type", "schema_version", "profile", "scope", "operations", "case_ids", "assigned_operators", "window"],
   "properties": {
     "document_type": {"const": "keycloakctl-local-run-plan"},
-    "schema_version": {"type": "integer", "const": 1},
+    "schema_version": {"type": "integer", "enum": [1, 2]},
     "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
     "scope": {"const": "local-only"},
     "operations": {"$ref": "#/$defs/operations"},
+    "planned_remote_operations": {"const": ["publish"]},
     "case_ids": {"$ref": "#/$defs/profileCases"},
     "assigned_operators": {"$ref": "#/$defs/assignedOperators"},
     "window": {"$ref": "#/$defs/window"}
@@ -72,6 +73,17 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
+      "then": {"not": {"required": ["planned_remote_operations"]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
+      "then": {
+        "required": ["planned_remote_operations"],
+        "properties": {"profile": {"enum": ["readiness", "qualification"]}}
+      }
+    },
     {
       "if": {"properties": {"profile": {"enum": ["dev", "ci", "readiness"]}}, "required": ["profile"]},
       "then": {"properties": {"case_ids": {"const": []}}}
