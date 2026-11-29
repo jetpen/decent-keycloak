@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from decimal import Decimal
 from hashlib import sha256
 import json
 import os
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
@@ -182,8 +184,9 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
         ROOT / "config/keycloakctl/config.schema.json", 65536))
     jsonschema.Draft202012Validator.check_schema(schema)
     jsonschema.Draft202012Validator.check_schema(config_validation_schema)
+    artifact_format_checker = jsonschema.FormatChecker()
     validator = jsonschema.Draft202012Validator(
-        schema, format_checker=jsonschema.FormatChecker())
+        schema, format_checker=artifact_format_checker)
     config_validator = jsonschema.Draft202012Validator(
         config_validation_schema, format_checker=jsonschema.FormatChecker())
 
@@ -209,6 +212,20 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
         or projection["case_ids"] != case_ids
         or set(projection["cases"]) != set(case_ids)):
       raise ValueError
+    # Bounded offline target binding: remote DNS name -> baseline dns_name,
+    # SSH user -> os_account, and target IP -> ip_address when the baseline has
+    # one. target_host is an SSH alias, not a DNS/IP synonym; proxy_ip is a
+    # separate hop. Neither is inferred from baseline target data.
+    remote = config.get("remote")
+    target = baseline["target"]
+    if (type(remote) is dict
+        and (("target_dns_name" in remote
+              and remote["target_dns_name"] != target["dns_name"])
+             or ("target_user" in remote
+                 and remote["target_user"] != target["os_account"])
+             or ("target_ip" in remote and "ip_address" in target
+                 and remote["target_ip"] != target["ip_address"]))):
+      raise ValueError
     return {"baseline_sha256": sha256(baseline_raw).hexdigest(),
             "projection_sha256": sha256(projection_raw).hexdigest()}
   except Rejected:
@@ -227,6 +244,109 @@ def validate_artifact_inputs(baseline_path: str, projection_path: str, config_pa
   except Exception:
     raise Rejected("invalid artifacts or bindings") from None
   validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+
+
+def run_intent_schema():
+  return parse_json(read_bounded_regular(
+      ROOT / "config/keycloakctl/issue74-run-intent.schema.json", 65536))
+
+
+def strict_intent_format_checker(jsonschema):
+  """Strict checker for candidate intent/plan timestamps, preserving URI behavior."""
+  checker = jsonschema.FormatChecker()
+  from datetime import datetime
+  artifact_checker = jsonschema.FormatChecker()
+
+  @checker.checks("date-time")
+  def valid_date_time(value):
+    try:
+      return parse_intent_datetime(value, datetime) is not None
+    except (TypeError, ValueError):
+      return False
+
+  checker.checkers["uri"] = artifact_checker.checkers["uri"]
+
+  return checker
+
+
+def parse_intent_datetime(value, datetime_type=None):
+  """Parse canonical UTC timestamps without losing fractional-second precision."""
+  if type(value) is not str or re.fullmatch(
+      r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z",
+      value) is None:
+    raise ValueError
+  if datetime_type is None:
+    from datetime import datetime as datetime_type
+  whole_seconds, separator, fraction = value[:-1].partition(".")
+  parsed = datetime_type.fromisoformat(whole_seconds + "+00:00")
+  if parsed.tzinfo is None or parsed.utcoffset() is None:
+    raise ValueError
+  return parsed, Decimal(f"0.{fraction}") if separator else Decimal(0)
+
+
+def validate_run_plan_bytes(plan_raw: bytes, profile: str,
+                            baseline_raw: bytes, projection_raw: bytes,
+                            config_raw: bytes) -> dict:
+  """Validate a separate candidate-local run plan, then resolve its bindings."""
+  try:
+    # Validate the baseline's full strict schema before reading any expected
+    # fields from it. This helper is also called directly during resume/seal.
+    validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+    import jsonschema
+    plan_schema = parse_json(read_bounded_regular(
+        ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json", 65536))
+    plan_validator = jsonschema.Draft202012Validator(plan_schema, format_checker=strict_intent_format_checker(jsonschema))
+    plan = parse_json(plan_raw)
+    if list(plan_validator.iter_errors(plan)):
+      raise ValueError
+    baseline = parse_json(baseline_raw)
+    expected_ids = ["LOGIN-01", "TLS-01", "TLS-02", *(f"NEG-{number:02d}" for number in range(1, 8))]
+    config = parse_json(config_raw)
+    if (type(plan) is not dict or type(config) is not dict
+        or config.get("profile") != profile or plan["profile"] != profile
+        or plan["scope"] != "local-only"
+        or plan["operations"] != ["local-preflight", "local-build", "local-test"]
+        or plan["case_ids"] != (expected_ids if profile == "qualification" else [])):
+      raise ValueError
+    normal_start, normal_start_fraction = parse_intent_datetime(plan["window"]["starts_at"])
+    normal_end, normal_end_fraction = parse_intent_datetime(plan["window"]["ends_at"])
+    cleanup_start, cleanup_start_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["starts_at"])
+    cleanup_end, cleanup_end_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["ends_at"])
+    if (normal_start > normal_end
+        or (normal_start == normal_end and normal_start_fraction >= normal_end_fraction)
+        or cleanup_start > cleanup_end
+        or (cleanup_start == cleanup_end and cleanup_start_fraction >= cleanup_end_fraction)
+        or cleanup_start < normal_end
+        or (cleanup_start == normal_end and cleanup_start_fraction < normal_end_fraction)
+        or type(baseline) is not dict):
+      raise ValueError
+    return {
+        "baseline_pointer": {"baseline_id": baseline["baseline_id"],
+                             "revision": baseline["revision"],
+                             "sha256": sha256(baseline_raw).hexdigest()},
+        "target": baseline["target"], "operations": plan["operations"],
+        "case_ids": plan["case_ids"],
+        "assigned_operators": plan["assigned_operators"],
+        "window": plan["window"], "run_plan_sha256": sha256(plan_raw).hexdigest()
+    }
+  except Rejected:
+    raise
+  except Exception:
+    raise Rejected("invalid local run plan") from None
+
+
+def validate_run_intent_document(intent: dict) -> None:
+  """Validate the sealed intent object using its checked-in strict schema."""
+  try:
+    import jsonschema
+    schema = run_intent_schema()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(
+        schema, format_checker=strict_intent_format_checker(jsonschema))
+    if list(validator.iter_errors(intent)):
+      raise ValueError
+  except Exception:
+    raise ValueError("invalid run intent") from None
 
 
 def load_config_source(path: str, profile: str | None) -> tuple[dict, bytes]:
@@ -511,7 +631,7 @@ def local_command(executable: str, arguments: list[str], *, max_output_bytes: in
     raise Rejected("preflight local tool check failed")
   try:
     result = subprocess.run([path, *arguments], cwd=ROOT, capture_output=True,
-                            check=False, timeout=5)
+                            check=False, timeout=15)
   except (OSError, subprocess.TimeoutExpired):
     raise Rejected("preflight local tool check failed") from None
   if result.returncode or len(result.stdout) > max_output_bytes or len(result.stderr) > 65536:
@@ -1248,6 +1368,8 @@ No remote or live operation is authorized by this CLI help.
                            help="exact adopted-design environment-baseline bytes")
       command.add_argument("--projection", required=True, metavar="FILE",
                            help="exact adopted-design case-projection bytes")
+      command.add_argument("--run-plan", required=True, metavar="FILE",
+                           help="candidate-local schema-backed run scope input")
     if name == "acceptance":
       command.add_argument("--profile", choices=("offline",), required=True)
     elif name in ("setup", "validate-config", "full"):
@@ -1592,8 +1714,29 @@ def source_cli_helper_sha256(source: dict) -> str:
   return sha256(canonical_json(entries)).hexdigest()
 
 
-def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str]) -> None:
-  """Fail closed on an existing sealed source/artifact binding before local work."""
+def write_full_seal_completion_marker(state: dict, intent_raw: bytes,
+                                      source_manifest_raw: bytes) -> None:
+  """Write/read back a completion marker outside target after a full seal."""
+  marker_name = f"{state['run_id']}.full-sealed"
+  marker_raw = canonical_json({"version": 1, "run_id": state["run_id"],
+                               "intent_sha256": sha256(intent_raw).hexdigest(),
+                               "source_manifest_sha256": sha256(source_manifest_raw).hexdigest()})
+  try:
+    with open_directory(RESERVATIONS, create=True) as reservations:
+      try:
+        write_exclusive(reservations, marker_name, marker_raw)
+      except FileExistsError:
+        if read_regular(marker_name, dir_fd=reservations, expected_mode=0o600) != marker_raw:
+          raise Rejected("run-intent readback conflict") from None
+      if read_regular(marker_name, dir_fd=reservations, expected_mode=0o600) != marker_raw:
+        raise Rejected("run-intent readback conflict")
+  except OSError:
+    raise Rejected("run-intent storage unavailable") from None
+
+
+def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
+    *, source_includes: tuple[str, ...] = ()) -> None:
+  """Fail closed on prior full-seal evidence before any local work."""
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
       try:
@@ -1605,33 +1748,92 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str])
                                   max_bytes=SOURCE_MANIFEST_MAX_RAW, expected_mode=0o600)
       except FileNotFoundError:
         source_raw = None
-      if intent_raw is None and source_raw is None:
+      marker_name = f"{state['run_id']}.full-sealed"
+      marker_from_run = False
+      try:
+        with open_directory(RESERVATIONS) as reservations:
+          marker_raw = read_regular(marker_name, dir_fd=reservations, expected_mode=0o600)
+      except FileNotFoundError:
+        marker_raw = None
+      if source_raw is not None and intent_raw is None and marker_raw is None:
+        with open_directory((*RUNS, state["run_id"])) as directory:
+          try:
+            read_regular("full-seal-marker.json", dir_fd=directory,
+                        max_bytes=65536, expected_mode=0o600)
+          except FileNotFoundError:
+            pass
+          else:
+            raise ValueError
+      marker = None
+
+      if marker_raw is not None:
+        marker = parse_json(marker_raw)
+        if (type(marker) is not dict
+            or marker.keys() != {"version", "run_id", "intent_sha256", "source_manifest_sha256"}
+            or type(marker["version"]) is not int or marker["version"] != 1
+            or marker["run_id"] != state["run_id"]
+            or type(marker["intent_sha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", marker["intent_sha256"]) is None
+            or type(marker["source_manifest_sha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", marker["source_manifest_sha256"]) is None
+            or canonical_json(marker) != marker_raw):
+          raise ValueError
+
+
+      source_includes = tuple(source_includes)
+      if source_raw is not None:
+        source_document = parse_json(source_raw)
+        source_includes = tuple(entry["path"] for entry in source_document.get("files", [])
+                                if type(entry) is dict and type(entry.get("path")) is str)
+        if capture_source_manifest(includes=source_includes) != source_raw:
+          raise ValueError
+      if intent_raw is None and source_raw is not None and marker_raw is None:
+        # An interrupted pre-seal run may resume only while the captured source is unchanged.
         return
+      if intent_raw is None and source_raw is None:
+        if marker_raw is not None:
+          raise ValueError
+        return
+      if marker_raw is not None and (intent_raw is None or source_raw is None or marker is None
+          or sha256(intent_raw).hexdigest() != marker["intent_sha256"]
+          or sha256(source_raw).hexdigest() != marker["source_manifest_sha256"]):
+        raise ValueError
       if source_raw is None:
+        raise ValueError
+      source_includes = tuple(source_includes)
+      if capture_source_manifest(includes=source_includes) != source_raw:
         raise ValueError
       source = parse_json(source_raw)
       if (type(source) is not dict or source.keys() != {"version", "files"}
           or type(source["version"]) is not int or source["version"] != 1
           or type(source["files"]) is not list
-          or canonical_json(source) != source_raw
-          or capture_source_manifest() != source_raw):
+          or canonical_json(source) != source_raw):
         raise ValueError
       if intent_raw is None:
         # The source manifest is durably installed before the intent; a crash
         # here is safe to resume only while the exact captured inputs still match.
+        if marker_raw is not None:
+          raise ValueError
         return
       intent = parse_json(intent_raw)
-      expected_keys = {"version", "run_id", "profile", "config_sha256", "baseline_sha256",
+      expected_keys = {"document_type", "schema_version", "run_id", "profile", "config_sha256", "baseline_sha256",
                        "projection_sha256", "build_sha256", "test_source_sha256",
                        "source_manifest_sha256", "source_manifest_count", "cli_helper_sha256",
                        "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256",
-                       "test_receipt_sha256", "status", "scope"}
+                       "test_receipt_sha256", "status", "scope", "run_plan_sha256",
+                       "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window"}
+      validate_run_intent_document(intent)
       if (type(intent) is not dict or intent.keys() != expected_keys
-          or type(intent["version"]) is not int or intent["version"] != 1
+          or "run_plan_sha256" not in artifact_hashes
+          or intent["document_type"] != "keycloakctl-local-run-intent"
+          or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
           or intent["run_id"] != state["run_id"] or intent["profile"] != state["profile"]
           or intent["config_sha256"] != state["config_sha256"]
           or intent["baseline_sha256"] != artifact_hashes["baseline_sha256"]
           or intent["projection_sha256"] != artifact_hashes["projection_sha256"]
+          or any(intent[field] != artifact_hashes[field] for field in
+                 ("run_plan_sha256", "baseline_pointer", "target", "operations",
+                  "case_ids", "assigned_operators", "window"))
           or any(type(intent[field]) is not str
                  or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
                  for field in ("build_sha256", "test_source_sha256", "cli_helper_sha256",
@@ -1664,7 +1866,8 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str])
 
 
 def validate_full_intent_input_selection(args: argparse.Namespace, state: dict,
-    config: dict, *, config_raw: bytes) -> dict[str, str]:
+    config: dict, *, config_raw: bytes, baseline_raw: bytes | None = None,
+    projection_raw: bytes | None = None, run_plan_raw: bytes | None = None) -> dict[str, str]:
   """Validate selected local run inputs before preflight/build/test side effects."""
   if state["profile"] not in FULL_PROFILES or args.profile != state["profile"]:
     raise Rejected("full profile does not match")
@@ -1674,20 +1877,49 @@ def validate_full_intent_input_selection(args: argparse.Namespace, state: dict,
     raise Rejected("full requires both baseline and projection")
   if getattr(args, "baseline", None) is None:
     raise Rejected("full requires baseline and projection for intent sealing")
+  if getattr(args, "run_plan", None) is None:
+    raise Rejected("full requires --run-plan")
   try:
     validate_run_intent_inputs(config, state["profile"], config_raw=config_raw)
-    baseline_raw = read_bounded_regular(args.baseline, 65536)
-    projection_raw = read_bounded_regular(args.projection, 65536)
-    return validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+    baseline_raw = (read_bounded_regular(args.baseline, 65536)
+                    if baseline_raw is None else baseline_raw)
+    projection_raw = (read_bounded_regular(args.projection, 65536)
+                      if projection_raw is None else projection_raw)
+    run_plan_path = getattr(args, "run_plan", None)
+    if not run_plan_path:
+      raise Rejected("full requires --run-plan")
+    run_plan_raw = (read_bounded_regular(run_plan_path, 65536)
+                    if run_plan_raw is None else run_plan_raw)
+    artifacts = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+    run_plan = validate_run_plan_bytes(run_plan_raw, state["profile"],
+                                       baseline_raw, projection_raw, config_raw)
+    return {**artifacts, **run_plan}
   except Rejected:
     raise
   except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
     raise Rejected("invalid artifacts or bindings") from None
 
 
+def validate_full_intent_selection_bytes(args, state: dict, config: dict,
+    *, config_raw: bytes, baseline_raw: bytes, projection_raw: bytes,
+    run_plan_raw: bytes) -> dict[str, str]:
+  """Validate already-captured input bytes without reopening caller paths."""
+  if state["profile"] not in FULL_PROFILES or args.profile != state["profile"]:
+    raise Rejected("full profile does not match")
+  if sha256(config_raw).hexdigest() != state["config_sha256"]:
+    raise Rejected("run configuration readback conflict")
+  validate_run_intent_inputs(config, state["profile"], config_raw=config_raw)
+  artifacts = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+  run_plan = validate_run_plan_bytes(run_plan_raw, state["profile"],
+                                     baseline_raw, projection_raw, config_raw)
+  return {**artifacts, **run_plan}
+
+
 SOURCE_MANIFEST_MAX_FILES = 100_000
 SOURCE_MANIFEST_MAX_BYTES = 2 * 1024 * 1024 * 1024
 SOURCE_MANIFEST_MAX_RAW = 32 * 1024 * 1024
+FULL_INPUT_LOCKS_GUARD = threading.Lock()
+FULL_INPUT_LOCKS: dict[str, threading.RLock] = {}
 SOURCE_MANIFEST_EXCLUDED_PREFIXES = (
     ".git/", ".keycloakctl/", "target/", "scripts/__pycache__/",
     "container/__pycache__/", ".pytest_cache/", "container/.cache/resolver-downloads/",
@@ -1695,9 +1927,11 @@ SOURCE_MANIFEST_EXCLUDED_PREFIXES = (
 )
 
 
-def capture_source_manifest(root: Path | None = None) -> bytes:
+def capture_source_manifest(root: Path | None = None, *, excludes: tuple[str, ...] = (),
+                            includes: tuple[str, ...] = ()) -> bytes:
   """Hash tracked and untracked source files after explicit generated exclusions."""
   root = ROOT if root is None else root
+  excluded_prefixes = (*SOURCE_MANIFEST_EXCLUDED_PREFIXES, *excludes)
   commands = (
       ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "-z"],
       ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "--others", "-z"],
@@ -1728,8 +1962,10 @@ def capture_source_manifest(root: Path | None = None) -> bytes:
     except (UnicodeError, ValueError):
       raise Rejected("source manifest path invalid") from None
 
-  excluded = lambda path: path.startswith(SOURCE_MANIFEST_EXCLUDED_PREFIXES)
-  selected = sorted((path for path in paths if not excluded(path)), key=lambda item: item.encode("utf-8"))
+  paths.update(includes)
+  excluded = lambda path: path.startswith(excluded_prefixes)
+  selected = sorted((path for path in paths if not excluded(path) or path in includes),
+                    key=lambda item: item.encode("utf-8"))
   if len(selected) > SOURCE_MANIFEST_MAX_FILES:
     raise Rejected("source manifest exceeds bounds")
   entries = []
@@ -1822,6 +2058,350 @@ def capture_source_manifest(root: Path | None = None) -> bytes:
   return raw
 
 
+def full_input_lock(root: Path) -> threading.RLock:
+  """Serialize full local phases for each canonical source-tree path."""
+  key = str(root.resolve())
+  with FULL_INPUT_LOCKS_GUARD:
+    lock = FULL_INPUT_LOCKS.get(key)
+    if lock is None:
+      lock = threading.RLock()
+      FULL_INPUT_LOCKS[key] = lock
+    return lock
+
+
+def snapshot_run_state(source: Path, destination: Path) -> None:
+  """Copy only regular, run-owned files into a temporary local-phase workspace."""
+  if not source.exists():
+    raise Rejected("run state unavailable for local snapshot")
+  source_info = source.lstat()
+  if not stat.S_ISDIR(source_info.st_mode):
+    raise Rejected("run state unavailable for local snapshot")
+  destination.mkdir(mode=0o700, parents=True)
+  for entry in source.iterdir():
+    info = entry.lstat()
+    target = destination / entry.name
+    if stat.S_ISREG(info.st_mode):
+      target.write_bytes(read_regular(entry, max_bytes=SOURCE_MANIFEST_MAX_BYTES))
+      os.chmod(target, stat.S_IMODE(info.st_mode))
+    elif stat.S_ISDIR(info.st_mode) and entry.name == "build-inputs":
+      target.mkdir(mode=0o700)
+      for artifact in entry.iterdir():
+        artifact_info = artifact.lstat()
+        if not stat.S_ISREG(artifact_info.st_mode):
+          raise Rejected("run build inputs unavailable for local snapshot")
+        copied = target / artifact.name
+        copied.write_bytes(read_regular(artifact, max_bytes=SOURCE_MANIFEST_MAX_BYTES))
+        os.chmod(copied, stat.S_IMODE(artifact_info.st_mode))
+    else:
+      raise Rejected("run state unavailable for local snapshot")
+
+
+def archive_snapshot_build_inputs(snapshot: Path, run_id: str) -> None:
+  """Keep generated provider build inputs with the run for deterministic resume."""
+  artifacts = ("target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar",
+               "target/providers/java-json-canonicalization-1.1.jar",
+               "target/providers/core-3.4.0.jar")
+  paths = [snapshot / relative for relative in artifacts]
+  if not all(path.is_file() and not path.is_symlink() for path in paths):
+    return
+  build_inputs = snapshot / "target/keycloakctl/runs" / run_id / "build-inputs"
+  build_inputs.mkdir(mode=0o700, exist_ok=True)
+  for path in paths:
+    raw = read_regular(path, max_bytes=SOURCE_MANIFEST_MAX_BYTES)
+    destination = build_inputs / path.name
+    if destination.exists():
+      if read_regular(destination, max_bytes=SOURCE_MANIFEST_MAX_BYTES) != raw:
+        raise Rejected("run build input readback conflict")
+    else:
+      write_raw_exclusive(destination, raw, 0o600)
+
+
+def write_raw_exclusive(path: Path, data: bytes, mode: int) -> None:
+  flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+  fd = os.open(path, flags, mode)
+  os.fchmod(fd, mode)
+  with os.fdopen(fd, "wb") as output:
+    output.write(data)
+    output.flush()
+    os.fsync(output.fileno())
+
+
+def install_snapshot_run_state(snapshot: Path, run_id: str) -> None:
+  """Read back phase outputs into the durable run directory without replacement."""
+  source = snapshot / "target/keycloakctl/runs" / run_id
+  target_parts = (*RUNS, run_id)
+  with open_directory(target_parts, create=True) as target_dir:
+    for entry in source.iterdir():
+      info = entry.lstat()
+      if stat.S_ISREG(info.st_mode):
+        raw = read_regular(entry, max_bytes=SOURCE_MANIFEST_MAX_BYTES)
+        if entry.name == "manifest.json":
+          continue
+        try:
+          write_exclusive(target_dir, entry.name, raw)
+        except FileExistsError:
+          if read_regular(entry.name, dir_fd=target_dir,
+                          max_bytes=SOURCE_MANIFEST_MAX_BYTES) != raw:
+            raise Rejected("run state readback conflict") from None
+      elif stat.S_ISDIR(info.st_mode) and entry.name == "build-inputs":
+        try:
+          os.mkdir(entry.name, 0o700, dir_fd=target_dir)
+          os.fsync(target_dir)
+        except FileExistsError:
+          pass
+        build_dir = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=target_dir)
+        try:
+          for artifact in entry.iterdir():
+            if not artifact.is_file() or artifact.is_symlink():
+              raise Rejected("run build inputs unavailable for readback")
+            raw = read_regular(artifact, max_bytes=SOURCE_MANIFEST_MAX_BYTES)
+            try:
+              write_exclusive(build_dir, artifact.name, raw)
+            except FileExistsError:
+              if read_regular(artifact.name, dir_fd=build_dir,
+                              max_bytes=SOURCE_MANIFEST_MAX_BYTES) != raw:
+                raise Rejected("run build input readback conflict") from None
+        finally:
+          os.close(build_dir)
+      else:
+        raise Rejected("run state unavailable for readback")
+  reservation_source = snapshot.joinpath(*RESERVATIONS)
+  for marker in reservation_source.iterdir():
+    if marker.name == run_id:
+      continue
+    raw = read_regular(marker, max_bytes=65536, expected_mode=0o600)
+    with open_directory(RESERVATIONS, create=True) as reservations:
+      try:
+        write_exclusive(reservations, marker.name, raw)
+      except FileExistsError:
+        if read_regular(marker.name, dir_fd=reservations, expected_mode=0o600) != raw:
+          raise Rejected("run-intent readback conflict") from None
+      if read_regular(marker.name, dir_fd=reservations, expected_mode=0o600) != raw:
+        raise Rejected("run-intent readback conflict")
+
+
+@contextmanager
+def full_input_snapshot(source_manifest_raw: bytes, run_id: str, selected_paths: dict[str, bytes]):
+  """Run local phases against a private materialization of the validated inputs."""
+  original_root = ROOT
+  try:
+    from scripts import lifecycle as lifecycle_module
+    original_lifecycle_root = lifecycle_module.ROOT
+  except ImportError:
+    lifecycle_module = None
+    original_lifecycle_root = None
+  try:
+    source = parse_json(source_manifest_raw)
+    if type(source) is not dict or source.keys() != {"version", "files"} \
+        or type(source["files"]) is not list or canonical_json(source) != source_manifest_raw:
+      raise ValueError
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-inputs-") as temporary:
+      snapshot = Path(temporary)
+      entries = source["files"]
+      for entry in entries:
+        if type(entry) is not dict or type(entry.get("path")) is not str:
+          raise ValueError
+        relative = entry["path"]
+        parts = relative.split("/")
+        if (not relative or relative.startswith("/")
+            or any(part in ("", ".", "..") for part in parts)):
+          raise ValueError
+        destination = snapshot.joinpath(*parts)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if entry.get("type") == "symlink":
+          target = entry.get("target")
+          if type(target) is not str or not target or target.startswith("/") or "\\" in target:
+            raise ValueError
+          destination.symlink_to(target)
+          continue
+        if (set(entry) != {"path", "mode", "sha256"}
+            or type(entry.get("mode")) is not str
+            or re.fullmatch(r"0[0-7]{3}", entry["mode"]) is None
+            or type(entry.get("sha256")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is None):
+          raise ValueError
+        source_path = ROOT.joinpath(*parts)
+        raw = read_regular(source_path, max_bytes=SOURCE_MANIFEST_MAX_BYTES)
+        if sha256(raw).hexdigest() != entry["sha256"]:
+          raise Rejected("source inputs changed before local phases")
+        write_raw_exclusive(destination, raw, int(entry["mode"], 8))
+      for relative, raw in selected_paths.items():
+        destination = snapshot.joinpath(*relative.split("/"))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() or destination.is_symlink():
+          if not destination.is_file() or destination.is_symlink() \
+              or read_regular(destination, max_bytes=65536) != raw:
+            raise Rejected("full input snapshot mismatch")
+          continue
+        write_raw_exclusive(destination, raw, 0o600)
+      run_directory = snapshot / "target/keycloakctl/runs" / run_id
+      run_directory.mkdir(mode=0o700, parents=True)
+      actual_run_dir = ROOT.joinpath(*RUNS, run_id)
+      # The reserved run state and build outputs are copied by exact regular-file
+      # readback; no external tree is made visible to the local phase handlers.
+      if not actual_run_dir.is_dir():
+        raise Rejected("run state unavailable for local snapshot")
+      for state_file in actual_run_dir.iterdir():
+        info = state_file.lstat()
+        if not stat.S_ISREG(info.st_mode):
+          raise Rejected("run state unavailable for local snapshot")
+        if state_file.name == "manifest.json":
+          continue
+        write_raw_exclusive(run_directory / state_file.name,
+            read_regular(state_file, max_bytes=SOURCE_MANIFEST_MAX_BYTES),
+            stat.S_IMODE(info.st_mode))
+      original_reservation = ROOT.joinpath(*RESERVATIONS, run_id)
+      reservation_raw = read_regular(original_reservation)
+      reservation = snapshot.joinpath(*RESERVATIONS)
+      reservation.mkdir(mode=0o700, parents=True, exist_ok=True)
+      write_raw_exclusive(reservation / run_id, reservation_raw, 0o600)
+      try:
+        with open_directory(RESERVATIONS) as reservations:
+          marker_raw = read_regular(f"{run_id}.full-sealed", dir_fd=reservations,
+                                   max_bytes=65536, expected_mode=0o600)
+      except FileNotFoundError:
+        marker_raw = None
+      if marker_raw is not None:
+        marker = parse_json(marker_raw)
+        if (type(marker) is not dict or marker.get("run_id") != run_id
+            or marker.keys() != {"version", "run_id", "intent_sha256", "source_manifest_sha256"}
+            or marker.get("version") != 1 or canonical_json(marker) != marker_raw):
+          raise Rejected("run-intent readback conflict")
+        try:
+          write_raw_exclusive(reservation / f"{run_id}.full-sealed", marker_raw, 0o600)
+        except FileExistsError:
+          if read_regular(reservation / f"{run_id}.full-sealed", expected_mode=0o600) != marker_raw:
+            raise Rejected("run-intent readback conflict") from None
+      archived_inputs = snapshot / "target/keycloakctl/runs" / run_id / "build-inputs"
+      if archived_inputs.is_dir():
+        for artifact in archived_inputs.iterdir():
+          if not artifact.is_file() or artifact.is_symlink():
+            raise Rejected("run build inputs unavailable for resume")
+          target = snapshot / "target/providers" / artifact.name
+          target.parent.mkdir(parents=True, exist_ok=True)
+          write_raw_exclusive(target, read_regular(artifact,
+              max_bytes=SOURCE_MANIFEST_MAX_BYTES), 0o600)
+          if artifact.name == "decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar":
+            target = snapshot / "target" / artifact.name
+            write_raw_exclusive(target, read_regular(artifact,
+                max_bytes=SOURCE_MANIFEST_MAX_BYTES), 0o600)
+      else:
+        for relative in ("target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar",
+                         "target/providers/java-json-canonicalization-1.1.jar",
+                         "target/providers/core-3.4.0.jar"):
+          source_artifact = ROOT / relative
+          try:
+            raw = read_regular(source_artifact, max_bytes=SOURCE_MANIFEST_MAX_BYTES)
+          except FileNotFoundError:
+            continue
+          target = snapshot / relative
+          target.parent.mkdir(parents=True, exist_ok=True)
+          write_raw_exclusive(target, raw, stat.S_IMODE(source_artifact.stat().st_mode))
+      common_dir_result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
+          capture_output=True, text=True, check=False)
+      head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+          capture_output=True, text=True, check=False)
+      if common_dir_result.returncode or head.returncode \
+          or not re.fullmatch(r"[0-9a-f]{40,64}", head.stdout.strip()):
+        raise Rejected("source snapshot unavailable")
+      git_init = subprocess.run(["git", "-C", str(snapshot), "init", "-q"],
+          capture_output=True, text=True, check=False)
+      if git_init.returncode:
+        raise Rejected("source snapshot unavailable")
+      git_metadata = snapshot / ".git"
+      alternates = git_metadata / "objects/info/alternates"
+      alternates.parent.mkdir(parents=True, exist_ok=True)
+      alternates.write_text(str((Path(common_dir_result.stdout.strip()) if Path(common_dir_result.stdout.strip()).is_absolute()
+          else ROOT / common_dir_result.stdout.strip()).resolve() / "objects") + "\n", encoding="utf-8")
+      (git_metadata / "HEAD").write_text(head.stdout.strip() + "\n", encoding="ascii")
+      read_tree = subprocess.run(["git", "-C", str(snapshot), "read-tree", "HEAD"],
+          capture_output=True, text=True, check=False)
+      if read_tree.returncode:
+        raise Rejected("source snapshot unavailable")
+      if capture_source_manifest(snapshot, includes=tuple(selected_paths)) != source_manifest_raw:
+        raise Rejected("source inputs changed while snapshotting")
+      globals()["ROOT"] = snapshot
+      if lifecycle_module is not None:
+        lifecycle_module.ROOT = snapshot
+      try:
+        yield snapshot
+      finally:
+        # Preserve generated prerequisites and run evidence even when a stage fails.
+        archive_snapshot_build_inputs(snapshot, run_id)
+        globals()["ROOT"] = original_root
+        if lifecycle_module is not None:
+          lifecycle_module.ROOT = original_lifecycle_root
+        install_snapshot_run_state(snapshot, run_id)
+
+
+  except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    raise Rejected("source snapshot unavailable") from None
+  except Rejected:
+    raise
+  finally:
+    globals()["ROOT"] = original_root
+    if lifecycle_module is not None:
+      lifecycle_module.ROOT = original_lifecycle_root
+
+
+def load_full_input_artifacts(args, config_raw: bytes) -> tuple[bytes, bytes, bytes]:
+  """Capture the exact caller-selected artifact bytes before validation or phases."""
+  baseline_raw = read_bounded_regular(args.baseline, 65536)
+  projection_raw = read_bounded_regular(args.projection, 65536)
+  run_plan_raw = read_bounded_regular(args.run_plan, 65536)
+  if sha256(read_bounded_regular(args.config, MAX_JSON_BYTES)).digest() != sha256(config_raw).digest():
+    raise Rejected("run configuration readback conflict")
+  return baseline_raw, projection_raw, run_plan_raw
+
+
+def input_snapshot_excludes(args) -> tuple[str, ...]:
+  """Exclude externally supplied run inputs from repo capture only when inside ROOT."""
+  excluded = []
+  for value in (args.baseline, args.projection, args.run_plan, args.config):
+    try:
+      path = Path(value)
+      resolved = path if path.is_absolute() else ROOT / path
+      relative = resolved.resolve().relative_to(ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+      continue
+    excluded.append(relative)
+  return tuple(excluded)
+
+
+def full_source_manifest(args) -> bytes:
+  """Capture candidate inputs while binding exact caller-selected artifacts."""
+  return capture_source_manifest(includes=tuple(selected_path_snapshot(args)))
+
+
+def selected_path_snapshot(args) -> dict[str, bytes]:
+  """Preserve caller-selected artifacts even if their files change mid-run."""
+  captured = {}
+  for argument, limit in (("baseline", 65536), ("projection", 65536),
+                          ("run_plan", 65536), ("config", MAX_JSON_BYTES)):
+    value = getattr(args, argument, None)
+    if value is None:
+      continue
+    path = Path(value)
+    resolved = path if path.is_absolute() else ROOT / path
+    try:
+      relative = resolved.resolve().relative_to(ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+      continue
+    captured[relative] = read_bounded_regular(resolved, limit)
+  return captured
+
+
+def full_source_snapshot(args) -> tuple[bytes, dict[str, bytes]]:
+  """Atomically serialize full invocations and bind an immutable local snapshot."""
+  with full_input_lock(ROOT):
+    selected = selected_path_snapshot(args)
+    source_raw = full_source_manifest(args)
+    if selected != selected_path_snapshot(args):
+      raise Rejected("full input selection changed during snapshot")
+    return source_raw, selected
+
+
 def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
                           artifact_hashes: dict[str, str]) -> None:
   """Bind source and artifact inputs with read-back verified local build/test receipts."""
@@ -1831,19 +2411,31 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
   test_receipt = read_test_receipt(state, bundle)
   if test_receipt is None:
     raise Rejected("verified local test required before run-intent")
-  if capture_source_manifest() != source_manifest_raw:
-    raise Rejected("source inputs changed during full run")
+
   source_manifest = parse_json(source_manifest_raw)
   if type(source_manifest) is not dict or canonical_json(source_manifest) != source_manifest_raw:
     raise Rejected("source manifest invalid")
+  baseline_raw = state["baseline_raw"]
+  projection_raw = state["projection_raw"]
+  config_raw = state["config_raw"]
+  run_plan_raw = state["run_plan_raw"]
+  plan = validate_run_plan_bytes(run_plan_raw,
+                                 state["profile"], baseline_raw, projection_raw, config_raw)
+  if (sha256(baseline_raw).hexdigest() != artifact_hashes["baseline_sha256"]
+      or sha256(projection_raw).hexdigest() != artifact_hashes["projection_sha256"]
+      or sha256(config_raw).hexdigest() != state["config_sha256"]
+      or any(artifact_hashes.get(field) != value for field, value in plan.items())):
+    raise Rejected("run-intent input selection changed")
   source_sha256 = sha256(source_manifest_raw).hexdigest()
   intent = {
-      "version": 1,
+      "document_type": "keycloakctl-local-run-intent",
+      "schema_version": 1,
       "run_id": state["run_id"],
       "profile": state["profile"],
       "config_sha256": state["config_sha256"],
       "baseline_sha256": artifact_hashes["baseline_sha256"],
       "projection_sha256": artifact_hashes["projection_sha256"],
+      **plan,
       "build_sha256": sha256(canonical_json(bundle)).hexdigest(),
       "test_source_sha256": test_receipt["test_source_sha256"],
       "source_manifest_sha256": source_sha256,
@@ -1856,6 +2448,7 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
       "status": "verified",
       "scope": "local-only",
   }
+  validate_run_intent_document(intent)
   raw = canonical_json(intent)
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
@@ -1872,9 +2465,38 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
       try:
         write_exclusive(directory, "run-intent.json", raw)
       except FileExistsError:
-        if read_regular("run-intent.json", dir_fd=directory) != raw:
+        if read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600) != raw:
           raise Rejected("run-intent readback conflict") from None
-      if read_regular("run-intent.json", dir_fd=directory) != raw:
+        intent_info = os.stat("run-intent.json", dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(intent_info.st_mode) or stat.S_IMODE(intent_info.st_mode) != 0o600:
+          raise Rejected("run-intent permissions invalid")
+      if read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600) != raw:
+        raise Rejected("run-intent readback conflict")
+      intent_info = os.stat("run-intent.json", dir_fd=directory, follow_symlinks=False)
+      if not stat.S_ISREG(intent_info.st_mode) or stat.S_IMODE(intent_info.st_mode) != 0o600:
+        raise Rejected("run-intent permissions invalid")
+    marker_raw = canonical_json({"version": 1, "run_id": state["run_id"],
+                                 "intent_sha256": sha256(raw).hexdigest(),
+                                 "source_manifest_sha256": sha256(source_manifest_raw).hexdigest()})
+    marker_path = ROOT / "target/keycloakctl/runs" / state["run_id"] / "full-seal-marker.json"
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      try:
+        write_exclusive(directory, "full-seal-marker.json", marker_raw)
+      except FileExistsError:
+        if read_regular("full-seal-marker.json", dir_fd=directory,
+                        max_bytes=65536, expected_mode=0o600) != marker_raw:
+          raise Rejected("run-intent readback conflict") from None
+      if read_regular("full-seal-marker.json", dir_fd=directory,
+                      max_bytes=65536, expected_mode=0o600) != marker_raw:
+        raise Rejected("run-intent readback conflict")
+    marker_name = f"{state['run_id']}.full-sealed"
+    with open_directory(RESERVATIONS) as reservations:
+      try:
+        write_exclusive(reservations, marker_name, marker_raw)
+      except FileExistsError:
+        if read_regular(marker_name, dir_fd=reservations, expected_mode=0o600) != marker_raw:
+          raise Rejected("run-intent readback conflict") from None
+      if read_regular(marker_name, dir_fd=reservations, expected_mode=0o600) != marker_raw:
         raise Rejected("run-intent readback conflict")
   except OSError:
     raise Rejected("run-intent storage unavailable") from None
@@ -1905,10 +2527,23 @@ def main(argv: list[str] | None = None) -> int:
         config, config_raw = load_config_source(args.config, args.profile)
         provisional_state = {"profile": config["profile"],
                              "config_sha256": sha256(config_raw).hexdigest()}
-        artifact_hashes = validate_full_intent_input_selection(
-            args, provisional_state, config, config_raw=config_raw)
-        source_manifest_raw = capture_source_manifest()
+        artifact_hashes = {}
+        if getattr(args, "run_plan", None) is None:
+          raise Rejected("full requires --run-plan")
+        provisional_state.update({"baseline_path": args.baseline, "projection_path": args.projection,
+                                  "run_plan_path": args.run_plan, "config_path": args.config})
+        baseline_raw, projection_raw, run_plan_raw = load_full_input_artifacts(args, config_raw)
+        artifact_hashes = validate_full_intent_selection_bytes(args, provisional_state, config,
+            config_raw=config_raw, baseline_raw=baseline_raw,
+            projection_raw=projection_raw, run_plan_raw=run_plan_raw)
+        source_manifest_raw, selected_paths = full_source_snapshot(args)
         state = create_run(config, config_raw=config_raw)
+        state["source_manifest_raw"] = source_manifest_raw
+        state.update({"baseline_path": args.baseline, "projection_path": args.projection,
+                      "run_plan_path": args.run_plan, "config_path": args.config,
+                      "baseline_raw": baseline_raw, "projection_raw": projection_raw,
+                      "run_plan_raw": run_plan_raw, "config_raw": config_raw,
+                      "input_path_excludes": tuple(selected_paths)})
         print(state["run_id"], flush=True)
       else:
         state, config = checked_run(args)
@@ -1917,16 +2552,40 @@ def main(argv: list[str] | None = None) -> int:
         if config is None:
           raise Rejected("full requires --config")
         config, config_raw = load_config_source(args.config, state["profile"])
-        artifact_hashes = validate_full_intent_input_selection(
-            args, state, config, config_raw=config_raw)
-        validate_persisted_full_intent(state, artifact_hashes)
-        source_manifest_raw = capture_source_manifest()
-      if state["profile"] not in FULL_PROFILES:
-        raise Rejected("full profile does not match")
-      perform_local_preflight(config, state["profile"])
-      perform_build(state, config)
-      perform_test(state, config)
-      seal_local_run_intent(state, source_manifest_raw, artifact_hashes)
+        baseline_raw, projection_raw, run_plan_raw = load_full_input_artifacts(args, config_raw)
+        input_plan = validate_run_plan_bytes(run_plan_raw, state["profile"],
+                                             baseline_raw, projection_raw, config_raw)
+        artifacts = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+        # Recheck config digest after validation; validate_artifact_bytes is pure
+        # but the input file may otherwise be replaced before subsequent work.
+        if sha256(config_raw).hexdigest() != state["config_sha256"]:
+          raise Rejected("run configuration readback conflict")
+        artifact_hashes = {**artifacts, **input_plan}
+        validate_persisted_full_intent(state, artifact_hashes,
+            source_includes=tuple(selected_path_snapshot(args)))
+        state.update({"baseline_path": args.baseline, "projection_path": args.projection,
+                      "run_plan_path": args.run_plan, "config_path": args.config,
+                      "baseline_raw": baseline_raw, "projection_raw": projection_raw,
+                      "run_plan_raw": run_plan_raw, "config_raw": config_raw})
+        source_manifest_raw, selected_paths = full_source_snapshot(args)
+        state["source_manifest_raw"] = source_manifest_raw
+        state["input_path_excludes"] = tuple(selected_paths)
+      excludes = input_snapshot_excludes(args)
+      with full_input_lock(ROOT):
+        selected_paths_snapshot = selected_path_snapshot(args)
+        current_manifest = full_source_manifest(args)
+        if current_manifest != state["source_manifest_raw"]:
+          raise Rejected("source inputs changed before local phases")
+        selected_paths = selected_path_snapshot(args)
+        if selected_paths != selected_paths_snapshot:
+          raise Rejected("full input selection changed during snapshot")
+        with full_input_snapshot(state["source_manifest_raw"], state["run_id"], selected_paths_snapshot):
+          perform_local_preflight(config, state["profile"])
+          perform_build(state, config)
+          perform_test(state, config)
+          if capture_source_manifest(includes=tuple(selected_paths_snapshot)) != state["source_manifest_raw"]:
+            raise Rejected("source inputs changed during local phases")
+          seal_local_run_intent(state, state["source_manifest_raw"], artifact_hashes)
       print("full verified; local run-intent sealed; no remote operations performed")
     elif args.command == "promote":
       authorize("promote", args)

@@ -151,8 +151,11 @@ class FullLocalOnlyTest(unittest.TestCase):
   def _full_artifact_fixture(self, root, config_raw=None, profile="dev"):
     schema_dir = root / "config/keycloakctl"
     schema_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("issue74-artifact.schema.json", "config.schema.json"):
-      shutil.copy2(ROOT / "config/keycloakctl" / name, schema_dir / name)
+    for name in ("issue74-artifact.schema.json", "issue74-run-intent.schema.json",
+                 "issue74-local-run-plan.schema.json", "config.schema.json"):
+      source = ROOT / "config/keycloakctl" / name
+      if source.exists():
+        shutil.copy2(source, schema_dir / name)
     fixture = ArtifactValidationCliTest()
     fixture.setUp()
     self.addCleanup(fixture.doCleanups)
@@ -164,6 +167,20 @@ class FullLocalOnlyTest(unittest.TestCase):
     fixture.baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
     fixture.baseline["case_inventory"]["sha256"] = sha256(fixture.projection_bytes()).hexdigest()
     fixture.write_artifacts()
+    case_ids = list(fixture.CASE_IDS) if profile == "qualification" else []
+    operations = ["local-preflight", "local-build", "local-test"]
+    run_plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 1,
+                "profile": profile, "scope": "local-only", "operations": operations,
+                "case_ids": case_ids,
+                "assigned_operators": {"principals": ["run-operator@example.invalid"],
+                                        "scope_ref": "opaque-run-scope-01"},
+                "window": {"starts_at": "2026-12-01T00:00:00Z",
+                           "ends_at": "2026-12-01T01:00:00Z",
+                           "cleanup_grace": {"starts_at": "2026-12-01T01:00:00Z",
+                                             "ends_at": "2026-12-01T01:15:00Z"}}}
+    plan_path = root / "target/keycloakctl-local-run-plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_bytes(keycloakctl_cli.canonical_json(run_plan))
     (root / "scripts").mkdir(exist_ok=True)
     for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py"):
       path = root / relative
@@ -174,7 +191,8 @@ class FullLocalOnlyTest(unittest.TestCase):
   def _run_full_with_artifacts(self, state, config_path, baseline_path, projection_path):
     args = ["full", "--profile", state["profile"], "--run-id", state["run_id"],
             "--config", str(config_path), "--baseline", str(baseline_path),
-            "--projection", str(projection_path)]
+            "--projection", str(projection_path), "--run-plan",
+            str(Path(config_path).parent / "target/keycloakctl-local-run-plan.json")]
     return keycloakctl_cli.main(args)
 
   def test_full_readiness_and_qualification_seal_real_local_intent(self):
@@ -222,7 +240,8 @@ class FullLocalOnlyTest(unittest.TestCase):
                 patch.object(keycloakctl_cli, "perform_preflight", side_effect=AssertionError("remote preflight reached")),
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
             result = keycloakctl_cli.main(["full", "--profile", profile, "--new-run", "--config", str(config_path),
-                "--baseline", str(baseline), "--projection", str(projection)])
+                "--baseline", str(baseline), "--projection", str(projection), "--run-plan",
+                str(root / "target/keycloakctl-local-run-plan.json")])
           self.assertEqual(0, result, errors.getvalue())
           self.assertEqual(["local-preflight", "build", "test"], events)
           self.assertIn("no remote operations performed", output.getvalue())
@@ -230,10 +249,61 @@ class FullLocalOnlyTest(unittest.TestCase):
           run_dir = root / "target/keycloakctl/runs" / run_id
           intent_raw = (run_dir / "run-intent.json").read_bytes()
           intent = json.loads(intent_raw)
+          baseline_document = json.loads(baseline.read_bytes())
+          run_plan_raw = (root / "target/keycloakctl-local-run-plan.json").read_bytes()
+          plan = json.loads(run_plan_raw)
           source_raw = (run_dir / "source-manifest.json").read_bytes()
+          self.assertEqual({"document_type", "schema_version", "run_id", "profile",
+                            "config_sha256", "baseline_sha256", "projection_sha256",
+                            "run_plan_sha256", "baseline_pointer", "target", "operations",
+                            "case_ids", "assigned_operators", "window", "build_sha256",
+                            "test_source_sha256", "source_manifest_sha256",
+                            "source_manifest_count", "cli_helper_sha256", "provider_image_id",
+                            "rp_fixture_image_id", "build_receipt_sha256", "test_receipt_sha256",
+                            "status", "scope"}, set(intent))
           self.assertEqual("local-only", intent["scope"])
           self.assertEqual("verified", intent["status"])
+          self.assertEqual("keycloakctl-local-run-intent", intent["document_type"])
+          self.assertEqual(1, intent["schema_version"])
+          self.assertEqual({"baseline_id": baseline_document["baseline_id"],
+                            "revision": baseline_document["revision"],
+                            "sha256": sha256(baseline.read_bytes()).hexdigest()},
+                           intent["baseline_pointer"])
+          self.assertEqual(baseline_document["target"], intent["target"])
+          self.assertEqual(plan["assigned_operators"], intent["assigned_operators"])
+          self.assertNotEqual(baseline_document["access_policy"]["caller_principals"],
+                              intent["assigned_operators"]["principals"])
+          self.assertNotEqual(baseline_document["access_policy"]["operator_scope_ref"],
+                              intent["assigned_operators"]["scope_ref"])
+          self.assertEqual(plan["operations"], intent["operations"])
+          self.assertEqual(plan["case_ids"], intent["case_ids"])
+          self.assertEqual(plan["window"], intent["window"])
+          expected_case_ids = list(ArtifactValidationCliTest.CASE_IDS) if profile == "qualification" else []
+          self.assertEqual(expected_case_ids, intent["case_ids"])
+          self.assertEqual(sha256(run_plan_raw).hexdigest(), intent["run_plan_sha256"])
+          for field, raw in (("baseline_sha256", baseline.read_bytes()),
+                             ("projection_sha256", projection.read_bytes()),
+                             ("run_plan_sha256", run_plan_raw)):
+            self.assertEqual(sha256(raw).hexdigest(), intent[field])
           self.assertEqual(sha256(source_raw).hexdigest(), intent["source_manifest_sha256"])
+          secret_marker = "runplan-secret-marker-91d6b4f3-{{synthetic}}"
+          sensitive_baseline = json.loads(baseline.read_bytes())
+          sensitive_baseline["access_policy"]["caller_principals"] = [secret_marker]
+          sensitive_baseline["access_policy"]["operator_scope_ref"] = "restricted/" + secret_marker
+          sensitive_baseline_raw = (json.dumps(sensitive_baseline, sort_keys=True) + "\n").encode()
+          sensitive_baseline_path = root / "target/sensitive-baseline.json"
+          sensitive_baseline_path.write_bytes(sensitive_baseline_raw)
+          sensitive_plan_path = root / "target/sensitive-plan.json"
+          sensitive_plan = json.loads(run_plan_raw)
+          sensitive_plan_raw = keycloakctl_cli.canonical_json(sensitive_plan)
+          sensitive_plan_path.write_bytes(sensitive_plan_raw)
+          self.assertNotIn(secret_marker.encode(), intent_raw)
+          self.assertNotIn(secret_marker.encode(), sensitive_plan_raw)
+          self.assertIn(secret_marker.encode(), sensitive_baseline_raw)
+          self.assertNotIn(run_plan_raw, intent_raw)
+          self.assertNotIn(config_raw, intent_raw)
+          self.assertNotIn(baseline.read_bytes(), intent_raw)
+          self.assertNotIn(projection.read_bytes(), intent_raw)
           state_config_hash = sha256(config_raw).hexdigest()
           verified_build = keycloakctl_cli.read_build_bundle({"run_id": run_id, "config_sha256": state_config_hash})
           verified_test = keycloakctl_cli.read_test_receipt({"run_id": run_id, "config_sha256": state_config_hash}, verified_build)
@@ -243,8 +313,21 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertEqual(sha256(keycloakctl_cli.canonical_json(verified_test)).hexdigest(), intent["test_receipt_sha256"])
           keycloakctl_cli.validate_persisted_full_intent(
               keycloakctl_cli.checked_run(type("Args", (), {"run_id": run_id, "config": str(config_path), "command": "full"})())[0],
-              {"baseline_sha256": intent["baseline_sha256"], "projection_sha256": intent["projection_sha256"]})
+              {"baseline_sha256": intent["baseline_sha256"], "projection_sha256": intent["projection_sha256"],
+               "run_plan_sha256": intent["run_plan_sha256"],
+               "baseline_pointer": intent["baseline_pointer"], "target": intent["target"],
+               "operations": intent["operations"], "case_ids": intent["case_ids"],
+               "assigned_operators": intent["assigned_operators"], "window": intent["window"]},
+              source_includes=tuple(keycloakctl_cli.selected_path_snapshot(type("Args", (), {
+                  "baseline": str(baseline), "projection": str(projection),
+                  "run_plan": str(root / "target/keycloakctl-local-run-plan.json"),
+                  "config": str(config_path)})()).keys())
+          )
           self.assertEqual(0o600, (run_dir / "run-intent.json").stat().st_mode & 0o777)
+          self.assertEqual(0o600, (run_dir / "source-manifest.json").stat().st_mode & 0o777)
+          sealed_marker = root / ".keycloakctl/run-ids" / f"{run_id}.full-sealed"
+          self.assertTrue(sealed_marker.is_file())
+          self.assertEqual(0o600, sealed_marker.stat().st_mode & 0o777)
 
   def test_public_full_new_run_requires_artifacts_before_creating_run_state(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-required-artifacts-") as temporary:
@@ -268,6 +351,36 @@ class FullLocalOnlyTest(unittest.TestCase):
           keycloakctl_cli.make_parser().parse_args(["full", "--help"])
       self.assertIn("--baseline FILE", help_output.getvalue())
       self.assertIn("--projection FILE", help_output.getvalue())
+      self.assertIn("--run-plan FILE", help_output.getvalue())
+
+  def test_public_full_rejects_config_profile_mismatch_before_allocating_run(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-profile-mismatch-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_schema", return_value={"required": ["version", "profile"],
+               "properties": {"version": {"const": 1}, "profile": {"enum": ["dev", "ci"]},
+                              "engine": {"enum": ["podman", "docker"]}}}):
+        _, _, baseline, projection = self._full_artifact_fixture(root, profile="ci")
+        config_path = root / "runtime.json"
+        config_raw = keycloakctl_cli.canonical_json({"version": 1, "profile": "ci", "engine": "docker"})
+        config_path.write_bytes(config_raw)
+        with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+              patch.object(keycloakctl_cli, "perform_build") as build,
+              patch.object(keycloakctl_cli, "perform_test") as test,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
+              "--config", str(config_path), "--baseline", str(baseline),
+              "--projection", str(projection), "--run-plan",
+              str(root / "target/keycloakctl-local-run-plan.json")])
+        self.assertEqual(2, result)
+        self.assertEqual("", output.getvalue())
+        self.assertIn("configuration profile does not match", errors.getvalue())
+        self.assertFalse((root / "target/keycloakctl/runs").exists())
+        self.assertFalse((root / "target/keycloakctl/reservations").exists())
+        preflight.assert_not_called()
+        build.assert_not_called()
+        test.assert_not_called()
 
   def test_public_full_new_run_rejects_bad_artifacts_before_reservation_or_local_phases(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-new-run-invalid-") as temporary:
@@ -302,7 +415,8 @@ class FullLocalOnlyTest(unittest.TestCase):
                   redirect_stderr(io.StringIO()) as errors):
               result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
                   "--config", str(config_path), "--baseline", str(baseline_path),
-                  "--projection", str(projection_path)])
+                  "--projection", str(projection_path), "--run-plan",
+                  str(root / "target/keycloakctl-local-run-plan.json")])
             self.assertEqual(2, result)
             self.assertEqual("", output.getvalue())
             self.assertEqual("error: invalid artifacts or bindings\n", errors.getvalue())
@@ -330,7 +444,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                         "-c", "user.name=Test", "commit", "-qm", "fixture"], check=True)
         write_exclusive = keycloakctl_cli.write_exclusive
 
-        def interrupt_before_intent(directory, name, data):
+        def interrupt_before_seal(directory, name, data):
           if name == "run-intent.json":
             raise OSError("simulated interruption before run-intent write")
           write_exclusive(directory, name, data)
@@ -353,7 +467,7 @@ class FullLocalOnlyTest(unittest.TestCase):
               patch.object(keycloakctl_cli, "perform_test"),
               patch.object(keycloakctl_cli, "read_build_bundle", return_value=build),
               patch.object(keycloakctl_cli, "read_test_receipt", return_value=test),
-              patch.object(keycloakctl_cli, "write_exclusive", side_effect=interrupt_before_intent),
+              patch.object(keycloakctl_cli, "write_exclusive", side_effect=interrupt_before_seal),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as first_errors):
           first = self._run_full_with_artifacts(state, config_path, baseline_path, projection_path)
         self.assertEqual(2, first)
@@ -390,8 +504,12 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual(0, resumed, errors.getvalue())
         self.assertIn("full verified; local run-intent sealed", output.getvalue())
         preflight.assert_called_once_with(config, "dev")
-        build_phase.assert_called_once_with(state, config)
-        test_phase.assert_called_once_with(state, config)
+        self.assertEqual(state["run_id"], build_phase.call_args.args[0]["run_id"])
+        self.assertEqual(config, build_phase.call_args.args[1])
+        self.assertEqual(1, build_phase.call_count)
+        self.assertEqual(state["run_id"], test_phase.call_args.args[0]["run_id"])
+        self.assertEqual(config, test_phase.call_args.args[1])
+        self.assertEqual(1, test_phase.call_count)
         self.assertEqual(manifest_before, manifest_path.read_bytes())
         intent = json.loads(intent_path.read_bytes())
         self.assertEqual(sha256(manifest_before).hexdigest(), intent["source_manifest_sha256"])
@@ -418,8 +536,12 @@ class FullLocalOnlyTest(unittest.TestCase):
           resumed_again = self._run_full_with_artifacts(state, config_path, baseline_path, projection_path)
         self.assertEqual(0, resumed_again, resume_errors.getvalue())
         preflight.assert_called_once_with(config, "dev")
-        build_phase.assert_called_once_with(state, config)
-        test_phase.assert_called_once_with(state, config)
+        self.assertEqual(state["run_id"], build_phase.call_args.args[0]["run_id"])
+        self.assertEqual(config, build_phase.call_args.args[1])
+        self.assertEqual(1, build_phase.call_count)
+        self.assertEqual(state["run_id"], test_phase.call_args.args[0]["run_id"])
+        self.assertEqual(config, test_phase.call_args.args[1])
+        self.assertEqual(1, test_phase.call_count)
         self.assertEqual(intent_before, intent_path.read_bytes())
         self.assertEqual(manifest_before, manifest_path.read_bytes())
         intent_path.chmod(0o644)
@@ -588,6 +710,560 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual(prior_intent, intent_path.read_bytes())
         self.assertEqual(prior_manifest, manifest_path.read_bytes())
 
+  def test_public_full_rejects_changed_valid_run_plan_before_local_phases_and_preserves_seal(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-run-plan-conflict-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_schema", return_value={"required": ["version", "profile"],
+               "properties": {"version": {"const": 1}, "profile": {"enum": ["dev", "ci"]},
+                              "engine": {"enum": ["podman", "docker"]}}}):
+        config, config_raw, baseline, projection = self._full_artifact_fixture(root)
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        (root / ".gitignore").write_text("target/\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(root), "-c", "user.email=test@example.invalid",
+                        "-c", "user.name=Test", "commit", "-qm", "fixture"], check=True)
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+        build_record = {"version": 1, "run_id": state["run_id"], "status": "complete",
+                        "images": {"provider": {"image_id": "sha256:" + "1" * 64},
+                                   "rp-fixture": {"image_id": "sha256:" + "2" * 64}},
+                        "receipt": {"version": 1, "run_id": state["run_id"], "status": "complete"},
+                        "records": {"provider": {"image_id": "sha256:" + "1" * 64},
+                                    "rp-fixture": {"image_id": "sha256:" + "2" * 64}}}
+        test_record = {"version": 1, "run_id": state["run_id"], "status": "complete",
+                       "test_source_sha256": "a" * 64}
+        with (patch.object(keycloakctl_cli, "perform_local_preflight"),
+              patch.object(keycloakctl_cli, "perform_build"),
+              patch.object(keycloakctl_cli, "perform_test"),
+              patch.object(keycloakctl_cli, "read_build_bundle", return_value=build_record),
+              patch.object(keycloakctl_cli, "read_test_receipt", return_value=test_record),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+          result = self._run_full_with_artifacts(state, config_path, baseline, projection)
+        self.assertEqual(0, result, errors.getvalue())
+        run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+        intent_path, manifest_path = run_dir / "run-intent.json", run_dir / "source-manifest.json"
+        before = intent_path.read_bytes(), manifest_path.read_bytes()
+
+        run_plan_path = root / "target/keycloakctl-local-run-plan.json"
+        original_plan = run_plan_path.read_bytes()
+        original_baseline = baseline.read_bytes()
+        mutations = {
+            "assigned-operators": ("plan", lambda item: item["assigned_operators"].update(
+                principals=["changed-operator@example.invalid"], scope_ref="changed-scope"), True),
+            "normal-window": ("plan", lambda item: item["window"].update(
+                ends_at="2026-12-01T01:30:00Z", cleanup_grace={
+                    "starts_at": "2026-12-01T01:30:00Z", "ends_at": "2026-12-01T01:45:00Z"}), True),
+            "normal-window-order": ("plan", lambda item: item["window"].update(
+                starts_at="2026-12-01T01:00:00Z"), False),
+            "cleanup-window": ("plan", lambda item: item["window"]["cleanup_grace"].update(
+                ends_at="2026-12-01T01:30:00Z"), True),
+            "cleanup-window-before-normal-end": ("plan", lambda item: item["window"]["cleanup_grace"].update(
+                starts_at="2026-12-01T00:30:00Z"), False),
+            "profile": ("plan", lambda item: item.update(profile="ci"), False),
+            "operations": ("plan", lambda item: item.update(operations=["local-preflight", "local-build"]), False),
+            "case-profile": ("plan", lambda item: item.update(case_ids=list(ArtifactValidationCliTest.CASE_IDS)), False),
+            "target": ("baseline", lambda item: item["target"].update(os_account="different-operator"), True),
+            "baseline-acl": ("baseline", lambda item: (
+                item["access_policy"].update(caller_principals=["changed-baseline-caller@example.invalid"],
+                                              operator_scope_ref="changed-baseline-scope")), True),
+        }
+        for name, (source, mutate, schema_valid) in mutations.items():
+          with self.subTest(binding_group=name):
+            run_plan_path.write_bytes(original_plan)
+            baseline.write_bytes(original_baseline)
+            candidate = json.loads(original_plan if source == "plan" else original_baseline)
+            mutate(candidate)
+            if source == "plan":
+              run_plan_path.write_bytes(keycloakctl_cli.canonical_json(candidate))
+            else:
+              baseline.write_bytes((json.dumps(candidate, sort_keys=True) + "\n").encode())
+            if name == "baseline-acl":
+              resolved = keycloakctl_cli.validate_run_plan_bytes(
+                  run_plan_path.read_bytes(), state["profile"], baseline.read_bytes(),
+                  projection.read_bytes(), config_path.read_bytes())
+              original_plan_value = json.loads(original_plan)
+              self.assertEqual(original_plan_value["assigned_operators"], resolved["assigned_operators"])
+              self.assertNotEqual(sha256(original_baseline).hexdigest(),
+                                  resolved["baseline_pointer"]["sha256"])
+            with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+                  patch.object(keycloakctl_cli, "perform_build") as build,
+                  patch.object(keycloakctl_cli, "perform_test") as test,
+                  patch.object(keycloakctl_cli, "read_build_bundle", return_value=build_record),
+                  patch.object(keycloakctl_cli, "read_test_receipt", return_value=test_record),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as changed_errors):
+              rejected = self._run_full_with_artifacts(state, config_path, baseline, projection)
+            self.assertEqual(2, rejected)
+            expected_diagnostic = "run-intent readback conflict" if schema_valid else "invalid local run plan"
+            self.assertIn(expected_diagnostic, changed_errors.getvalue())
+            preflight.assert_not_called()
+            build.assert_not_called()
+            test.assert_not_called()
+            self.assertEqual(before, (intent_path.read_bytes(), manifest_path.read_bytes()))
+        run_plan_path.write_bytes(original_plan)
+        baseline.write_bytes(original_baseline)
+
+        sealed_payloads = {"run-intent.json": intent_path.read_bytes(),
+                           "source-manifest.json": manifest_path.read_bytes()}
+        for missing_name, retained_name in (("run-intent.json", "source-manifest.json"),
+                                            ("source-manifest.json", "run-intent.json")):
+          with self.subTest(missing_sealed_payload=missing_name):
+            missing_path = run_dir / missing_name
+            missing_path.unlink()
+            with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+                  patch.object(keycloakctl_cli, "perform_build") as build_phase,
+                  patch.object(keycloakctl_cli, "perform_test") as test_phase,
+                  redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+              partial_resume = self._run_full_with_artifacts(
+                  state, config_path, baseline, projection)
+            self.assertEqual(2, partial_resume)
+            self.assertIn("run-intent readback conflict", errors.getvalue())
+            self.assertEqual("", output.getvalue())
+            preflight.assert_not_called()
+            build_phase.assert_not_called()
+            test_phase.assert_not_called()
+            self.assertEqual(sealed_payloads[retained_name],
+                             (run_dir / retained_name).read_bytes())
+            self.assertFalse(missing_path.exists())
+            missing_path.write_bytes(sealed_payloads[missing_name])
+            missing_path.chmod(0o600)
+
+        # Deleting both seal payloads must not turn a completed run into an
+        # apparently unsealed run that can be rebound to new target/operators.
+        intent_path.unlink()
+        manifest_path.unlink()
+        changed_baseline = json.loads(original_baseline)
+        changed_baseline["target"]["os_account"] = "replacement-target-user"
+        baseline.write_text(json.dumps(changed_baseline, sort_keys=True) + "\n", encoding="utf-8")
+        changed_plan = json.loads(original_plan)
+        changed_plan["assigned_operators"] = {
+            "principals": ["replacement-operator@example.invalid"],
+            "scope_ref": "replacement-scope"}
+        changed_plan["window"] = {
+            "starts_at": "2026-12-02T00:00:00Z",
+            "ends_at": "2026-12-02T01:30:00Z",
+            "cleanup_grace": {"starts_at": "2026-12-02T01:30:00Z",
+                              "ends_at": "2026-12-02T01:45:00Z"}}
+        run_plan_path.write_bytes(keycloakctl_cli.canonical_json(changed_plan))
+        with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+              patch.object(keycloakctl_cli, "perform_build") as build_phase,
+              patch.object(keycloakctl_cli, "perform_test") as test_phase,
+              patch.object(keycloakctl_cli, "read_build_bundle", return_value=build_record),
+              patch.object(keycloakctl_cli, "read_test_receipt", return_value=test_record),
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          deleted_seal_resume = self._run_full_with_artifacts(
+              state, config_path, baseline, projection)
+        self.assertEqual(2, deleted_seal_resume)
+        self.assertIn("run-intent readback conflict", errors.getvalue())
+        self.assertEqual("", output.getvalue())
+        preflight.assert_not_called()
+        build_phase.assert_not_called()
+        test_phase.assert_not_called()
+        self.assertFalse(intent_path.exists())
+        self.assertFalse(manifest_path.exists())
+
+  def test_public_full_rejects_runtime_target_contradictions_before_allocating_run(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-target-binding-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        config, config_raw, baseline_path, projection_path = self._full_artifact_fixture(
+            root, profile="readiness")
+        config_path = root / "runtime.json"
+        baseline = json.loads(baseline_path.read_bytes())
+        baseline["target"]["ip_address"] = "100.64.12.100"
+        remote = {"target_host": "ssh-alias", "target_dns_name": baseline["target"]["dns_name"],
+                  "target_user": baseline["target"]["os_account"],
+                  "target_ip": baseline["target"]["ip_address"]}
+        base_config = {"version": 1, "profile": "readiness", "engine": "podman",
+                       "remote": remote}
+        config_raw = keycloakctl_cli.canonical_json(base_config)
+        config_path.write_bytes(config_raw)
+        baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
+        baseline_path.write_text(json.dumps(baseline, sort_keys=True) + "\n", encoding="utf-8")
+        (root / ".gitignore").write_text("target/\\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(root), "-c", "user.email=test@example.invalid",
+                        "-c", "user.name=Test", "commit", "-qm", "fixture"], check=True)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+          valid = keycloakctl_cli.main(["validate-artifacts", "--baseline", str(baseline_path),
+              "--projection", str(projection_path), "--config", str(config_path)])
+        self.assertEqual(0, valid, errors.getvalue())
+        self.assertEqual("artifacts valid\n", output.getvalue())
+        cases = {
+            "dns-name": {**remote, "target_dns_name": "other.example.net"},
+            "os-account": {**remote, "target_user": "other-operator"},
+            "ip-address": {**remote, "target_ip": "100.64.12.101"},
+        }
+        for name, conflicting_remote in cases.items():
+          with self.subTest(field=name):
+            candidate = {**base_config, "remote": conflicting_remote}
+            config_raw = keycloakctl_cli.canonical_json(candidate)
+            config_path.write_bytes(config_raw)
+            candidate_baseline = json.loads(json.dumps(baseline))
+            candidate_baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
+            baseline_path.write_text(json.dumps(candidate_baseline, sort_keys=True) + "\n",
+                                     encoding="utf-8")
+            state = keycloakctl_cli.create_run(candidate, config_raw=config_raw)
+            with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+                  patch.object(keycloakctl_cli, "perform_build") as build,
+                  patch.object(keycloakctl_cli, "perform_test") as test,
+                  redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+              result = keycloakctl_cli.main(["full", "--profile", "readiness", "--run-id", state["run_id"],
+                  "--config", str(config_path), "--baseline", str(baseline_path),
+                  "--projection", str(projection_path), "--run-plan",
+                  str(root / "target/keycloakctl-local-run-plan.json")])
+            self.assertEqual(2, result)
+            self.assertIn("invalid artifacts or bindings", errors.getvalue())
+            self.assertEqual("", output.getvalue())
+            preflight.assert_not_called()
+            build.assert_not_called()
+            test.assert_not_called()
+            self.assertTrue((root / "target/keycloakctl/runs" / state["run_id"] / "manifest.json").exists())
+
+  def test_public_full_rejects_secretish_run_plan_fields_without_echo_or_state(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-run-plan-secret-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_schema", return_value={"required": ["version", "profile"],
+               "properties": {"version": {"const": 1}, "profile": {"enum": ["dev", "ci"]},
+                              "engine": {"enum": ["podman", "docker"]}}}):
+        config, config_raw, baseline, projection = self._full_artifact_fixture(root)
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        marker = "synthetic-owner-secret-7a54c0d9b3"
+        plan["owner_secret"] = marker
+        plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+        with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+              patch.object(keycloakctl_cli, "perform_build") as build,
+              patch.object(keycloakctl_cli, "perform_test") as test,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
+              "--config", str(config_path), "--baseline", str(baseline),
+              "--projection", str(projection), "--run-plan", str(plan_path)])
+        self.assertEqual(2, result)
+        self.assertEqual("", output.getvalue())
+        self.assertEqual("error: invalid local run plan\n", errors.getvalue())
+        self.assertNotIn(marker, errors.getvalue())
+        self.assertFalse((root / "target/keycloakctl/runs").exists())
+        self.assertFalse((root / "target/keycloakctl/reservations").exists())
+        preflight.assert_not_called()
+        build.assert_not_called()
+        test.assert_not_called()
+
+  def test_run_plan_rejects_submicrosecond_window_ordering(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-run-plan-submicrosecond-window-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _, config_raw, baseline_path, projection_path = self._full_artifact_fixture(root)
+        normal = json.loads((root / "target/keycloakctl-local-run-plan.json").read_bytes())
+        cases = (
+            ("normal interval reversed", {
+                "starts_at": "2026-12-01T00:00:00.0000008Z",
+                "ends_at": "2026-12-01T00:00:00.0000001Z",
+                "cleanup_grace": {"starts_at": "2026-12-01T00:00:00.0000010Z",
+                                  "ends_at": "2026-12-01T00:00:00.0000020Z"}}),
+            ("cleanup overlaps normal interval", {
+                "starts_at": "2026-12-01T00:00:00.0000001Z",
+                "ends_at": "2026-12-01T00:00:00.0000019Z",
+                "cleanup_grace": {"starts_at": "2026-12-01T00:00:00.0000011Z",
+                                  "ends_at": "2026-12-01T00:00:00.0000025Z"}}),
+        )
+        for name, window in cases:
+          with self.subTest(name=name):
+            candidate = json.loads(json.dumps(normal))
+            candidate["window"] = window
+            with self.assertRaisesRegex(keycloakctl_cli.Rejected, "invalid local run plan"):
+              keycloakctl_cli.validate_run_plan_bytes(
+                  keycloakctl_cli.canonical_json(candidate), candidate["profile"],
+                  baseline_path.read_bytes(), projection_path.read_bytes(), config_raw)
+
+  def test_full_creation_refuses_submicrosecond_window_ordering_before_run_state(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-submicrosecond-window-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _, config_raw, baseline_path, projection_path = self._full_artifact_fixture(root)
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["window"] = {
+            "starts_at": "2026-12-01T00:00:00.0000001Z",
+            "ends_at": "2026-12-01T00:00:00.0000019Z",
+            "cleanup_grace": {
+                "starts_at": "2026-12-01T00:00:00.0000011Z",
+                "ends_at": "2026-12-01T00:00:00.0000025Z"}}
+        plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+        (root / ".gitignore").write_text("target/\\n", encoding="utf-8")
+        (root / "tracked-source.txt").write_text("local source\\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", ".gitignore", "tracked-source.txt"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "fixture"], check=True)
+        with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+              patch.object(keycloakctl_cli, "perform_build") as build,
+              patch.object(keycloakctl_cli, "perform_test") as test,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
+              "--config", str(config_path), "--baseline", str(baseline_path),
+              "--projection", str(projection_path), "--run-plan", str(plan_path)])
+        self.assertEqual(2, result)
+        self.assertEqual("", output.getvalue())
+        self.assertIn("invalid local run plan", errors.getvalue())
+        self.assertFalse((root / "target/keycloakctl/runs").exists())
+        self.assertFalse((root / ".keycloakctl/run-ids").exists())
+        preflight.assert_not_called()
+        build.assert_not_called()
+        test.assert_not_called()
+
+  def test_run_plan_schema_documents_shape_only_and_cli_enforces_window_order(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-run-plan-window-order-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _, config_raw, baseline_path, projection_path = self._full_artifact_fixture(root)
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["window"] = {
+            "starts_at": "2026-12-01T02:00:00Z",
+            "ends_at": "2026-12-01T01:00:00Z",
+            "cleanup_grace": {"starts_at": "2026-12-01T00:30:00Z",
+                              "ends_at": "2026-12-01T00:15:00Z"}}
+        plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+        schema = json.loads((root / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
+        intent_schema = json.loads((root / "config/keycloakctl/issue74-run-intent.schema.json").read_bytes())
+        import jsonschema
+        checker = keycloakctl_cli.strict_intent_format_checker(jsonschema)
+        validator = jsonschema.Draft202012Validator(schema, format_checker=checker)
+        self.assertEqual([], list(validator.iter_errors(plan)),
+                         "the standalone schema validates shape and date-time format, not ordering")
+        expected_boundary = (
+            "This schema declares canonical UTC date-time syntax and the date-time format. Draft "
+            "2020-12 format is an annotation unless consumers enable a format checker; consumers "
+            "must enforce calendar validity. keycloakctl full enables its strict checker and "
+            "enforces chronological interval relationships.")
+        self.assertEqual(expected_boundary, schema["$defs"]["window"].get("description"))
+        self.assertEqual(expected_boundary, intent_schema["$defs"]["window"].get("description"))
+        with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
+              patch.object(keycloakctl_cli, "perform_build") as build,
+              patch.object(keycloakctl_cli, "perform_test") as test,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
+              "--config", str(config_path), "--baseline", str(baseline_path),
+              "--projection", str(projection_path), "--run-plan", str(plan_path)])
+        self.assertEqual(2, result)
+        self.assertEqual("", output.getvalue())
+        self.assertIn("invalid local run plan", errors.getvalue())
+        preflight.assert_not_called()
+        build.assert_not_called()
+        test.assert_not_called()
+        self.assertFalse((root / "target/keycloakctl/runs").exists())
+        self.assertFalse((root / ".keycloakctl/run-ids").exists())
+
+  def test_run_intent_schema_is_closed_and_formats_are_enforced(self):
+    schema = json.loads((ROOT / "config/keycloakctl/issue74-run-intent.schema.json").read_bytes())
+    plan_schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
+    import jsonschema
+    jsonschema.Draft202012Validator.check_schema(schema)
+    jsonschema.Draft202012Validator.check_schema(plan_schema)
+    self.assertEqual("https://json-schema.org/draft/2020-12/schema", schema["$schema"])
+    self.assertIs(schema["additionalProperties"], False)
+    self.assertIn("format", schema["$defs"]["window"]["properties"]["starts_at"])
+    self.assertIn("format", schema["$defs"]["window"]["properties"]["ends_at"])
+    self.assertIn("cleanup_grace", schema["$defs"]["window"]["properties"])
+    self.assertIn("format", schema["$defs"]["window"]["properties"]["cleanup_grace"]["properties"]["starts_at"])
+    self.assertIn("format", schema["$defs"]["window"]["properties"]["cleanup_grace"]["properties"]["ends_at"])
+    checker = keycloakctl_cli.strict_intent_format_checker(jsonschema)
+    self.assertIn("date-time", checker.checkers)
+    self.assertIn("uri", checker.checkers)
+    self.assertIs(checker.checkers["uri"], jsonschema.FormatChecker().checkers["uri"])
+    validator = jsonschema.Draft202012Validator(schema, format_checker=checker)
+    minimal = {
+        "document_type": "keycloakctl-local-run-intent", "schema_version": 1,
+        "run_id": "a" * 32, "profile": "readiness", "config_sha256": "a" * 64,
+        "baseline_sha256": "b" * 64, "projection_sha256": "c" * 64,
+        "run_plan_sha256": "d" * 64,
+        "baseline_pointer": {"baseline_id": "base-1", "revision": 1, "sha256": "b" * 64},
+        "target": {"tailscale_node_id": "node-1", "dns_name": "host.example.net",
+                   "os_account": "operator"},
+        "operations": ["local-preflight", "local-build", "local-test"], "case_ids": [],
+        "assigned_operators": {"principals": ["operator@example.net"], "scope_ref": "scope/operators"},
+        "window": {"starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-01T01:00:00Z",
+                   "cleanup_grace": {"starts_at": "2026-12-01T01:00:00Z",
+                                     "ends_at": "2026-12-01T01:15:00Z"}},
+        "build_sha256": "e" * 64, "test_source_sha256": "f" * 64,
+        "source_manifest_sha256": "1" * 64, "source_manifest_count": 1,
+        "cli_helper_sha256": "2" * 64, "provider_image_id": "sha256:" + "3" * 64,
+        "rp_fixture_image_id": "sha256:" + "4" * 64,
+        "build_receipt_sha256": "5" * 64, "test_receipt_sha256": "6" * 64,
+        "status": "verified", "scope": "local-only"}
+    # Calendar validity is enforced by the CLI's registered strict checker,
+    # while standalone Draft 2020-12 format remains annotation-only by default.
+    invalid_calendar = json.loads(json.dumps(minimal))
+    invalid_calendar["window"]["starts_at"] = "2026-02-30T00:00:00Z"
+    self.assertEqual([], list(jsonschema.Draft202012Validator(schema).iter_errors(invalid_calendar)))
+    self.assertTrue(list(validator.iter_errors(invalid_calendar)))
+    self.assertEqual([], list(validator.iter_errors(minimal)))
+
+    for index, mutation in enumerate((
+        lambda item: item.update(extra="closed"),
+        lambda item: item["window"].update(starts_at="yesterday"),
+        lambda item: item.update(provider_image_id="sha256:" + "G" * 64),
+        lambda item: item.update(source_manifest_count=True),
+        lambda item: item.update(operations=["readiness", "deploy"]),
+        lambda item: item.update(case_ids=["NEG-01"]),
+        lambda item: item["case_ids"].append("LOGIN-01"),
+        lambda item: item.update(operations=["readiness"]),
+    )):
+      candidate = json.loads(json.dumps(minimal))
+      mutation(candidate)
+      with self.subTest(index=index):
+        self.assertTrue(list(validator.iter_errors(candidate)))
+    intent_qualification = json.loads(json.dumps(minimal))
+    intent_qualification["profile"] = "qualification"
+    intent_qualification["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS)
+    self.assertEqual([], list(validator.iter_errors(intent_qualification)))
+    intent_dev_with_all_cases = json.loads(json.dumps(intent_qualification))
+    intent_dev_with_all_cases["profile"] = "dev"
+    self.assertTrue(list(validator.iter_errors(intent_dev_with_all_cases)))
+
+    from datetime import datetime, timezone
+    fixed_time = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    plan_schema_validator = jsonschema.Draft202012Validator(
+        plan_schema, format_checker=keycloakctl_cli.strict_intent_format_checker(jsonschema))
+    plan_value = {"document_type": "keycloakctl-local-run-plan", "schema_version": 1,
+                  "profile": "readiness", "scope": "local-only",
+                  "operations": ["local-preflight", "local-build", "local-test"], "case_ids": [],
+                  "assigned_operators": {"principals": ["opaque-operator"], "scope_ref": "opaque-scope"},
+                  "window": {"starts_at": fixed_time.isoformat().replace("+00:00", "Z"),
+                             "ends_at": (fixed_time.replace(year=fixed_time.year + 1)).isoformat().replace("+00:00", "Z"),
+                             "cleanup_grace": {"starts_at": (fixed_time.replace(year=fixed_time.year + 1)).isoformat().replace("+00:00", "Z"),
+                                               "ends_at": (fixed_time.replace(year=fixed_time.year + 1, month=12)).isoformat().replace("+00:00", "Z")}}}
+    self.assertEqual([], list(plan_schema_validator.iter_errors(plan_value)))
+    window_paths = (
+        ("starts_at",), ("ends_at",), ("cleanup_grace", "starts_at"),
+        ("cleanup_grace", "ends_at"))
+    invalid_window_values = (
+        "2026-12-01T00:00:00+00:00",
+    )
+    for path in window_paths:
+      for value in invalid_window_values:
+        candidate = json.loads(json.dumps(plan_value))
+        target = candidate["window"]
+        for key in path[:-1]:
+          target = target[key]
+        target[path[-1]] = value
+        with self.subTest(profile="plan", path=path, value=value):
+          self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
+          schema_only = jsonschema.Draft202012Validator(plan_schema)
+          self.assertTrue(list(schema_only.iter_errors(candidate)))
+
+    # Draft 2020-12 treats format as annotation unless a consumer installs a
+    # checker; the bounded runtime parser must remain the calendar authority.
+    invalid_calendar_value = "2026-02-30T00:00:00Z"
+    default_format_validator = jsonschema.Draft202012Validator(plan_schema)
+    for path in window_paths:
+      candidate = json.loads(json.dumps(plan_value))
+      target = candidate["window"]
+      for key in path[:-1]:
+        target = target[key]
+      target[path[-1]] = invalid_calendar_value
+      with self.subTest(profile="plan-default-format", path=path):
+        self.assertEqual([], list(default_format_validator.iter_errors(candidate)))
+        self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
+        with self.assertRaises(ValueError):
+          keycloakctl_cli.parse_intent_datetime(invalid_calendar_value)
+
+    for path in window_paths:
+      for value in invalid_window_values:
+        candidate = json.loads(json.dumps(minimal))
+        target = candidate["window"]
+        for key in path[:-1]:
+          target = target[key]
+        target[path[-1]] = value
+        with self.subTest(profile="intent", path=path, value=value):
+          self.assertTrue(list(validator.iter_errors(candidate)))
+
+    precise_window_value = "2026-12-01T00:00:00.0000007Z"
+    for path in window_paths:
+      plan_candidate = json.loads(json.dumps(plan_value))
+      plan_target = plan_candidate["window"]
+      for key in path[:-1]:
+        plan_target = plan_target[key]
+      plan_target[path[-1]] = precise_window_value
+      self.assertEqual([], list(plan_schema_validator.iter_errors(plan_candidate)))
+      self.assertTrue(
+          keycloakctl_cli.parse_intent_datetime(precise_window_value)[1] > 0)
+
+      intent_candidate = json.loads(json.dumps(minimal))
+      intent_target = intent_candidate["window"]
+      for key in path[:-1]:
+        intent_target = intent_target[key]
+      intent_target[path[-1]] = precise_window_value
+      self.assertEqual([], list(validator.iter_errors(intent_candidate)))
+
+    for profile in ("dev", "ci", "readiness", "qualification"):
+      profile_plan = json.loads(json.dumps(plan_value))
+      profile_plan["profile"] = profile
+      profile_plan["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS) if profile == "qualification" else []
+      self.assertEqual([], list(plan_schema_validator.iter_errors(profile_plan)), profile)
+    dev_with_all_cases = json.loads(json.dumps(plan_value))
+    dev_with_all_cases["profile"] = "dev"
+    dev_with_all_cases["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS)
+    self.assertTrue(list(plan_schema_validator.iter_errors(dev_with_all_cases)))
+    qualification_plan = json.loads(json.dumps(plan_value))
+    qualification_plan["profile"] = "qualification"
+    qualification_plan["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS)
+    self.assertEqual([], list(plan_schema_validator.iter_errors(qualification_plan)))
+    for profile, cases in (("qualification", []), ("ci", list(ArtifactValidationCliTest.CASE_IDS))):
+      intent_profile_mismatch = json.loads(json.dumps(minimal))
+      intent_profile_mismatch["profile"] = profile
+      intent_profile_mismatch["case_ids"] = cases
+      self.assertTrue(list(validator.iter_errors(intent_profile_mismatch)), profile)
+
+    for value in ("2026-12-01T00:00:00+99:99", "2026-12-01T00:00:00+01:99",
+                  "2026-12-01T00:00:00+00:00", "2026-12-01T00:00:00+01:00"):
+      with self.subTest(date_time=value):
+        with self.assertRaises(ValueError):
+          keycloakctl_cli.parse_intent_datetime(value)
+        with self.assertRaises(Exception):
+          checker.check(value, "date-time")
+    checker.check("https://example.net:8443/path", "uri")
+    for value in ("bad space", "https://example.net:bad/"):
+      with self.subTest(uri=value):
+        with self.assertRaises(Exception):
+          checker.check(value, "uri")
+
+    self.assertGreater(
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00Z"),
+        keycloakctl_cli.parse_intent_datetime("2026-11-30T23:59:59Z"))
+    self.assertGreater(
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.123456Z"),
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.123455Z"))
+    self.assertGreater(
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000008Z"),
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000001Z"))
+    self.assertGreater(
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000008Z"),
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000001Z"))
+    self.assertLess(
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000011Z"),
+        keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00.0000019Z"))
+
+    with self.assertRaises(ValueError):
+      keycloakctl_cli.parse_intent_datetime("2026-12-01T00:00:00")
+
   def test_public_full_rejects_tampered_sealed_hashes_before_local_phases(self):
     fields = ("build_sha256", "test_source_sha256", "cli_helper_sha256", "build_receipt_sha256",
               "test_receipt_sha256", "provider_image_id", "rp_fixture_image_id")
@@ -694,7 +1370,8 @@ class FullLocalOnlyTest(unittest.TestCase):
           result = keycloakctl_cli.main(["full", "--profile", "dev", "--new-run",
                                          "--config", str(config_path),
                                          "--baseline", str(baseline_path),
-                                         "--projection", str(projection_path)])
+                                         "--projection", str(projection_path), "--run-plan",
+                                         str(root / "target/keycloakctl-local-run-plan.json")])
         self.assertEqual(0, result, errors.getvalue())
         run_id = output.getvalue().splitlines()[0]
         self.assertRegex(run_id, r"\A[0-9a-f]{32}\Z")
@@ -725,7 +1402,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         tracked.write_text("dirty tracked source\n", encoding="utf-8")
         untracked = root / "untracked-build-input.bin"
         untracked.write_bytes(b"build input sentinel bytes")
-        state = keycloakctl_cli.create_run(config)
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
         build = {"version": 1, "run_id": state["run_id"], "status": "complete",
                  "images": {"provider": {"image_id": "sha256:" + "1" * 64},
                             "rp-fixture": {"image_id": "sha256:" + "2" * 64}},
@@ -749,9 +1426,10 @@ class FullLocalOnlyTest(unittest.TestCase):
           result = keycloakctl_cli.main(["full", "--profile", "dev", "--run-id", state["run_id"],
                                          "--config", str(config_path),
                                          "--baseline", str(baseline_path),
-                                         "--projection", str(projection_path)])
+                                         "--projection", str(projection_path), "--run-plan",
+                                         str(root / "target/keycloakctl-local-run-plan.json")])
         self.assertEqual(0, result)
-        self.assertEqual(["validator", "preflight", "build", "test"], calls)
+        self.assertEqual(["preflight", "build", "test"], calls)
         self.assertIn("no remote operations performed", output.getvalue())
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           receipt = keycloakctl_cli.parse_json(keycloakctl_cli.read_regular("run-intent.json", dir_fd=run_directory))
@@ -759,7 +1437,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual("verified", receipt["status"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(build)).hexdigest(), receipt["build_sha256"])
         self.assertEqual(test["test_source_sha256"], receipt["test_source_sha256"])
-        self.assertEqual(9, receipt["source_manifest_count"])
+        self.assertEqual(12, receipt["source_manifest_count"])
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           source_raw = keycloakctl_cli.read_regular("source-manifest.json", dir_fd=run_directory)
           source = keycloakctl_cli.parse_json(source_raw)
@@ -768,7 +1446,10 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual({".gitignore", "tracked-source.txt", "untracked-build-input.bin", "config.json",
                           "keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py",
                           "config/keycloakctl/config.schema.json",
-                          "config/keycloakctl/issue74-artifact.schema.json"}, set(files))
+                          "config/keycloakctl/issue74-artifact.schema.json",
+                          "config/keycloakctl/issue74-run-intent.schema.json",
+                          "config/keycloakctl/issue74-local-run-plan.schema.json",
+                          "target/keycloakctl-local-run-plan.json"}, set(files))
         self.assertEqual("0644", files["tracked-source.txt"]["mode"])
         self.assertEqual(sha256(b"dirty tracked source\n").hexdigest(), files["tracked-source.txt"]["sha256"])
         self.assertEqual(sha256(b"build input sentinel bytes").hexdigest(), files["untracked-build-input.bin"]["sha256"])
@@ -790,7 +1471,8 @@ class FullLocalOnlyTest(unittest.TestCase):
           conflict_result = keycloakctl_cli.main(["full", "--profile", "dev", "--run-id", state["run_id"],
                                                   "--config", str(config_path),
                                                   "--baseline", str(baseline_path),
-                                                  "--projection", str(projection_path)])
+                                                  "--projection", str(projection_path), "--run-plan",
+                                                  str(root / "target/keycloakctl-local-run-plan.json")])
         self.assertEqual(2, conflict_result)
         self.assertIn("run-intent readback conflict", conflict_errors.getvalue())
         self.assertEqual(b"{}\\n", manifest_path.read_bytes())
@@ -800,7 +1482,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
           keycloakctl_cli.main(["full", "--profile", "dev", "--run-id", state["run_id"], "--allow-live"])
 
-  def test_public_full_rejects_tracked_and_untracked_changes_during_local_phases(self):
+  def test_public_full_runs_against_snapshot_when_worktree_changes_during_local_phases(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-source-change-") as temporary:
       root = Path(temporary)
       with patch.object(keycloakctl_cli, "ROOT", root), \
@@ -820,7 +1502,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         config_raw = keycloakctl_cli.canonical_json(config)
         config_path.write_bytes(config_raw)
         _, _, baseline_path, projection_path = self._full_artifact_fixture(root, config_raw)
-        state = keycloakctl_cli.create_run(config)
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
         untracked = root / "input.txt"
         untracked.write_text("before\n", encoding="utf-8")
         build = {"version": 1, "run_id": state["run_id"], "status": "complete",
@@ -834,6 +1516,10 @@ class FullLocalOnlyTest(unittest.TestCase):
         def mutate_inputs(*_args):
           tracked.write_text("changed\n", encoding="utf-8")
           untracked.write_text("after\n", encoding="utf-8")
+          config_path.write_bytes(b"changed config bytes\n")
+          baseline_path.write_bytes(b"changed baseline bytes\n")
+          projection_path.write_bytes(b"changed projection bytes\n")
+          (root / "target/keycloakctl-local-run-plan.json").write_bytes(b"changed plan bytes\n")
         with (patch.object(keycloakctl_cli, "perform_local_preflight"),
               patch.object(keycloakctl_cli, "perform_build"),
               patch.object(keycloakctl_cli, "perform_test", side_effect=mutate_inputs),
@@ -843,12 +1529,98 @@ class FullLocalOnlyTest(unittest.TestCase):
           result = keycloakctl_cli.main(["full", "--profile", "dev", "--run-id", state["run_id"],
                                          "--config", str(config_path),
                                          "--baseline", str(baseline_path),
-                                         "--projection", str(projection_path)])
-        self.assertEqual(2, result)
-        self.assertIn("source inputs changed during full run", errors.getvalue())
+                                         "--projection", str(projection_path), "--run-plan",
+                                         str(root / "target/keycloakctl-local-run-plan.json")])
+        self.assertEqual(0, result, errors.getvalue())
+        self.assertEqual("changed\n", tracked.read_text())
+        self.assertEqual("after\n", untracked.read_text())
         run_dir = root / "target/keycloakctl/runs" / state["run_id"]
-        self.assertFalse((run_dir / "source-manifest.json").exists())
-        self.assertFalse((run_dir / "run-intent.json").exists())
+        source = json.loads((run_dir / "source-manifest.json").read_bytes())
+        files = {entry["path"]: entry for entry in source["files"]}
+        self.assertEqual(sha256(b"stable\n").hexdigest(), files["tracked.txt"]["sha256"])
+        self.assertEqual(sha256(b"before\n").hexdigest(), files["input.txt"]["sha256"])
+        self.assertTrue((run_dir / "run-intent.json").is_file())
+
+  def test_public_full_local_phases_use_the_validated_input_snapshot(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-full-snapshot-boundary-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_schema", return_value={"required": ["version", "profile"],
+               "properties": {"version": {"const": 1}, "profile": {"enum": ["dev", "ci"]},
+                              "engine": {"enum": ["podman", "docker"]}}}):
+        (root / ".gitignore").write_text("target/\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+        tracked = root / "tracked.txt"
+        tracked.write_text("snapshot bytes\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", ".gitignore", "tracked.txt"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "fixture"], check=True)
+        config, config_raw, baseline_path, projection_path = self._full_artifact_fixture(root)
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+        untracked = root / "input.txt"
+        untracked.write_text("untracked snapshot bytes\n", encoding="utf-8")
+        observed = []
+
+        def preflight(_config, _profile):
+          self.assertNotEqual(root, keycloakctl_cli.ROOT)
+          self.assertEqual("snapshot bytes\n", (keycloakctl_cli.ROOT / "tracked.txt").read_text())
+          self.assertEqual("untracked snapshot bytes\n", (keycloakctl_cli.ROOT / "input.txt").read_text())
+          # Mutate the live tree after snapshot creation, at the phase boundary.
+          tracked.write_text("live changed bytes\n", encoding="utf-8")
+          untracked.write_text("live changed untracked bytes\n", encoding="utf-8")
+          observed.append("preflight")
+
+        def build_phase(run_state, _config):
+          self.assertEqual("snapshot bytes\n", (keycloakctl_cli.ROOT / "tracked.txt").read_text())
+          run_id = run_state["run_id"]
+          records = {name: {"version": 1, "run_id": run_id, "status": "verified",
+              "image_id": "sha256:" + ("1" if name == "provider" else "2") * 64,
+              "source_sha256": "c" * 64, "config_sha256": run_state["config_sha256"]}
+              for name in ("provider", "rp-fixture")}
+          receipt = {"version": 1, "run_id": run_id, "status": "complete", "images": records}
+          with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", run_id)) as directory:
+            for name, record in records.items():
+              keycloakctl_cli.write_exclusive(directory, f"{name}.json", keycloakctl_cli.canonical_json(record))
+            keycloakctl_cli.write_exclusive(directory, "build.json", keycloakctl_cli.canonical_json(receipt))
+          observed.append("build")
+
+        def test_phase(run_state, _config):
+          self.assertEqual("snapshot bytes\n", (keycloakctl_cli.ROOT / "tracked.txt").read_text())
+          bundle = keycloakctl_cli.read_build_bundle(run_state)
+          receipt = {"version": 2, "run_id": run_state["run_id"], "status": "complete",
+              "build_sha256": bundle["digest"], "test_source_sha256": "a" * 64,
+              "config_sha256": run_state["config_sha256"],
+              "provider_image_id": bundle["records"]["provider"]["image_id"],
+              "steps": [{"name": name, "status": "pass"} for name in keycloakctl_cli.TEST_STEPS]}
+          with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", run_state["run_id"])) as directory:
+            keycloakctl_cli.write_exclusive(directory, "test.json", keycloakctl_cli.canonical_json(receipt))
+          observed.append("test")
+
+        with (patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=preflight),
+              patch.object(keycloakctl_cli, "perform_build", side_effect=build_phase),
+              patch.object(keycloakctl_cli, "perform_test", side_effect=test_phase),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "dev", "--run-id", state["run_id"],
+              "--config", str(config_path), "--baseline", str(baseline_path),
+              "--projection", str(projection_path), "--run-plan",
+              str(root / "target/keycloakctl-local-run-plan.json")])
+
+        self.assertEqual(["preflight", "build", "test"], observed)
+        self.assertEqual(0, result, errors.getvalue())
+        self.assertEqual("live changed bytes\n", tracked.read_text())
+        self.assertEqual("live changed untracked bytes\n", untracked.read_text())
+        run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+        source_manifest = json.loads((run_dir / "source-manifest.json").read_bytes())
+        captured = {entry["path"]: entry for entry in source_manifest["files"]}
+        self.assertEqual(sha256(b"snapshot bytes\n").hexdigest(), captured["tracked.txt"]["sha256"])
+        self.assertEqual(sha256(b"untracked snapshot bytes\n").hexdigest(), captured["input.txt"]["sha256"])
+        self.assertTrue((run_dir / "build.json").is_file())
+        self.assertTrue((run_dir / "test.json").is_file())
+        self.assertTrue((run_dir / "run-intent.json").is_file())
+        self.assertTrue((run_dir / "full-seal-marker.json").is_file())
 
 
 class KeycloakctlTest(unittest.TestCase):
@@ -1315,7 +2087,9 @@ with patch.object(cli, 'ROOT', root), \
     for example in examples:
       self.assertIn('--baseline "$BASELINE_FILE"', example)
       self.assertIn('--projection "$PROJECTION_FILE"', example)
+      self.assertIn('--run-plan "$RUN_PLAN_FILE"', example)
     self.assertIn("access-controlled baseline/projection files supplied for this run", foundation)
+    self.assertIn("restricted per-run plan JSON", foundation)
 
   def test_issue74_migration_map_distinguishes_available_phases_from_acceptance_ci(self):
     migration_map = (ROOT / "docs/acceptance/issue-74-offline-migration-map.md").read_text(
@@ -1349,22 +2123,42 @@ with patch.object(cli, 'ROOT', root), \
         encoding="utf-8")
     self.assertIn("`requirements/issue8-oidc.lock`", migration_map)
     self.assertIn("`.github/workflows/acceptance.yml`", migration_map)
-    self.assertIn("Python 3.11.13", migration_map)
+    self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
-    self.assertIn("all 11 artifact validation tests", migration_map)
-    self.assertIn("all 86 `scripts.test_keycloakctl` tests", migration_map)
-    self.assertIn("snapshots repository-relative tracked and untracked regular files and contained symlinks after an explicit generated/non-input exclusion list",
+    self.assertIn(
+        "The isolated locked suite at final review ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
+        "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
+        "scripts.test_keycloakctl scripts.test_oidc_rp_fixture -v` — **124 tests passed** "
+        "(103 keycloakctl, 21 RP fixture)", migration_map)
+    self.assertIn("The canonical offline run for this candidate is retained at `target/keycloakctl/acceptance/3feb33bbdd21459eb2d028e1fb20a9fa.json`", migration_map)
+    self.assertIn("source-diff fingerprint predates this documentation-only evidence-path reconciliation", migration_map)
+    self.assertNotIn("the focused and canonical module totals are reported by the current candidate test command", migration_map)
+    self.assertIn("The local source manifest snapshots repository-relative tracked and untracked regular files and contained symlinks, recording mode and content SHA-256, while excluding generated/runtime state.",
                   migration_map)
+    foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
+    self.assertIn("date-time` format, but Draft 2020-12 treats format as annotation by default", foundation)
+    self.assertIn("a format checker to reject invalid calendar dates", foundation)
+    self.assertIn("The CLI's registered strict checker does validate calendar dates", migration_map)
+    self.assertIn("schemas alone do not guarantee calendar-valid timestamps", migration_map)
+
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | At source revision `da7213ad3e9839da030812c13c4fda90b7865cd1`, the offline acceptance receipt `target/keycloakctl/acceptance/e678cf35aada4dacbdb19f161fcc328b.json` records all local stages passed and cleanup `not_run`. The source-level workflow guard now asserts read-only `contents` permission, checkout credentials disabled, no secret/token references, exactly the three expected SHA-pinned checkout/Java/Python setup actions, and exactly the hash-pinned dependency install plus `./keycloakctl acceptance --profile offline` run commands. This is configuration evidence, not proof of hosted CI execution; the broader criterion remains incomplete. | Partial (local acceptance and workflow configuration subclaims only) |",
+    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json` records source revision `52bde377fee1c70c6a6dde1e8f144ed28cb6a03f`, a dirty worktree with two untracked schema files, all executed local stages passed, and cleanup `not_run`. It predates the precision/UTC and documentation changes above and is not evidence for this final candidate. The source-level workflow guard asserts read-only `contents` permission, checkout credentials disabled, no secret/token references, exactly the three expected SHA-pinned checkout/Java/Python setup actions, and exactly the hash-pinned dependency install plus `./keycloakctl acceptance --profile offline` run commands. This is configuration and prior-candidate local-run evidence, not proof of hosted CI execution; the broader criterion remains incomplete. | Partial (workflow configuration and prior-candidate local acceptance only) |",
                   migration_map)
-    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment additionally proves closed persisted local run-intent validation for source/CLI-helper, image-ID, and complete same-run build/test receipt bindings before resumed local phases; it does not provision, authenticate approval, or implement target/operator/scope/window authorization. | Partial (bounded validation subclaims only) |",
+    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
+
+  def test_issue74_foundation_marks_superseded_full_workflow_as_historical(self):
+    foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
+    self.assertIn("Historical foundation reference, not the current Issue #74 CLI contract", foundation)
+    self.assertIn("The current checkpoint is local-only: `full` accepts `dev`, `ci`, `readiness`, and `qualification` profiles for local preparation/build/test and seals a local-only run-intent receipt.", foundation)
+    self.assertIn("superseded by the adopted #73 run-intent contract", foundation)
+    self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
+    self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
 
   def test_public_help_spells_out_command_and_authorization_contract(self):
     top = self.cli("--help")
@@ -2551,7 +3345,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
     self.rejection(2, "invalid arguments; see --help", *base, "--run-id", unknown, "--new-run")
     artifact_args = ("--baseline", "baseline.json", "--projection", "projection.json")
     self.rejection(2, "unknown run ID", *base, "--run-id", unknown, "--config", str(self.cwd / "config.json"),
-                   *artifact_args)
+                   *artifact_args, "--run-plan", "run-plan.json")
     self.rejection(2, "invalid arguments; see --help", "full", "--profile", "invalid", "--new-run")
     self.rejection(2, "invalid arguments; see --help", *base, "--new-run", "--allow-live")
     self.assertFalse((self.repo / "target").exists())
@@ -2575,7 +3369,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
     run_id = "a" * 32
     self.rejection(2, "unknown run ID", "full", "--profile", "dev", "--run-id", run_id,
                    "--config", str(self.cwd / "config.json"), "--baseline", "baseline.json",
-                   "--projection", "projection.json")
+                   "--projection", "projection.json", "--run-plan", "run-plan.json")
     self.rejection(2, "invalid arguments; see --help", "full", "--profile", "qualification",
                    "--run-id", run_id)
     self.assertFalse((self.repo / "target").exists())
@@ -2601,7 +3395,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
       with self.subTest(profile=profile):
         parsed = keycloakctl_cli.make_parser().parse_args(
             ["full", "--profile", profile, "--new-run", "--config", "runtime.json",
-             "--baseline", "baseline.json", "--projection", "cases.json"])
+             "--baseline", "baseline.json", "--projection", "cases.json", "--run-plan", "run-plan.json"])
         self.assertEqual(profile, parsed.profile)
 
   def test_live_and_publish_authorization_are_distinct_and_not_persisted(self):
@@ -2653,7 +3447,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
     path = self.config_file({"version": 1, "profile": "dev", "client_secret": marker})
     self.rejection(2, "invalid configuration", "setup", "--config", path)
     self.rejection(2, "invalid configuration", "full", "--profile", "dev", "--new-run", "--config", path,
-                   "--baseline", "baseline.json", "--projection", "projection.json")
+                   "--baseline", "baseline.json", "--projection", "projection.json", "--run-plan", "run-plan.json")
     self.rejection(2, "invalid arguments; see --help", "setup", "--profile", marker)
     self.assertEqual({}, self.storage_snapshot())
     self.assertFalse((self.repo / "target").exists())
@@ -3005,11 +3799,12 @@ class ArtifactValidationCliTest(unittest.TestCase):
     import jsonschema
     from jsonschema.exceptions import FormatError
 
-    checker = jsonschema.FormatChecker()
+    checker = keycloakctl_cli.strict_intent_format_checker(jsonschema)
     self.assertIn("date-time", checker.checkers)
     self.assertIn("uri", checker.checkers)
     for value, format_name in (("2026-02-30T12:00:00Z", "date-time"),
-                               ("https://bad host.example", "uri")):
+                               ("https://bad host.example", "uri"),
+                               ("https://example.net:bad/", "uri")):
       with self.subTest(value=value, format=format_name):
         with self.assertRaises(FormatError):
           checker.check(value, format_name)
@@ -3019,6 +3814,14 @@ class ArtifactValidationCliTest(unittest.TestCase):
     invalid["created_at"] = "2026-02-30T12:00:00Z"
     self.write_artifacts(baseline=invalid)
     self.assert_rejected_without_leak()
+
+    offset_baseline = json.loads(json.dumps(self.baseline))
+    offset_baseline["created_at"] = "2026-11-27T12:00:00+05:00"
+    self.write_artifacts(baseline=offset_baseline)
+    valid_rfc3339_offset = self.validate()
+    self.assertEqual((0, "artifacts valid\n", ""),
+                     (valid_rfc3339_offset.returncode, valid_rfc3339_offset.stdout,
+                      valid_rfc3339_offset.stderr))
 
     for origin in ("http://keycloak.example.net/", "https://user@keycloak.example.net/",
                    "https://keycloak.example.net/path", "https://keycloak.example.net/?token=x",
