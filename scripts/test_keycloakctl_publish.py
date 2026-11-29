@@ -26,6 +26,8 @@ class PublishDispatchTest(unittest.TestCase):
         "test_remote_manifest_rejects_symlinked_data_path",
         "test_remote_manifest_uses_home_fallback_when_xdg_data_home_is_unset",
         "test_remote_manifest_rejects_insecure_data_directory_permissions",
+        "test_interrupted_manifest_write_leaves_no_partial_final_or_temp_file",
+        "test_final_manifest_is_complete_canonical_and_mode_0600_after_install",
         "test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response",
     ):
       return
@@ -77,8 +79,10 @@ class PublishDispatchTest(unittest.TestCase):
         cli.write_exclusive(directory, "build.json", cli.canonical_json(receipt))
     def fake_test(state, _config):
       bundle = cli.read_build_bundle(state)
+      if bundle is None:
+        raise AssertionError("fake build receipt missing")
       receipt = {"version": 2, "run_id": state["run_id"], "status": "complete",
-          "build_sha256": bundle["digest"], "test_source_sha256": "a" * 64,
+          "build_sha256": bundle["digest"], "test_source_sha256": cli.test_source_digest(),
           "config_sha256": state["config_sha256"],
           "provider_image_id": bundle["records"]["provider"]["image_id"],
           "steps": [{"name": name, "status": "pass"} for name in cli.TEST_STEPS]}
@@ -311,17 +315,18 @@ class PublishDispatchTest(unittest.TestCase):
     helper = cli.PUBLISH_REMOTE_HELPER
     output = io.StringIO()
     import os
-    real_open = os.open
+    real_link = os.link
     injected = False
-    def create_writer(path, flags, mode=0o777, *, dir_fd=None):
+    def create_writer(source, destination, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
       nonlocal injected
-      if race_writer is not None and flags & os.O_EXCL and not injected:
+      if race_writer is not None and not injected:
         injected = True
-        race_writer(root / "xdg/decent-keycloak/publish-manifests" / path)
-      return real_open(path, flags, mode, dir_fd=dir_fd)
+        race_writer(root / "xdg/decent-keycloak/publish-manifests" / destination)
+      return real_link(source, destination, src_dir_fd=src_dir_fd,
+          dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
     with patch.dict(sys.modules, {"subprocess": fake_subprocess}), \
          patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "xdg") if use_xdg else "", "HOME": str(root / "home")}), \
-         patch.object(os, "open", side_effect=create_writer), \
+         patch.object(os, "link", side_effect=create_writer), \
          patch.object(sys, "argv", ["remote-helper", image_id, run_id, component, ref,
              "d" * 64, "target.example", "operator", "local-only"]), \
          redirect_stdout(output):
@@ -386,7 +391,36 @@ class PublishDispatchTest(unittest.TestCase):
       self.assertEqual(2, code)
       self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
       self.assertEqual(conflict, path.read_bytes())
+      self.assertEqual([], list(path.parent.glob("*.tmp-*")))
       self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
+
+  def test_interrupted_manifest_write_leaves_no_partial_final_or_temp_file(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-interrupted-") as tmp:
+      root = Path(tmp)
+      real_write = __import__("os").write
+      interrupted = False
+      def partial_then_fail(fd, data):
+        nonlocal interrupted
+        if not interrupted:
+          interrupted = True
+          real_write(fd, bytes(data[:7]))
+          raise OSError("simulated interrupted write")
+        return real_write(fd, data)
+      with patch("os.write", side_effect=partial_then_fail):
+        code, result, path, _commands = self._run_remote_manifest_helper(root)
+      self.assertEqual(2, code)
+      self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+      self.assertFalse(path.exists())
+      self.assertEqual([], list(path.parent.glob("*.tmp-*")))
+
+  def test_final_manifest_is_complete_canonical_and_mode_0600_after_install(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-complete-") as tmp:
+      code, _result, path, _commands = self._run_remote_manifest_helper(Path(tmp))
+      raw = path.read_bytes()
+      self.assertEqual(0, code)
+      self.assertEqual(cli.canonical_json(json.loads(raw)), raw)
+      self.assertEqual(0o600, path.stat().st_mode & 0o777)
+      self.assertEqual([], list(path.parent.glob("*.tmp-*")))
 
   def test_matching_prior_manifest_is_idempotent_and_conflicting_mapping_fails(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-existing-") as tmp:
@@ -413,14 +447,16 @@ class PublishDispatchTest(unittest.TestCase):
   def test_issue74_docs_describe_write_once_publish_and_open_gates(self):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    for text in (readme, contributing):
-      self.assertIn("write-once", text)
-      self.assertIn("manifest", text)
-      self.assertIn("not a Podman tag", text)
-      self.assertIn("fake-tested", text)
-      self.assertIn("owner approval", text)
-      self.assertIn("no live transfer", text)
+    self.assertIn("write-once", readme)
+    self.assertIn("manifest", readme)
+    self.assertIn("not a Podman tag", readme)
+    for claim in ("fake-tested", "owner approval", "no live transfer"):
+      self.assertIn(claim, contributing)
     self.assertNotIn("publication are deferred", readme)
+    self.assertNotIn("Issue #74 remains incomplete", readme)
+    self.assertNotIn("Issue #74 candidate now supports", readme)
+    self.assertNotIn("candidate adds a publish", readme)
+    self.assertIn("[acceptance map](docs/acceptance/issue-74-offline-migration-map.md)", readme)
     self.assertIn("or Registry promotion", contributing)
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):

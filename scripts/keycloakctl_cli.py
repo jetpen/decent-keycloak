@@ -515,7 +515,7 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
     raise Rejected("run-intent readback conflict") from None
 
 
-PUBLISH_REMOTE_HELPER = """import json, os, re, stat, subprocess, sys
+PUBLISH_REMOTE_HELPER = """import json, os, re, secrets, stat, subprocess, sys
 image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = sys.argv[1:9]
 def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
 def inspect(image):
@@ -595,12 +595,12 @@ try:
   expected = canonical(record)
   directory_fd = open_secure_directory(manifest_directory())
   name = run_id + "-" + component + ".json"
+  temporary = name + ".tmp-" + secrets.token_hex(16)
+  temporary_created = False
   try:
     try:
-      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory_fd)
-    except FileExistsError:
-      read_existing(name, expected, directory_fd)
-    else:
+      fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory_fd)
+      temporary_created = True
       try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
@@ -611,8 +611,20 @@ try:
           view = view[written:]
         os.fsync(fd)
       finally: os.close(fd)
+      try:
+        os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+      except FileExistsError:
+        read_existing(name, expected, directory_fd)
+      else:
+        os.fsync(directory_fd)
       if read_existing(name, expected, directory_fd) != expected: raise RuntimeError()
-      os.fsync(directory_fd)
+    finally:
+      if temporary_created:
+        try:
+          os.unlink(temporary, dir_fd=directory_fd)
+          os.fsync(directory_fd)
+        except FileNotFoundError:
+          pass
   finally: os.close(directory_fd)
   print(json.dumps({"ok": True, "image_id": image_id, "manifest": name}, sort_keys=True))
 except Exception:
