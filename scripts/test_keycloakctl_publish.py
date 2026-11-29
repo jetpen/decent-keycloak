@@ -457,6 +457,10 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertNotIn("Issue #74 candidate now supports", readme)
     self.assertNotIn("candidate adds a publish", readme)
     self.assertIn("[acceptance map](docs/acceptance/issue-74-offline-migration-map.md)", readme)
+    self.assertIn("review registered consumers and pinned digests every 3 days; retire an unconsumed candidate by day 7 only after confirming no named consumer references its digest.", readme)
+    self.assertIn("any time-bounded retention exception must name an owner, reason, and next review date", readme)
+    self.assertIn("manifest-backed Issue #74 publication", readme)
+    self.assertNotIn("check named consumers and pinned digests regularly", readme)
     self.assertIn("or Registry promotion", contributing)
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):

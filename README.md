@@ -66,7 +66,7 @@ DECENT_IMAGE_RETENTION_DAYS=7 ./keycloakctl images cleanup
 
 The `pin-*` tag protects an image indefinitely until removed with `unpin`; `retain-until-<UTC timestamp>` tags created by `extend` protect it until that expiry. Extension days are bounded to 1–3650. Cleanup checks active containers both before selection and immediately before removal, and fails closed if inventory, ownership readback, or removal verification is inconclusive.
 
-For published release candidates, check named consumers and pinned digests regularly before retirement. Active consumers require an explicit owner-approved exception; see the [acceptance map](docs/acceptance/issue-74-offline-migration-map.md) for publication evidence and scope.
+For published release candidates, review registered consumers and pinned digests every 3 days; retire an unconsumed candidate by day 7 only after confirming no named consumer references its digest. Never remove an active dependency without migration; any time-bounded retention exception must name an owner, reason, and next review date. See the [acceptance map](docs/acceptance/issue-74-offline-migration-map.md) for current manifest-backed Issue #74 publication evidence and qualification scope.
 
 The image is an experimental Keycloak 26.8.0 runtime and is not production-ready. Building or publishing it is not wallet-login or Registry acceptance qualification. For local prerequisites and lifecycle details, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
