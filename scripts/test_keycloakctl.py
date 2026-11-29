@@ -2174,13 +2174,18 @@ with patch.object(cli, 'ROOT', root), \
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
     self.assertIn(
-        "The isolated locked suite at final review ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
+        "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
         "scripts.test_keycloakctl scripts.test_oidc_rp_fixture -v` — **124 tests passed** "
-        "(103 keycloakctl, 21 RP fixture)", migration_map)
-    self.assertIn("The canonical offline run for this candidate is retained at `target/keycloakctl/acceptance/3feb33bbdd21459eb2d028e1fb20a9fa.json`", migration_map)
-    self.assertIn("source-diff fingerprint predates this documentation-only evidence-path reconciliation", migration_map)
-    self.assertNotIn("the focused and canonical module totals are reported by the current candidate test command", migration_map)
+        "(103 keycloakctl, 21 RP fixture); this is historical evidence for that earlier snapshot only, not this candidate.",
+        migration_map)
+    self.assertIn(
+        "scripts.test_keycloakctl scripts.test_keycloakctl_publish scripts.test_oidc_rp_fixture -v` ran **151 tests and passed**",
+        migration_map)
+    self.assertIn("The canonical offline run for the current candidate is retained at `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
+    self.assertIn("same source revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
+    self.assertIn("A standalone smoke of the exact provider image passed five times; the subsequent canonical run passed", migration_map)
+    self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
     self.assertIn("The local source manifest snapshots repository-relative tracked and untracked regular files and contained symlinks, recording mode and content SHA-256, while excluding generated/runtime state.",
                   migration_map)
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
@@ -2192,8 +2197,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json` records source revision `52bde377fee1c70c6a6dde1e8f144ed28cb6a03f`, a dirty worktree with two untracked schema files, all executed local stages passed, and cleanup `not_run`. It predates the precision/UTC and documentation changes above and is not evidence for this final candidate. The source-level workflow guard asserts read-only `contents` permission, checkout credentials disabled, no secret/token references, exactly the three expected SHA-pinned checkout/Java/Python setup actions, and exactly the hash-pinned dependency install plus `./keycloakctl acceptance --profile offline` run commands. This is configuration and prior-candidate local-run evidence, not proof of hosted CI execution; the broader criterion remains incomplete. | Partial (workflow configuration and prior-candidate local acceptance only) |",
-                  migration_map)
+    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The current candidate's canonical offline receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json` records source revision `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2`, a clean worktree with zero untracked files", migration_map)
+    self.assertIn("An earlier same-revision attempt `80b7692172e6470ea6d3d569c0d15440` failed at `image-smoke` for an unknown reason; the subsequent canonical run passed.", migration_map)
+    self.assertIn("Hosted CI has not run; the broader criterion remains incomplete.", migration_map)
+    self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
