@@ -2183,7 +2183,7 @@ with patch.object(cli, 'ROOT', root), \
         "scripts.test_keycloakctl scripts.test_keycloakctl_publish scripts.test_oidc_rp_fixture -v` ran **151 tests and passed**",
         migration_map)
     self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
-    self.assertIn("The canonical offline result for this evidence-corrected candidate, including its generated run ID and stage map, is recorded in the PR description.", migration_map)
+    self.assertIn("The canonical receipt is generated under ignored `target/` and is not reviewer-accessible in the source tree; upon publication, the PR description will carry the exact run ID and stage map.", migration_map)
     self.assertIn("same revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
     self.assertIn("A standalone smoke of that exact provider image passed five times; the subsequent canonical run passed", migration_map)
     self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
@@ -2198,7 +2198,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The PR description records the exact-revision canonical offline receipt and stage outcomes for this evidence-corrected candidate.", migration_map)
+    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The canonical receipt is generated under ignored `target/`, not committed; upon publication, the PR description will carry the exact run ID and stage outcomes for this candidate.", migration_map)
     self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` passed all local stages (receipt `553d93f459df4712b8d60404a4f6f887.json`, cleanup `not_run`)", migration_map)
     self.assertIn("Hosted CI has not run; the broader criterion remains incomplete.", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
