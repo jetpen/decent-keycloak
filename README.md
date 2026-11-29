@@ -20,7 +20,7 @@ The `keycloakctl` acceptance entry point is used locally and by pull-request CI.
 
 The command runs local preflight, Maven/Surefire and canonical Python suites, compiles Python sources, builds both provider and test-only RP fixture images, runs their offline smokes, checks whitespace, and writes a sanitized source-bound receipt. Offline acceptance retains its built images and records cleanup as `not_run`; remove eligible repository images only through the separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke executes the image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed safe response, and shuts down without issuer access. This is local startup evidence only, not browser/Keycloak or live qualification. See [CONTRIBUTING.md](CONTRIBUTING.md) and the migration map.
 
-Run-scoped publication records exact immutable image IDs in write-once manifests; a manifest, not a Podman tag, is the authoritative mapping. Review the [acceptance map](docs/acceptance/issue-74-offline-migration-map.md) for evidence and scope, and [CONTRIBUTING.md](CONTRIBUTING.md) for contributor procedures.
+Run-scoped publication records exact immutable image IDs in write-once manifests; a manifest, not a Podman tag, is the authoritative mapping. See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor procedures.
 
 This inventory describes repository-built images used by local lifecycle helpers and publication workflows.
 
@@ -66,7 +66,7 @@ DECENT_IMAGE_RETENTION_DAYS=7 ./keycloakctl images cleanup
 
 The `pin-*` tag protects an image indefinitely until removed with `unpin`; `retain-until-<UTC timestamp>` tags created by `extend` protect it until that expiry. Extension days are bounded to 1–3650. Cleanup checks active containers both before selection and immediately before removal, and fails closed if inventory, ownership readback, or removal verification is inconclusive.
 
-For published release candidates, review registered consumers and pinned digests every 3 days; retire an unconsumed candidate by day 7 only after confirming no named consumer references its digest. Never remove an active dependency without migration; any time-bounded retention exception must name an owner, reason, and next review date. See the [acceptance map](docs/acceptance/issue-74-offline-migration-map.md) for current manifest-backed Issue #74 publication evidence and qualification scope.
+For any future explicitly published release candidate, the owner-approved manual policy is to check named consumers and pinned digests every 3 days, then retire an unconsumed candidate by day 7 only after confirming no consumer references it. Active consumers require a named, time-bounded exception; this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.
 
 The image is an experimental Keycloak 26.8.0 runtime and is not production-ready. Building or publishing it is not wallet-login or Registry acceptance qualification. For local prerequisites and lifecycle details, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

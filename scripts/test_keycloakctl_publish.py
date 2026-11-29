@@ -567,20 +567,20 @@ class PublishDispatchTest(unittest.TestCase):
   def test_issue74_docs_describe_write_once_publish_and_open_gates(self):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    self.assertIn("write-once", readme)
-    self.assertIn("manifest", readme)
-    self.assertIn("not a Podman tag", readme)
+    self.assertIn(
+        "Run-scoped publication records exact immutable image IDs in write-once manifests; "
+        "a manifest, not a Podman tag, is the authoritative mapping.", readme)
+    self.assertIn("[CONTRIBUTING.md](CONTRIBUTING.md) for contributor procedures", readme)
+    self.assertNotIn("docs/acceptance/issue-74-offline-migration-map.md", readme)
+    self.assertNotIn("current manifest-backed Issue #74 publication evidence and qualification scope", readme)
+    self.assertIn(
+        "For any future explicitly published release candidate, the owner-approved manual policy is to "
+        "check named consumers and pinned digests every 3 days, then retire an unconsumed candidate by day 7 "
+        "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
+        "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
+        readme)
     for claim in ("fake-tested", "owner approval", "no live transfer"):
       self.assertIn(claim, contributing)
-    self.assertNotIn("publication are deferred", readme)
-    self.assertNotIn("Issue #74 remains incomplete", readme)
-    self.assertNotIn("Issue #74 candidate now supports", readme)
-    self.assertNotIn("candidate adds a publish", readme)
-    self.assertIn("[acceptance map](docs/acceptance/issue-74-offline-migration-map.md)", readme)
-    self.assertIn("review registered consumers and pinned digests every 3 days; retire an unconsumed candidate by day 7 only after confirming no named consumer references its digest.", readme)
-    self.assertIn("any time-bounded retention exception must name an owner, reason, and next review date", readme)
-    self.assertIn("manifest-backed Issue #74 publication", readme)
-    self.assertNotIn("check named consumers and pinned digests regularly", readme)
     self.assertIn("or Registry promotion", contributing)
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):
