@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from hashlib import sha256
@@ -12,6 +13,7 @@ from pathlib import Path
 import posixpath
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -51,7 +53,7 @@ PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
-  "publish": "deferred/unavailable: remote image transfer is not supported by this candidate",
+  "publish": "transfer the two exact run-intent-pinned images over Tailscale SSH and atomically create/read back write-once target manifests; no Podman tags, deployment and Registry promotion remain separate",
   "deploy": "deferred/unavailable: remote services are not started by this candidate",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
@@ -304,8 +306,13 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
     config = parse_json(config_raw)
     if (type(plan) is not dict or type(config) is not dict
         or config.get("profile") != profile or plan["profile"] != profile
+        or type(plan["schema_version"]) is not int
+        or plan["schema_version"] not in (1, 2)
         or plan["scope"] != "local-only"
         or plan["operations"] != ["local-preflight", "local-build", "local-test"]
+        or (plan["schema_version"] == 1 and "planned_remote_operations" in plan)
+        or (plan["schema_version"] == 2 and
+            (profile not in LIVE_PROFILES or plan.get("planned_remote_operations") != ["publish"]))
         or plan["case_ids"] != (expected_ids if profile == "qualification" else [])):
       raise ValueError
     normal_start, normal_start_fraction = parse_intent_datetime(plan["window"]["starts_at"])
@@ -320,7 +327,7 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         or (cleanup_start == normal_end and cleanup_start_fraction < normal_end_fraction)
         or type(baseline) is not dict):
       raise ValueError
-    return {
+    resolved = {
         "baseline_pointer": {"baseline_id": baseline["baseline_id"],
                              "revision": baseline["revision"],
                              "sha256": sha256(baseline_raw).hexdigest()},
@@ -329,6 +336,9 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         "assigned_operators": plan["assigned_operators"],
         "window": plan["window"], "run_plan_sha256": sha256(plan_raw).hexdigest()
     }
+    if plan["schema_version"] == 2:
+      resolved["planned_remote_operations"] = plan["planned_remote_operations"]
+    return resolved
   except Rejected:
     raise
   except Exception:
@@ -397,6 +407,39 @@ def write_exclusive(directory: int, name: str, data: bytes) -> None:
   os.fsync(directory)
 
 
+def replace_regular_atomic(directory: int, name: str, data: bytes) -> None:
+  """Durably replace a regular receipt through a private same-directory temp."""
+  temporary = f".{name}.{uuid4().hex}.tmp"
+  owned = False
+  fd = None
+  try:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+    owned = True
+    offset = 0
+    while offset < len(data):
+      written = os.write(fd, data[offset:])
+      if written <= 0:
+        raise OSError("short write to publish state temp")
+      offset += written
+    os.fsync(fd)
+    os.close(fd)
+    fd = None
+    os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    owned = False
+    os.fsync(directory)
+    if read_regular(name, dir_fd=directory) != data:
+      raise Rejected("publish state readback conflict")
+  finally:
+    if fd is not None:
+      os.close(fd)
+    if owned:
+      try:
+        os.unlink(temporary, dir_fd=directory)
+      except FileNotFoundError:
+        pass
+
+
 def read_run(run_id: str) -> dict:
   if re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
     raise Rejected("invalid run ID")
@@ -459,7 +502,7 @@ def checked_run(args) -> tuple[dict, dict | None]:
     raise Rejected("run profile does not match")
   config = None
   if args.config is not None:
-    if getattr(args, "command", None) == "full":
+    if getattr(args, "command", None) in ("full", "publish"):
       config, config_raw = load_config_source(args.config, state["profile"])
       config_digest = sha256(config_raw).hexdigest()
     else:
@@ -468,6 +511,279 @@ def checked_run(args) -> tuple[dict, dict | None]:
     if config_digest != state["config_sha256"]:
       raise Rejected("run configuration readback conflict")
   return state, config
+
+
+def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str]:
+  """Validate the same-run seal and target before any publish side effect."""
+  if state["profile"] not in LIVE_PROFILES:
+    raise Rejected("publish requires a readiness or qualification run")
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      raw = read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600)
+      source_raw = read_regular("source-manifest.json", dir_fd=directory,
+                                max_bytes=SOURCE_MANIFEST_MAX_RAW, expected_mode=0o600)
+    intent = parse_json(raw)
+    source = parse_json(source_raw)
+    if type(intent) is not dict or type(source) is not dict:
+      raise ValueError
+    bindings = {field: intent[field] for field in (
+        "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer",
+        "target", "operations", "case_ids", "assigned_operators", "window")}
+    if "planned_remote_operations" in intent:
+      bindings["planned_remote_operations"] = intent["planned_remote_operations"]
+    validate_persisted_full_intent(state, bindings)
+    marker_expected = canonical_json({"version": 1, "run_id": state["run_id"],
+        "intent_sha256": sha256(raw).hexdigest(),
+        "source_manifest_sha256": sha256(source_raw).hexdigest()})
+    with open_directory(RESERVATIONS) as reservations:
+      marker = read_regular(f"{state['run_id']}.full-sealed", dir_fd=reservations,
+                            expected_mode=0o600)
+    target_record = intent["target"]
+    username, host = target_record["os_account"], target_record["dns_name"]
+    if (marker != marker_expected
+        or intent["run_id"] != state["run_id"]
+        or intent["status"] != "verified" or intent["scope"] != "local-only"
+        or intent.get("schema_version") != 2
+        or intent.get("planned_remote_operations") != ["publish"]
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", username) is None
+        or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host) is None):
+      raise ValueError
+    remote = config.get("remote", {})
+    if (type(remote) is not dict
+        or ("target_dns_name" in remote and remote["target_dns_name"] != host)
+        or ("target_user" in remote and remote["target_user"] != username)):
+      raise ValueError
+    return intent, f"{username}@{host}", sha256(raw).hexdigest()
+  except Rejected:
+    raise
+  except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    raise Rejected("run-intent readback conflict") from None
+
+
+PUBLISH_REMOTE_HELPER = """import json, os, re, secrets, stat, subprocess, sys
+image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = sys.argv[1:9]
+def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+def inspect(image):
+  result = run(["podman", "image", "inspect", "--format", "{{.Id}}", image])
+  value = result.stdout.decode().strip()
+  if value == image_id.removeprefix("sha256:"): value = "sha256:" + value
+  if result.returncode or value != image_id: raise RuntimeError()
+  return value
+def canonical(value): return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\\n").encode()
+def open_secure_directory(path):
+  if not os.path.isabs(path): raise RuntimeError()
+  flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+  fd = os.open("/", flags)
+  try:
+    for part in [value for value in path.split("/") if value]:
+      try: os.mkdir(part, 0o700, dir_fd=fd)
+      except FileExistsError: pass
+      else: os.fsync(fd)
+      child = os.open(part, flags, dir_fd=fd)
+      info = os.fstat(child)
+      sticky_shared = bool(info.st_mode & stat.S_ISVTX)
+      if (not stat.S_ISDIR(info.st_mode)
+          or info.st_uid not in (0, os.getuid())
+          or (info.st_mode & 0o022 and not sticky_shared)):
+        os.close(child)
+        raise RuntimeError()
+      os.close(fd)
+      fd = child
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
+    return fd
+  except Exception:
+    os.close(fd)
+    raise
+def manifest_directory():
+  data_home = os.environ.get("XDG_DATA_HOME", "")
+  if data_home:
+    if not os.path.isabs(data_home): raise RuntimeError()
+  else:
+    home = os.environ.get("HOME", "")
+    if not home or not os.path.isabs(home): raise RuntimeError()
+    data_home = os.path.join(home, ".local", "share")
+  return os.path.join(data_home, "decent-keycloak", "publish-manifests")
+def read_existing(name, expected, directory_fd):
+  fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
+    chunks = []
+    size = 0
+    while True:
+      part = os.read(fd, 8192)
+      if not part: break
+      size += len(part)
+      if size > 8192: raise RuntimeError()
+      chunks.append(part)
+    raw = b"".join(chunks)
+    if raw != expected: raise RuntimeError()
+    return raw
+  finally: os.close(fd)
+try:
+  if (re.fullmatch(r"[0-9a-f]{32}", run_id) is None
+      or component not in ("provider", "rp-fixture")
+      or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
+      or scope != "local-only"
+      or target_ref != "decent-keycloak:publish-" + run_id + "-" + component): raise RuntimeError()
+  loaded = run(["podman", "load"])
+  if loaded.returncode: raise RuntimeError()
+  inspect(image_id)
+  record = {"component": component, "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
+      "intent_sha256": intent_sha256, "run_id": run_id, "scope": scope,
+      "target": {"dns_name": target_dns, "os_account": target_user},
+      "target_ref": target_ref, "version": 1}
+  expected = canonical(record)
+  directory_fd = open_secure_directory(manifest_directory())
+  name = run_id + "-" + component + ".json"
+  temporary = name + ".tmp-" + secrets.token_hex(16)
+  temporary_created = False
+  try:
+    try:
+      fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory_fd)
+      temporary_created = True
+      try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
+        view = memoryview(expected)
+        while view:
+          written = os.write(fd, view)
+          if written <= 0: raise RuntimeError()
+          view = view[written:]
+        os.fsync(fd)
+      finally: os.close(fd)
+      try:
+        os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+      except FileExistsError:
+        read_existing(name, expected, directory_fd)
+      else:
+        os.fsync(directory_fd)
+      if read_existing(name, expected, directory_fd) != expected: raise RuntimeError()
+    finally:
+      if temporary_created:
+        try:
+          os.unlink(temporary, dir_fd=directory_fd)
+          os.fsync(directory_fd)
+        except FileNotFoundError:
+          pass
+  finally: os.close(directory_fd)
+  print(json.dumps({"ok": True, "image_id": image_id, "manifest": name}, sort_keys=True))
+except Exception:
+  print(json.dumps({"ok": False, "category": "image_transfer_failed"}, sort_keys=True))
+  sys.exit(2)
+"""
+
+
+def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
+    intent_sha256: str, target_dns: str, target_user: str, scope: str) -> dict:
+  """Stream a pinned local image ID over Tailscale SSH."""
+  if (type(target) is not str or target.count("@") != 1
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target.split("@", 1)[0]) is None
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target.split("@", 1)[1]) is None
+      or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or re.fullmatch(r"decent-keycloak:publish-[0-9a-f]{32}-(?:provider|rp-fixture)", target_ref) is None):
+    raise Rejected("publish input invalid")
+  match = re.fullmatch(r"decent-keycloak:publish-([0-9a-f]{32})-(provider|rp-fixture)", target_ref)
+  if match is None:
+    raise Rejected("publish input invalid")
+  run_id, component = match.groups()
+  manifest_name = f"{run_id}-{component}.json"
+  if (re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None or scope != "local-only"
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
+      or target != f"{target_user}@{target_dns}"):
+    raise Rejected("publish context invalid")
+  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref,
+      intent_sha256, target_dns, target_user, scope])
+  save = remote = None
+  try:
+    # Use the immutable ID, not a named source ref; podman load restores archive names as tags.
+    save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if save.stdout is None:
+      raise RuntimeError
+    remote = subprocess.Popen(["tailscale", "ssh", target, remote_command],
+        stdin=save.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    save.stdout.close()
+    output, _ = remote.communicate(timeout=900)
+    if remote.returncode != 0:
+      raise RuntimeError
+    save_status = save.wait(timeout=30)
+    if save_status != 0:
+      raise RuntimeError
+    response = parse_json(output.strip().splitlines()[-1])
+    if response != {"ok": True, "image_id": image_id, "manifest": manifest_name}:
+      raise RuntimeError
+    return response
+  except BaseException:
+    for process in (remote, save):
+      if process is not None and process.poll() is None:
+        process.kill()
+        try:
+          process.communicate()
+        except Exception:
+          pass
+    raise
+  finally:
+    if save is not None and save.poll() is None:
+      save.kill()
+      save.wait()
+
+
+def perform_publish(args, state: dict, config: dict | None) -> None:
+  """Record one non-retryable publication attempt and verify durable outcome."""
+  if config is None:
+    raise Rejected("publish requires --config")
+  intent, target, intent_sha256 = publish_target_and_intent(state, config)
+  images = {"provider": intent["provider_image_id"], "rp-fixture": intent["rp_fixture_image_id"]}
+  refs = {name: f"decent-keycloak:publish-{state['run_id']}-{name}" for name in images}
+  receipt = {"version": 1, "run_id": state["run_id"], "status": "started",
+      "images": {name: {"image_id": images[name], "target_ref": refs[name], "manifest": f"{state['run_id']}-{name}.json", "status": "not_started"}
+                 for name in images}}
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      write_exclusive(directory, "publish-attempt.json", canonical_json(receipt))
+      if read_regular("publish-attempt.json", dir_fd=directory) != canonical_json(receipt):
+        raise Rejected("publish state readback conflict")
+  except FileExistsError:
+    raise Rejected("publish attempt already recorded; outcome is not retryable") from None
+  except OSError:
+    raise Rejected("publish state storage unavailable") from None
+  outcome = "complete"
+  for name in images:
+    receipt["images"][name]["status"] = "attempted"
+    try:
+      with open_directory((*RUNS, state["run_id"])) as directory:
+        replace_regular_atomic(directory, "publish-attempt.json", canonical_json(receipt))
+    except (OSError, FileExistsError):
+      raise Rejected("publish state storage unavailable") from None
+    try:
+      result = transfer_publish_image(target, images[name], refs[name],
+          intent_sha256=intent_sha256, target_dns=intent["target"]["dns_name"],
+          target_user=intent["target"]["os_account"], scope=intent["scope"])
+      manifest_name = f"{state['run_id']}-{name}.json"
+      if result != {"ok": True, "image_id": images[name], "manifest": manifest_name}:
+        raise RuntimeError
+      receipt["images"][name]["status"] = "verified"
+    except BaseException as error:
+      receipt["images"][name]["status"] = "outcome_unknown"
+      outcome = "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "partial"
+      break
+  receipt["status"] = outcome
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      write_exclusive(directory, "publish.json", canonical_json(receipt))
+      if read_regular("publish.json", dir_fd=directory) != canonical_json(receipt):
+        raise Rejected("publish receipt readback conflict")
+  except (OSError, FileExistsError):
+    raise Rejected("publish receipt readback conflict") from None
+  if outcome != "complete":
+    raise Rejected("publish transfer failed; outcome recorded")
+  print("publish verified; transfer receipt recorded")
 
 
 def new_run(args) -> tuple[dict, dict]:
@@ -523,6 +839,9 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
     # No deployment adapter/readback exists in this foundation. Phase history
     # cannot authorize deletion of resources after a partial remote mutation.
     raise Rejected("teardown requires exact run-owned deployment readback")
+  elif phase == "publish":
+    if profile not in LIVE_PROFILES:
+      raise Rejected("publish requires a readiness or qualification run")
   elif phase == "preflight":
     # Preflight is read-only, so it may be repeated at any lifecycle point.
     pass
@@ -1322,7 +1641,9 @@ those remote probes.
 
 Remote-mutating/resuming commands are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-They remain unavailable in this candidate. Before any such invocation, an
+Only `publish` is implemented here, and only for sealed provider/RP fixture
+images; other remote phases remain unavailable. Before any remote-mutating
+invocation, an
 operator must verify current active owner approval out of band for the exact
 artifact hashes, target, operations/cases, and windows, and supply
 `--approval-ref REF` plus `--approval-sha256 HASH` (64 hexadecimal characters)
@@ -1822,18 +2143,22 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
                        "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256",
                        "test_receipt_sha256", "status", "scope", "run_plan_sha256",
                        "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window"}
+      intent_schema_version = 2 if "planned_remote_operations" in artifact_hashes else 1
+      if intent_schema_version == 2:
+        expected_keys.add("planned_remote_operations")
       validate_run_intent_document(intent)
       if (type(intent) is not dict or intent.keys() != expected_keys
           or "run_plan_sha256" not in artifact_hashes
           or intent["document_type"] != "keycloakctl-local-run-intent"
-          or type(intent["schema_version"]) is not int or intent["schema_version"] != 1
+          or type(intent["schema_version"]) is not int or intent["schema_version"] != intent_schema_version
           or intent["run_id"] != state["run_id"] or intent["profile"] != state["profile"]
           or intent["config_sha256"] != state["config_sha256"]
           or intent["baseline_sha256"] != artifact_hashes["baseline_sha256"]
           or intent["projection_sha256"] != artifact_hashes["projection_sha256"]
           or any(intent[field] != artifact_hashes[field] for field in
                  ("run_plan_sha256", "baseline_pointer", "target", "operations",
-                  "case_ids", "assigned_operators", "window"))
+                  "case_ids", "assigned_operators", "window", "planned_remote_operations")
+                  if field in artifact_hashes)
           or any(type(intent[field]) is not str
                  or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
                  for field in ("build_sha256", "test_source_sha256", "cli_helper_sha256",
@@ -2429,7 +2754,7 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
   source_sha256 = sha256(source_manifest_raw).hexdigest()
   intent = {
       "document_type": "keycloakctl-local-run-intent",
-      "schema_version": 1,
+      "schema_version": 2 if "planned_remote_operations" in plan else 1,
       "run_id": state["run_id"],
       "profile": state["profile"],
       "config_sha256": state["config_sha256"],
@@ -2603,6 +2928,9 @@ def main(argv: list[str] | None = None) -> int:
       elif phase == "test":
         guard_phase(phase, state, config)
         perform_test(state, config)
+      elif phase == "publish":
+        guard_phase(phase, state, config)
+        perform_publish(args, state, config)
       else:
         attempt_phase(phase, state, config)
     return 0

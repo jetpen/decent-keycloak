@@ -1071,6 +1071,30 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertFalse((root / "target/keycloakctl/runs").exists())
         self.assertFalse((root / ".keycloakctl/run-ids").exists())
 
+  def test_runtime_rejects_empty_unsupported_and_non_live_remote_operation_scope(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-run-plan-remote-scope-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _, config_raw, baseline_path, projection_path = self._full_artifact_fixture(
+            root, profile="readiness")
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["schema_version"] = 2
+        plan["planned_remote_operations"] = ["publish"]
+        baseline_raw, projection_raw = baseline_path.read_bytes(), projection_path.read_bytes()
+        self.assertEqual(["publish"], keycloakctl_cli.validate_run_plan_bytes(
+            keycloakctl_cli.canonical_json(plan), "readiness", baseline_raw,
+            projection_raw, config_raw)["planned_remote_operations"])
+        for profile, operations in (("readiness", []), ("readiness", ["deploy"]),
+                                    ("dev", ["publish"])):
+          candidate = json.loads(json.dumps(plan))
+          candidate["profile"] = profile
+          candidate["planned_remote_operations"] = operations
+          with self.subTest(profile=profile, operations=operations):
+            with self.assertRaisesRegex(keycloakctl_cli.Rejected, "invalid local run plan"):
+              keycloakctl_cli.validate_run_plan_bytes(keycloakctl_cli.canonical_json(candidate),
+                  profile, baseline_raw, projection_raw, config_raw)
+
   def test_run_intent_schema_is_closed_and_formats_are_enforced(self):
     schema = json.loads((ROOT / "config/keycloakctl/issue74-run-intent.schema.json").read_bytes())
     plan_schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
@@ -1151,6 +1175,29 @@ class FullLocalOnlyTest(unittest.TestCase):
                              "cleanup_grace": {"starts_at": (fixed_time.replace(year=fixed_time.year + 1)).isoformat().replace("+00:00", "Z"),
                                                "ends_at": (fixed_time.replace(year=fixed_time.year + 1, month=12)).isoformat().replace("+00:00", "Z")}}}
     self.assertEqual([], list(plan_schema_validator.iter_errors(plan_value)))
+    versioned_plan = json.loads(json.dumps(plan_value))
+    versioned_plan["schema_version"] = 2
+    versioned_plan["planned_remote_operations"] = ["publish"]
+    self.assertEqual([], list(plan_schema_validator.iter_errors(versioned_plan)))
+    for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
+                                   (["publish", "deploy"], "qualification"),
+                                   (["publish"], "dev")):
+      candidate = json.loads(json.dumps(versioned_plan))
+      candidate["planned_remote_operations"] = bad_scope
+      candidate["profile"] = bad_profile
+      with self.subTest(versioned_plan=candidate):
+        self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
+    versioned_intent = json.loads(json.dumps(minimal))
+    versioned_intent["schema_version"] = 2
+    versioned_intent["planned_remote_operations"] = ["publish"]
+    self.assertEqual([], list(validator.iter_errors(versioned_intent)))
+    for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
+                                   (["publish"], "ci")):
+      candidate = json.loads(json.dumps(versioned_intent))
+      candidate["planned_remote_operations"] = bad_scope
+      candidate["profile"] = bad_profile
+      with self.subTest(versioned_intent=candidate):
+        self.assertTrue(list(validator.iter_errors(candidate)))
     window_paths = (
         ("starts_at",), ("ends_at",), ("cleanup_grace", "starts_at"),
         ("cleanup_grace", "ends_at"))
@@ -2127,13 +2174,19 @@ with patch.object(cli, 'ROOT', root), \
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
     self.assertIn(
-        "The isolated locked suite at final review ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
+        "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
         "scripts.test_keycloakctl scripts.test_oidc_rp_fixture -v` — **124 tests passed** "
-        "(103 keycloakctl, 21 RP fixture)", migration_map)
-    self.assertIn("The canonical offline run for this candidate is retained at `target/keycloakctl/acceptance/3feb33bbdd21459eb2d028e1fb20a9fa.json`", migration_map)
-    self.assertIn("source-diff fingerprint predates this documentation-only evidence-path reconciliation", migration_map)
-    self.assertNotIn("the focused and canonical module totals are reported by the current candidate test command", migration_map)
+        "(103 keycloakctl, 21 RP fixture); this is historical evidence for that earlier snapshot only.",
+        migration_map)
+    self.assertIn(
+        "scripts.test_keycloakctl scripts.test_keycloakctl_publish scripts.test_oidc_rp_fixture -v` ran **151 tests and passed**",
+        migration_map)
+    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
+    self.assertIn("The canonical receipt is generated under ignored `target/` and is not reviewer-accessible in the source tree; upon publication, the PR description will carry the exact run ID and stage map.", migration_map)
+    self.assertIn("same revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
+    self.assertIn("A standalone smoke of that exact provider image passed five times; the subsequent canonical run passed", migration_map)
+    self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
     self.assertIn("The local source manifest snapshots repository-relative tracked and untracked regular files and contained symlinks, recording mode and content SHA-256, while excluding generated/runtime state.",
                   migration_map)
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
@@ -2145,8 +2198,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json` records source revision `52bde377fee1c70c6a6dde1e8f144ed28cb6a03f`, a dirty worktree with two untracked schema files, all executed local stages passed, and cleanup `not_run`. It predates the precision/UTC and documentation changes above and is not evidence for this final candidate. The source-level workflow guard asserts read-only `contents` permission, checkout credentials disabled, no secret/token references, exactly the three expected SHA-pinned checkout/Java/Python setup actions, and exactly the hash-pinned dependency install plus `./keycloakctl acceptance --profile offline` run commands. This is configuration and prior-candidate local-run evidence, not proof of hosted CI execution; the broader criterion remains incomplete. | Partial (workflow configuration and prior-candidate local acceptance only) |",
-                  migration_map)
+    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The canonical receipt is generated under ignored `target/`, not committed; upon publication, the PR description will carry the exact run ID and stage outcomes for this candidate.", migration_map)
+    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` passed all local stages (receipt `553d93f459df4712b8d60404a4f6f887.json`, cleanup `not_run`)", migration_map)
+    self.assertIn("Hosted CI has not run; the broader criterion remains incomplete.", migration_map)
+    self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
@@ -2207,9 +2262,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Profile plans available in the phase model (not all phases are implemented):", result.stdout)
     self.assertIn("readiness: setup -> preflight", result.stdout)
     self.assertIn("qualification: setup -> preflight", result.stdout)
-    for command in ("publish", "deploy", "configure", "integration-test", "verify", "teardown"):
+    for command in ("deploy", "configure", "integration-test", "verify", "teardown"):
       with self.subTest(command=command):
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
+    self.assertIn("publish             transfer the two exact run-intent-pinned images", result.stdout)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):
@@ -2505,7 +2561,7 @@ raise SystemExit(int(os.environ.get("MAVEN_BUILD_EXIT", "0")))
     original = (self.run_directory(run_id) / "manifest.json").read_bytes()
     self.rejection(2, "invalid phase order; next phase is build", "test", *dev)
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "b" * 64)
-    self.rejection(2, "phase is not supported by run profile", "publish", *dev, *auth)
+    self.rejection(2, "publish requires a readiness or qualification run", "publish", *dev, *auth)
     self.rejection(3, "provider build or image readback failed", "build", *dev)
     self.rejection(3, "provider build or image readback failed", "build", *dev)
     self.assertEqual(original, (self.run_directory(run_id) / "manifest.json").read_bytes())
@@ -3413,6 +3469,7 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
         self.rejection(2, f"{command} requires an approval reference and 64-character SHA-256",
                        *args, "--allow-live")
         authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
+                      else "publish requires --config" if command == "publish"
                       else "invalid phase order; next phase is preflight")
         self.rejection(2, authorized, *args, "--allow-live", "--approval-ref", "audit-ref",
                        "--approval-sha256", "a" * 64)
