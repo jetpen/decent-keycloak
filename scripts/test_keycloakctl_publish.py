@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+from hashlib import sha256
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +22,11 @@ class PublishDispatchTest(unittest.TestCase):
         "test_issue74_docs_describe_write_once_publish_and_open_gates",
         "test_manifest_created_by_independent_writer_at_final_commit_is_never_overwritten",
         "test_matching_prior_manifest_is_idempotent_and_conflicting_mapping_fails",
+        "test_remote_manifest_binds_exact_validated_intent_and_target_scope",
+        "test_remote_manifest_rejects_symlinked_data_path",
+        "test_remote_manifest_uses_home_fallback_when_xdg_data_home_is_unset",
+        "test_remote_manifest_rejects_insecure_data_directory_permissions",
+        "test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response",
     ):
       return
     self.root_tmp = tempfile.TemporaryDirectory(prefix="keycloakctl-publish-")
@@ -135,7 +141,7 @@ class PublishDispatchTest(unittest.TestCase):
   def test_second_image_interruption_records_partial_and_never_retries(self):
     marker = "synthetic-private-error-74"
     calls = []
-    def transport(target, image_id, ref):
+    def transport(target, image_id, ref, **_context):
       calls.append((target, image_id, ref))
       if len(calls) == 2:
         raise RuntimeError(marker)
@@ -161,7 +167,7 @@ class PublishDispatchTest(unittest.TestCase):
   def test_readback_mismatch_is_sanitized_and_blocks_replay(self):
     marker = "readback-secret-74"
     calls = []
-    def wrong_identity(target, image_id, ref):
+    def wrong_identity(target, image_id, ref, **_context):
       calls.append((target, image_id, ref))
       return {"ok": True, "image_id": "sha256:" + "f" * 64, "target_ref": ref}
     with patch.object(cli, "transfer_publish_image", create=True, side_effect=wrong_identity), \
@@ -243,7 +249,8 @@ class PublishDispatchTest(unittest.TestCase):
   def test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response(self):
     image_id = "sha256:" + "1" * 64
     target = "operator@keycloak.example.net"
-    ref = f"decent-keycloak:publish-{self.run_id}-provider"
+    run_id = "a" * 32
+    ref = f"decent-keycloak:publish-{run_id}-provider"
     calls = []
     class FakeProcess:
       def __init__(self, command, **kwargs):
@@ -258,13 +265,17 @@ class PublishDispatchTest(unittest.TestCase):
       def poll(self): return self.returncode
       def kill(self): self.returncode = -9
     with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
-      response = cli.transfer_publish_image(target, image_id, ref)
+      response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
+          target_dns="keycloak.example.net", target_user="operator", scope="local-only")
     self.assertEqual({"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}, response)
     self.assertEqual(["podman", "save", "--format", "oci-archive", image_id], calls[0][0])
     self.assertEqual(["tailscale", "ssh", target], calls[1][0][:3])
     self.assertIn(image_id, calls[1][0][3])
     self.assertIn(ref, calls[1][0][3])
     self.assertIn("provider", calls[1][0][3])
+    remote_args = cli.shlex.split(calls[1][0][3])
+    self.assertEqual([image_id, run_id, "provider", ref, "d" * 64, "keycloak.example.net", "operator", "local-only"], remote_args[-8:])
+    self.assertFalse(any(command[:2] == ["podman", "tag"] for command, _kwargs, _proc in calls))
     self.assertIs(calls[0][2].stdout, calls[1][1]["stdin"])
 
   def test_unsealed_readiness_run_is_rejected_before_publish_state_or_transport(self):
@@ -282,7 +293,7 @@ class PublishDispatchTest(unittest.TestCase):
     run_dir = self.root / "target/keycloakctl/runs" / state["run_id"]
     self.assertFalse((run_dir / "publish-attempt.json").exists())
 
-  def _run_remote_manifest_helper(self, root, *, race_writer=None):
+  def _run_remote_manifest_helper(self, root, *, race_writer=None, use_xdg=True):
     import types
     image_id = "sha256:" + "1" * 64
     run_id = "a" * 32
@@ -297,7 +308,7 @@ class PublishDispatchTest(unittest.TestCase):
         return types.SimpleNamespace(returncode=0, stdout=image_id.encode())
       raise AssertionError(command)
     fake_subprocess = types.SimpleNamespace(run=fake_run, PIPE=-1, DEVNULL=-3)
-    helper = cli.PUBLISH_REMOTE_HELPER.replace("/var/lib/decent-keycloak/publish-manifests", str(root))
+    helper = cli.PUBLISH_REMOTE_HELPER
     output = io.StringIO()
     import os
     real_open = os.open
@@ -306,18 +317,65 @@ class PublishDispatchTest(unittest.TestCase):
       nonlocal injected
       if race_writer is not None and flags & os.O_EXCL and not injected:
         injected = True
-        race_writer(root / path if dir_fd is None else root / path)
+        race_writer(root / "xdg/decent-keycloak/publish-manifests" / path)
       return real_open(path, flags, mode, dir_fd=dir_fd)
     with patch.dict(sys.modules, {"subprocess": fake_subprocess}), \
+         patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "xdg") if use_xdg else "", "HOME": str(root / "home")}), \
          patch.object(os, "open", side_effect=create_writer), \
-         patch.object(sys, "argv", ["remote-helper", image_id, run_id, component, ref]), \
+         patch.object(sys, "argv", ["remote-helper", image_id, run_id, component, ref,
+             "d" * 64, "target.example", "operator", "local-only"]), \
          redirect_stdout(output):
       try:
         exec(compile(helper, "<publish-remote-helper>", "exec"), {})
         code = 0
       except SystemExit as exited:
         code = exited.code
-    return code, json.loads(output.getvalue()), root / f"{run_id}-{component}.json", commands
+    base = root / "xdg" if use_xdg else root / "home/.local/share"
+    return code, json.loads(output.getvalue()), base / "decent-keycloak/publish-manifests" / f"{run_id}-{component}.json", commands
+
+  def test_remote_manifest_binds_exact_validated_intent_and_target_scope(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-binding-") as tmp:
+      code, result, path, _ = self._run_remote_manifest_helper(Path(tmp))
+      self.assertEqual(0, code)
+      record = json.loads(path.read_bytes())
+      self.assertEqual({"component", "document_type", "image_id", "intent_sha256",
+          "run_id", "scope", "target", "target_ref", "version"}, set(record))
+      self.assertEqual("d" * 64, record["intent_sha256"])
+      self.assertEqual({"dns_name": "target.example", "os_account": "operator"}, record["target"])
+      self.assertEqual("local-only", record["scope"])
+      self.assertEqual("a" * 32, record["run_id"])
+      self.assertEqual("provider", record["component"])
+      self.assertEqual("decent-keycloak:publish-" + "a" * 32 + "-provider", record["target_ref"])
+      self.assertEqual("sha256:" + "1" * 64, record["image_id"])
+      self.assertEqual("a" * 32 + "-provider.json", result["manifest"])
+
+  def test_remote_manifest_uses_home_fallback_when_xdg_data_home_is_unset(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-home-") as tmp:
+      code, _result, path, _ = self._run_remote_manifest_helper(Path(tmp), use_xdg=False)
+      self.assertEqual(0, code)
+      self.assertTrue(path.is_file())
+      self.assertIn("/.local/share/decent-keycloak/publish-manifests/", str(path))
+
+  def test_remote_manifest_rejects_symlinked_data_path(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-symlink-") as tmp:
+      root = Path(tmp)
+      (root / "outside").mkdir()
+      (root / "xdg").symlink_to(root / "outside", target_is_directory=True)
+      code, result, _path, _ = self._run_remote_manifest_helper(root)
+      self.assertEqual(2, code)
+      self.assertFalse(result["ok"])
+      self.assertFalse(list((root / "outside").iterdir()))
+
+  def test_remote_manifest_rejects_insecure_data_directory_permissions(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-mode-") as tmp:
+      root = Path(tmp)
+      destination = root / "xdg/decent-keycloak/publish-manifests"
+      destination.mkdir(parents=True)
+      destination.chmod(0o777)
+      code, result, _path, _ = self._run_remote_manifest_helper(root)
+      self.assertEqual(2, code)
+      self.assertFalse(result["ok"])
+      self.assertFalse(list(destination.iterdir()))
 
   def test_manifest_created_by_independent_writer_at_final_commit_is_never_overwritten(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-race-") as tmp:
@@ -333,9 +391,11 @@ class PublishDispatchTest(unittest.TestCase):
   def test_matching_prior_manifest_is_idempotent_and_conflicting_mapping_fails(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-existing-") as tmp:
       root = Path(tmp)
-      path = root / ("a" * 32 + "-provider.json")
+      path = root / "xdg/decent-keycloak/publish-manifests" / ("a" * 32 + "-provider.json")
+      path.parent.mkdir(parents=True, mode=0o700)
       expected = cli.canonical_json({"component": "provider", "document_type": "decent-keycloak-publish-reference",
-          "image_id": "sha256:" + "1" * 64, "run_id": "a" * 32,
+          "image_id": "sha256:" + "1" * 64, "intent_sha256": "d" * 64, "run_id": "a" * 32,
+          "scope": "local-only", "target": {"dns_name": "target.example", "os_account": "operator"},
           "target_ref": "decent-keycloak:publish-" + "a" * 32 + "-provider", "version": 1})
       path.write_bytes(expected); path.chmod(0o600)
       code, result, readback, _ = self._run_remote_manifest_helper(root)
@@ -365,8 +425,8 @@ class PublishDispatchTest(unittest.TestCase):
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):
     calls = []
-    with patch.object(cli, "transfer_publish_image", create=True, side_effect=lambda target, image_id, ref: calls.append(
-        (target, image_id, ref)) or {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}), \
+    with patch.object(cli, "transfer_publish_image", create=True, side_effect=lambda target, image_id, ref, **context: calls.append(
+        (target, image_id, ref, context)) or {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}), \
          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
       result = self._publish("--allow-live", "--approval-ref", "audit-record",
           "--approval-sha256", "a" * 64)
@@ -374,6 +434,10 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual(2, len(calls))
     self.assertEqual(["sha256:" + "1" * 64, "sha256:" + "2" * 64], [item[1] for item in calls])
     self.assertEqual(["operator@keycloak.example.net"] * 2, [item[0] for item in calls])
+    intent_raw = (self.root / "target/keycloakctl/runs" / self.run_id / "run-intent.json").read_bytes()
+    self.assertTrue(all(item[3] == {"intent_sha256": sha256(intent_raw).hexdigest(),
+        "target_dns": "keycloak.example.net", "target_user": "operator", "scope": "local-only"}
+        for item in calls))
     expected_refs = [f"decent-keycloak:publish-{self.run_id}-provider",
                      f"decent-keycloak:publish-{self.run_id}-rp-fixture"]
     self.assertEqual(expected_refs, [item[2] for item in calls])

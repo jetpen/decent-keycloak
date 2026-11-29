@@ -472,7 +472,7 @@ def checked_run(args) -> tuple[dict, dict | None]:
   return state, config
 
 
-def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
+def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str]:
   """Validate the same-run seal and target before any publish side effect."""
   if state["profile"] not in LIVE_PROFILES:
     raise Rejected("publish requires a readiness or qualification run")
@@ -508,7 +508,7 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
         or ("target_dns_name" in remote and remote["target_dns_name"] != host)
         or ("target_user" in remote and remote["target_user"] != username)):
       raise ValueError
-    return intent, f"{username}@{host}"
+    return intent, f"{username}@{host}", sha256(raw).hexdigest()
   except Rejected:
     raise
   except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -516,7 +516,7 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
 
 
 PUBLISH_REMOTE_HELPER = """import json, os, re, stat, subprocess, sys
-image_id, run_id, component, target_ref = sys.argv[1:5]
+image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = sys.argv[1:9]
 def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
 def inspect(image):
   result = run(["podman", "image", "inspect", "--format", "{{.Id}}", image])
@@ -525,17 +525,53 @@ def inspect(image):
   if result.returncode or value != image_id: raise RuntimeError()
   return value
 def canonical(value): return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\\n").encode()
+def open_secure_directory(path):
+  if not os.path.isabs(path): raise RuntimeError()
+  flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+  fd = os.open("/", flags)
+  try:
+    for part in [value for value in path.split("/") if value]:
+      try: os.mkdir(part, 0o700, dir_fd=fd)
+      except FileExistsError: pass
+      else: os.fsync(fd)
+      child = os.open(part, flags, dir_fd=fd)
+      info = os.fstat(child)
+      sticky_shared = bool(info.st_mode & stat.S_ISVTX)
+      if (not stat.S_ISDIR(info.st_mode)
+          or info.st_uid not in (0, os.getuid())
+          or (info.st_mode & 0o022 and not sticky_shared)):
+        os.close(child)
+        raise RuntimeError()
+      os.close(fd)
+      fd = child
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
+    return fd
+  except Exception:
+    os.close(fd)
+    raise
+def manifest_directory():
+  data_home = os.environ.get("XDG_DATA_HOME", "")
+  if data_home:
+    if not os.path.isabs(data_home): raise RuntimeError()
+  else:
+    home = os.environ.get("HOME", "")
+    if not home or not os.path.isabs(home): raise RuntimeError()
+    data_home = os.path.join(home, ".local", "share")
+  return os.path.join(data_home, "decent-keycloak", "publish-manifests")
 def read_existing(name, expected, directory_fd):
   fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
     chunks = []
+    size = 0
     while True:
       part = os.read(fd, 8192)
       if not part: break
+      size += len(part)
+      if size > 8192: raise RuntimeError()
       chunks.append(part)
-      if sum(map(len, chunks)) > 8192: raise RuntimeError()
     raw = b"".join(chunks)
     if raw != expected: raise RuntimeError()
     return raw
@@ -544,30 +580,30 @@ try:
   if (re.fullmatch(r"[0-9a-f]{32}", run_id) is None
       or component not in ("provider", "rp-fixture")
       or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
+      or scope != "local-only"
       or target_ref != "decent-keycloak:publish-" + run_id + "-" + component): raise RuntimeError()
   loaded = run(["podman", "load"])
   if loaded.returncode: raise RuntimeError()
   inspect(image_id)
   record = {"component": component, "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
-      "run_id": run_id, "target_ref": target_ref, "version": 1}
+      "intent_sha256": intent_sha256, "run_id": run_id, "scope": scope,
+      "target": {"dns_name": target_dns, "os_account": target_user},
+      "target_ref": target_ref, "version": 1}
   expected = canonical(record)
-  directory = "/var/lib/decent-keycloak/publish-manifests"
-  os.makedirs(directory, mode=0o700, exist_ok=True)
-  dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-  directory_stat = os.fstat(dir_fd)
-  if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o077:
-    os.close(dir_fd)
-    raise RuntimeError()
+  directory_fd = open_secure_directory(manifest_directory())
   name = run_id + "-" + component + ".json"
   try:
     try:
-      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory_fd)
     except FileExistsError:
-      read_existing(name, expected, dir_fd)
+      read_existing(name, expected, directory_fd)
     else:
       try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid(): raise RuntimeError()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
         view = memoryview(expected)
         while view:
           written = os.write(fd, view)
@@ -575,9 +611,9 @@ try:
           view = view[written:]
         os.fsync(fd)
       finally: os.close(fd)
-      if read_existing(name, expected, dir_fd) != expected: raise RuntimeError()
-      os.fsync(dir_fd)
-  finally: os.close(dir_fd)
+      if read_existing(name, expected, directory_fd) != expected: raise RuntimeError()
+      os.fsync(directory_fd)
+  finally: os.close(directory_fd)
   print(json.dumps({"ok": True, "image_id": image_id, "manifest": name}, sort_keys=True))
 except Exception:
   print(json.dumps({"ok": False, "category": "image_transfer_failed"}, sort_keys=True))
@@ -585,7 +621,8 @@ except Exception:
 """
 
 
-def transfer_publish_image(target: str, image_id: str, target_ref: str) -> dict:
+def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
+    intent_sha256: str, target_dns: str, target_user: str, scope: str) -> dict:
   """Stream a pinned local image to its run-unique ref over Tailscale SSH."""
   if (type(target) is not str or target.count("@") != 1
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target.split("@", 1)[0]) is None
@@ -598,7 +635,13 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str) -> dict:
     raise Rejected("publish input invalid")
   run_id, component = match.groups()
   manifest_name = f"{run_id}-{component}.json"
-  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref])
+  if (re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None or scope != "local-only"
+      or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
+      or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
+      or target != f"{target_user}@{target_dns}"):
+    raise Rejected("publish context invalid")
+  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref,
+      intent_sha256, target_dns, target_user, scope])
   save = remote = None
   try:
     save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
@@ -637,7 +680,7 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
   """Record one non-retryable publication attempt and verify durable outcome."""
   if config is None:
     raise Rejected("publish requires --config")
-  intent, target = publish_target_and_intent(state, config)
+  intent, target, intent_sha256 = publish_target_and_intent(state, config)
   images = {"provider": intent["provider_image_id"], "rp-fixture": intent["rp_fixture_image_id"]}
   refs = {name: f"decent-keycloak:publish-{state['run_id']}-{name}" for name in images}
   receipt = {"version": 1, "run_id": state["run_id"], "status": "started",
@@ -656,7 +699,9 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
   for name in images:
     receipt["images"][name]["status"] = "attempted"
     try:
-      result = transfer_publish_image(target, images[name], refs[name])
+      result = transfer_publish_image(target, images[name], refs[name],
+          intent_sha256=intent_sha256, target_dns=intent["target"]["dns_name"],
+          target_user=intent["target"]["os_account"], scope=intent["scope"])
       manifest_name = f"{state['run_id']}-{name}.json"
       if result != {"ok": True, "image_id": images[name], "manifest": manifest_name}:
         raise RuntimeError
