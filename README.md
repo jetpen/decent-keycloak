@@ -20,13 +20,11 @@ The `keycloakctl` acceptance entry point is used locally and by pull-request CI.
 
 The command runs local preflight, Maven/Surefire and canonical Python suites, compiles Python sources, builds both provider and test-only RP fixture images, runs their offline smokes, checks whitespace, and writes a sanitized source-bound receipt. Offline acceptance retains its built images and records cleanup as `not_run`; remove eligible repository images only through the separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke executes the image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed safe response, and shuts down without issuer access. This is local startup evidence only, not browser/Keycloak or live qualification. See [CONTRIBUTING.md](CONTRIBUTING.md) and the migration map.
 
-Run-scoped publication records exact immutable image IDs in write-once manifests; a manifest, not a Podman tag, is the authoritative mapping. See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor procedures.
-
-This inventory describes repository-built images used by local lifecycle helpers and publication workflows.
+This inventory describes repository-built images used by local lifecycle helpers.
 
 | Dockerfile target / role | Purpose and consumers | Lifecycle |
 |---|---|---|
-| `runtime` / `wallet-provider` | Installable Keycloak 26.8.0 provider image; consumed by local lifecycle helpers. | Legacy run-scoped tagged build; publication records a separate write-once manifest mapping. |
+| `runtime` / `wallet-provider` | Installable Keycloak 26.8.0 provider image; consumed by local lifecycle helpers. | Legacy run-scoped tagged build. |
 | `issue7-user-readback-test-runtime` / `wallet-provider-issue7-user-readback-test` | Isolated Issue #7 fault-injection provider for its recovery profile and tests. | Temporary test artifact; never a release role. |
 | `issue7-store-recovery-test-runtime` / `wallet-provider-issue7-store-recovery-test` | Isolated Issue #7 datastore-fault provider. | Temporary test artifact; never a release role. |
 | `issue6-postconsume-test-runtime` / `wallet-provider-issue6-postconsume-test` | Isolated Issue #6 post-consume receipt-failure provider. | Temporary test artifact; never a release role. |

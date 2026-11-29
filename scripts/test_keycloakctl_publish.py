@@ -29,6 +29,7 @@ class PublishDispatchTest(unittest.TestCase):
         "test_interrupted_manifest_write_leaves_no_partial_final_or_temp_file",
         "test_final_manifest_is_complete_canonical_and_mode_0600_after_install",
         "test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response",
+        "test_transfer_by_id_cannot_overwrite_an_existing_target_tag",
     ):
       return
     self.root_tmp = tempfile.TemporaryDirectory(prefix="keycloakctl-publish-")
@@ -402,6 +403,115 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertFalse(any(command[:2] == ["podman", "tag"] for command, _kwargs, _proc in calls))
     self.assertIs(calls[0][2].stdout, calls[1][1]["stdin"])
 
+  def test_transfer_by_id_cannot_overwrite_an_existing_target_tag(self):
+    import os
+    import shutil
+    import subprocess
+    import tarfile
+    import io
+
+    podman = shutil.which("podman")
+    if podman is None:
+      self.skipTest("Podman is not installed")
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-podman-tag-safety-") as tmp:
+      root = Path(tmp)
+      run_id = "a" * 32
+      component = "provider"
+      target_ref = f"decent-keycloak:publish-{run_id}-{component}"
+      collision_tag = "localhost/" + target_ref
+
+      def store(name):
+        path = root / name
+        (path / "root").mkdir(parents=True)
+        (path / "run").mkdir()
+        return path
+
+      def podman_in(path, *args, input=None):
+        result = subprocess.run([podman, "--root", str(path / "root"),
+            "--runroot", str(path / "run"), "--storage-driver", "vfs",
+            "--events-backend", "file", *args], input=input,
+            capture_output=True, check=False, timeout=60)
+        self.assertEqual(0, result.returncode,
+            f"podman {args!r} failed: {result.stderr.decode(errors='replace')}")
+        return result
+
+      def rootfs(name, contents):
+        path = root / f"{name}.tar"
+        with tarfile.open(path, "w") as archive:
+          data = contents.encode("utf-8")
+          member = tarfile.TarInfo("payload.txt")
+          member.size = len(data)
+          archive.addfile(member, io.BytesIO(data))
+        return path
+
+      target_store = store("target")
+      source_store = store("source")
+      podman_in(target_store, "import",
+          str(rootfs("target-image", "old target image")), collision_tag)
+      podman_in(source_store, "import",
+          str(rootfs("source-image", "pinned source image")), collision_tag)
+      def image_id_in(path, reference):
+        value = podman_in(path, "image", "inspect", "--format", "{{.Id}}",
+            reference).stdout.decode().strip()
+        return value if value.startswith("sha256:") else "sha256:" + value
+      original_target_id = image_id_in(target_store, collision_tag)
+      image_id = image_id_in(source_store, collision_tag)
+      self.assertRegex(image_id, r"^sha256:[0-9a-f]{64}$")
+      self.assertNotEqual(original_target_id, image_id)
+
+      bin_dir = root / "bin"
+      bin_dir.mkdir()
+      podman_wrapper = bin_dir / "podman"
+      podman_wrapper.write_text(
+          "#!/bin/sh\nexec " + podman +
+          " --root \"$PODMAN_SOURCE_ROOT/root\" --runroot \"$PODMAN_SOURCE_ROOT/run\""
+          " --storage-driver vfs --events-backend file \"$@\"\n")
+      tailscale_wrapper = bin_dir / "tailscale"
+      tailscale_wrapper.write_text(
+          "#!/usr/bin/env python3\n"
+          "import json, os, shlex, subprocess, sys\n"
+          "args = shlex.split(sys.argv[3])[-8:]\n"
+          "image_id, run_id, component, _target_ref = args[:4]\n"
+          "podman = os.environ['PODMAN_BINARY']\n"
+          "prefix = [podman, '--root', os.environ['PODMAN_TARGET_ROOT'] + '/root',"
+          " '--runroot', os.environ['PODMAN_TARGET_ROOT'] + '/run', '--storage-driver',"
+          " 'vfs', '--events-backend', 'file']\n"
+          "archive = sys.stdin.buffer.read()\n"
+          "loaded = subprocess.run(prefix + ['load'], input=archive, capture_output=True)\n"
+          "if loaded.returncode: sys.exit(20)\n"
+          "tag = os.environ['PODMAN_COLLISION_TAG']\n"
+          "target = subprocess.run(prefix + ['image', 'inspect', '--format', '{{.Id}}', tag], capture_output=True, text=True)\n"
+          "def full(value):\n return value.strip() if value.strip().startswith('sha256:') else 'sha256:' + value.strip()\n"
+          "if target.returncode or full(target.stdout) != os.environ['PODMAN_ORIGINAL_TARGET_ID']: sys.exit(21)\n"
+          "image = subprocess.run(prefix + ['image', 'inspect', '--format', '{{.Id}}', image_id], capture_output=True, text=True)\n"
+          "if image.returncode or full(image.stdout) != image_id: sys.exit(22)\n"
+          "tags = subprocess.run(prefix + ['image', 'inspect', '--format', '{{json .RepoTags}}', image_id], capture_output=True, text=True)\n"
+          "allowed_tags = {image_id, 'localhost/' + image_id}\n"
+          "if tags.returncode or not set(json.loads(tags.stdout)).issubset(allowed_tags): sys.exit(23)\n"
+          "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json'}, sort_keys=True))\n")
+      podman_wrapper.chmod(0o755)
+      tailscale_wrapper.chmod(0o755)
+      env = dict(os.environ)
+      env.update({
+          "PATH": str(bin_dir) + os.pathsep + env["PATH"],
+          "PODMAN_BINARY": podman,
+          "PODMAN_SOURCE_ROOT": str(source_store),
+          "PODMAN_TARGET_ROOT": str(target_store),
+          "PODMAN_COLLISION_TAG": collision_tag,
+          "PODMAN_ORIGINAL_TARGET_ID": original_target_id,
+      })
+      with patch.dict(os.environ, env):
+        response = cli.transfer_publish_image("operator@target.example", image_id,
+            target_ref, intent_sha256="d" * 64, target_dns="target.example",
+            target_user="operator", scope="local-only")
+      self.assertEqual({"ok": True, "image_id": image_id,
+          "manifest": f"{run_id}-{component}.json"}, response)
+      self.assertEqual(original_target_id, image_id_in(target_store, collision_tag))
+      tags = json.loads(podman_in(target_store, "image", "inspect", "--format",
+          "{{json .RepoTags}}", image_id).stdout.decode().strip())
+      self.assertTrue(set(tags).issubset({image_id, "localhost/" + image_id}))
+      self.assertNotIn(collision_tag, tags)
+
   def test_unsealed_readiness_run_is_rejected_before_publish_state_or_transport(self):
     state = cli.create_run(self.config, config_raw=self.config_raw)
     calls = []
@@ -567,10 +677,11 @@ class PublishDispatchTest(unittest.TestCase):
   def test_issue74_docs_describe_write_once_publish_and_open_gates(self):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    self.assertIn(
-        "Run-scoped publication records exact immutable image IDs in write-once manifests; "
-        "a manifest, not a Podman tag, is the authoritative mapping.", readme)
-    self.assertIn("[CONTRIBUTING.md](CONTRIBUTING.md) for contributor procedures", readme)
+    inventory = readme.split("This inventory", 1)[1].split("`container/Dockerfile`", 1)[0]
+    self.assertNotIn("publication", inventory)
+    self.assertNotIn("Run-scoped publication records", readme)
+    self.assertNotIn("write-once manifest", readme)
+    self.assertIn("[CONTRIBUTING.md](CONTRIBUTING.md)", readme)
     self.assertNotIn("docs/acceptance/issue-74-offline-migration-map.md", readme)
     self.assertNotIn("current manifest-backed Issue #74 publication evidence and qualification scope", readme)
     self.assertIn(

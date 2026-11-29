@@ -680,7 +680,7 @@ except Exception:
 
 def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
     intent_sha256: str, target_dns: str, target_user: str, scope: str) -> dict:
-  """Stream a pinned local image to its run-unique ref over Tailscale SSH."""
+  """Stream a pinned local image ID over Tailscale SSH."""
   if (type(target) is not str or target.count("@") != 1
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target.split("@", 1)[0]) is None
       or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target.split("@", 1)[1]) is None
@@ -701,6 +701,7 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
       intent_sha256, target_dns, target_user, scope])
   save = remote = None
   try:
+    # Use the immutable ID, not a named source ref; podman load restores archive names as tags.
     save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if save.stdout is None:
