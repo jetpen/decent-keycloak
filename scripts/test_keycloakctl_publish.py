@@ -413,7 +413,7 @@ class PublishDispatchTest(unittest.TestCase):
     podman = shutil.which("podman")
     if podman is None:
       self.skipTest("Podman is not installed")
-    with tempfile.TemporaryDirectory(prefix="keycloakctl-podman-tag-safety-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="kc-", dir="/tmp") as tmp:
       root = Path(tmp)
       run_id = "a" * 32
       component = "provider"
