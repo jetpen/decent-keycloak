@@ -53,7 +53,7 @@ PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
-  "publish": "transfer the two exact run-intent-pinned images to unique target refs over Tailscale SSH; deployment and Registry promotion remain separate",
+  "publish": "transfer the two exact run-intent-pinned images over Tailscale SSH and atomically create/read back write-once target manifests; no Podman tags, deployment and Registry promotion remain separate",
   "deploy": "deferred/unavailable: remote services are not started by this candidate",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
@@ -515,41 +515,73 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str]:
     raise Rejected("run-intent readback conflict") from None
 
 
-PUBLISH_REMOTE_HELPER = """import fcntl, hashlib, json, os, stat, subprocess, sys, tempfile
-image_id, ref = sys.argv[1:3]
+PUBLISH_REMOTE_HELPER = """import json, os, re, stat, subprocess, sys
+image_id, run_id, component, target_ref = sys.argv[1:5]
 def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-def inspect(ref):
-  exists = run([\"podman\", \"image\", \"exists\", ref])
-  if exists.returncode == 1: return None
-  if exists.returncode: raise RuntimeError()
-  result = run([\"podman\", \"image\", \"inspect\", \"--format\", \"{{.Id}}\", ref])
+def inspect(image):
+  result = run(["podman", "image", "inspect", "--format", "{{.Id}}", image])
   value = result.stdout.decode().strip()
-  if value == image_id.removeprefix(\"sha256:\"): value = \"sha256:\" + value
+  if value == image_id.removeprefix("sha256:"): value = "sha256:" + value
   if result.returncode or value != image_id: raise RuntimeError()
   return value
-lock_fd = None
+def canonical(value): return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\\n").encode()
+def read_existing(name, expected, directory_fd):
+  fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=directory_fd)
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077: raise RuntimeError()
+    chunks = []
+    while True:
+      part = os.read(fd, 8192)
+      if not part: break
+      chunks.append(part)
+      if sum(map(len, chunks)) > 8192: raise RuntimeError()
+    raw = b"".join(chunks)
+    if raw != expected: raise RuntimeError()
+    return raw
+  finally: os.close(fd)
 try:
-  lock_name = \"decent-keycloak-publish-\" + hashlib.sha256(ref.encode()).hexdigest() + \".lock\"
-  lock_fd = os.open(os.path.join(tempfile.gettempdir(), lock_name),
-      os.O_CREAT | os.O_RDWR | getattr(os, \"O_NOFOLLOW\", 0), 0o600)
-  lock_stat = os.fstat(lock_fd)
-  if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.getuid(): raise RuntimeError()
-  fcntl.flock(lock_fd, fcntl.LOCK_EX)
-  if inspect(ref) is not None: raise RuntimeError()
-  loaded = run([\"podman\", \"load\"])
-  if loaded.returncode or inspect(image_id) != image_id: raise RuntimeError()
-  # Recheck after load while holding the per-ref reservation lock. All helpers
-  # serialize on this lock, so a competing publication cannot create then be
-  # overwritten during the load/tag window.
-  if inspect(ref) is not None: raise RuntimeError()
-  tagged = run([\"podman\", \"tag\", image_id, ref])
-  if tagged.returncode or inspect(ref) != image_id: raise RuntimeError()
-  print(json.dumps({\"ok\": True, \"image_id\": image_id, \"target_ref\": ref}, sort_keys=True))
+  if (re.fullmatch(r"[0-9a-f]{32}", run_id) is None
+      or component not in ("provider", "rp-fixture")
+      or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or target_ref != "decent-keycloak:publish-" + run_id + "-" + component): raise RuntimeError()
+  loaded = run(["podman", "load"])
+  if loaded.returncode: raise RuntimeError()
+  inspect(image_id)
+  record = {"component": component, "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
+      "run_id": run_id, "target_ref": target_ref, "version": 1}
+  expected = canonical(record)
+  directory = "/var/lib/decent-keycloak/publish-manifests"
+  os.makedirs(directory, mode=0o700, exist_ok=True)
+  dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+  directory_stat = os.fstat(dir_fd)
+  if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o077:
+    os.close(dir_fd)
+    raise RuntimeError()
+  name = run_id + "-" + component + ".json"
+  try:
+    try:
+      fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+    except FileExistsError:
+      read_existing(name, expected, dir_fd)
+    else:
+      try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid(): raise RuntimeError()
+        view = memoryview(expected)
+        while view:
+          written = os.write(fd, view)
+          if written <= 0: raise RuntimeError()
+          view = view[written:]
+        os.fsync(fd)
+      finally: os.close(fd)
+      if read_existing(name, expected, dir_fd) != expected: raise RuntimeError()
+      os.fsync(dir_fd)
+  finally: os.close(dir_fd)
+  print(json.dumps({"ok": True, "image_id": image_id, "manifest": name}, sort_keys=True))
 except Exception:
-  print(json.dumps({\"ok\": False, \"category\": \"image_transfer_failed\"}, sort_keys=True))
+  print(json.dumps({"ok": False, "category": "image_transfer_failed"}, sort_keys=True))
   sys.exit(2)
-finally:
-  if lock_fd is not None: os.close(lock_fd)
 """
 
 
@@ -561,7 +593,12 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str) -> dict:
       or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
       or re.fullmatch(r"decent-keycloak:publish-[0-9a-f]{32}-(?:provider|rp-fixture)", target_ref) is None):
     raise Rejected("publish input invalid")
-  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, target_ref])
+  match = re.fullmatch(r"decent-keycloak:publish-([0-9a-f]{32})-(provider|rp-fixture)", target_ref)
+  if match is None:
+    raise Rejected("publish input invalid")
+  run_id, component = match.groups()
+  manifest_name = f"{run_id}-{component}.json"
+  remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref])
   save = remote = None
   try:
     save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
@@ -578,7 +615,7 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str) -> dict:
     if save_status != 0:
       raise RuntimeError
     response = parse_json(output.strip().splitlines()[-1])
-    if response != {"ok": True, "image_id": image_id, "target_ref": target_ref}:
+    if response != {"ok": True, "image_id": image_id, "manifest": manifest_name}:
       raise RuntimeError
     return response
   except BaseException:
@@ -604,7 +641,7 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
   images = {"provider": intent["provider_image_id"], "rp-fixture": intent["rp_fixture_image_id"]}
   refs = {name: f"decent-keycloak:publish-{state['run_id']}-{name}" for name in images}
   receipt = {"version": 1, "run_id": state["run_id"], "status": "started",
-      "images": {name: {"image_id": images[name], "target_ref": refs[name], "status": "not_started"}
+      "images": {name: {"image_id": images[name], "target_ref": refs[name], "manifest": f"{state['run_id']}-{name}.json", "status": "not_started"}
                  for name in images}}
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
@@ -620,7 +657,8 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
     receipt["images"][name]["status"] = "attempted"
     try:
       result = transfer_publish_image(target, images[name], refs[name])
-      if result != {"ok": True, "image_id": images[name], "target_ref": refs[name]}:
+      manifest_name = f"{state['run_id']}-{name}.json"
+      if result != {"ok": True, "image_id": images[name], "manifest": manifest_name}:
         raise RuntimeError
       receipt["images"][name]["status"] = "verified"
     except BaseException as error:

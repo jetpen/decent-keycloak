@@ -141,7 +141,7 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 ## Historical remote-phase design reference (superseded by the adopted #73 run-intent contract)
 
-The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. Remote readiness execution, qualification cases, publish, deploy, and teardown remain deferred.
+The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A bounded `publish` command now transfers exact pinned image IDs and writes/readbacks atomic write-once target manifests; this is fake-tested only, not a live transfer. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred.
 
 For live readiness/qualification profiles preflight retains the existing local
 `tailscale version` and `podman --version` checks, then uses `tailscale ssh` with the configured target user and host.
@@ -214,9 +214,11 @@ The historical sequence for qualification includes preparation through `configur
 
 `publish`, `deploy`, `configure`, live `integration-test`, `verify readiness`,
 `teardown`, and `full` at a live phase require `--allow-live` on that invocation.
+`publish` has a bounded write-once manifest implementation but its real transfer
+has not been exercised; separate external owner approval is still mandatory.
 `promote` instead requires `--allow-publish`. Neither flag is persisted or
-substitutes for separately scoped human approval. Live phases, teardown and
-promotion remain unavailable through this CLI.
+substitutes for separately scoped human approval. Readiness, deploy, configure,
+qualification, teardown and promotion remain unavailable through this CLI.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,

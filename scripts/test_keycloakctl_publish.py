@@ -18,8 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class PublishDispatchTest(unittest.TestCase):
   def setUp(self):
     if self._testMethodName in (
-        "test_target_ref_created_during_load_is_not_overwritten",
-        "test_contributor_docs_describe_limited_publish_scope",
+        "test_issue74_docs_describe_write_once_publish_and_open_gates",
+        "test_manifest_created_by_independent_writer_at_final_commit_is_never_overwritten",
+        "test_matching_prior_manifest_is_idempotent_and_conflicting_mapping_fails",
     ):
       return
     self.root_tmp = tempfile.TemporaryDirectory(prefix="keycloakctl-publish-")
@@ -138,7 +139,7 @@ class PublishDispatchTest(unittest.TestCase):
       calls.append((target, image_id, ref))
       if len(calls) == 2:
         raise RuntimeError(marker)
-      return {"ok": True, "image_id": image_id, "target_ref": ref}
+      return {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}
     with patch.object(cli, "transfer_publish_image", create=True, side_effect=transport), \
          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
       result = self._publish("--allow-live", "--approval-ref", "audit-only",
@@ -220,7 +221,7 @@ class PublishDispatchTest(unittest.TestCase):
         "#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'fake archive')\n")
     (bin_dir / "tailscale").write_text(
         "#!/usr/bin/env python3\nimport json, re, sys\n"
-        "command=sys.argv[-1]; image_id=re.search(r'sha256:[0-9a-f]{64}',command).group(0); target_ref=re.search(r'decent-keycloak:publish-[0-9a-f]{32}-(?:provider|rp-fixture)',command).group(0); print(json.dumps({'ok':True,'image_id':image_id,'target_ref':target_ref},sort_keys=True))\n")
+        "command=sys.argv[-1]; image_id=re.search(r'sha256:[0-9a-f]{64}',command).group(0); match=re.search(r'decent-keycloak:publish-([0-9a-f]{32})-(provider|rp-fixture)',command); print(json.dumps({'ok':True,'image_id':image_id,'manifest':match.group(1)+'-'+match.group(2)+'.json'},sort_keys=True))\n")
     for tool in ("podman", "tailscale"):
       (bin_dir / tool).chmod(0o755)
     environment = dict(os.environ)
@@ -252,17 +253,18 @@ class PublishDispatchTest(unittest.TestCase):
         self.returncode = 0
         calls.append((command, kwargs, self))
       def communicate(self, timeout=None):
-        return (json.dumps({"ok": True, "image_id": image_id, "target_ref": ref}).encode(), b"")
+        return (json.dumps({"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}).encode(), b"")
       def wait(self, timeout=None): return 0
       def poll(self): return self.returncode
       def kill(self): self.returncode = -9
     with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
       response = cli.transfer_publish_image(target, image_id, ref)
-    self.assertEqual({"ok": True, "image_id": image_id, "target_ref": ref}, response)
+    self.assertEqual({"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}, response)
     self.assertEqual(["podman", "save", "--format", "oci-archive", image_id], calls[0][0])
     self.assertEqual(["tailscale", "ssh", target], calls[1][0][:3])
     self.assertIn(image_id, calls[1][0][3])
     self.assertIn(ref, calls[1][0][3])
+    self.assertIn("provider", calls[1][0][3])
     self.assertIs(calls[0][2].stdout, calls[1][1]["stdin"])
 
   def test_unsealed_readiness_run_is_rejected_before_publish_state_or_transport(self):
@@ -280,80 +282,91 @@ class PublishDispatchTest(unittest.TestCase):
     run_dir = self.root / "target/keycloakctl/runs" / state["run_id"]
     self.assertFalse((run_dir / "publish-attempt.json").exists())
 
-  def test_target_ref_created_during_load_is_not_overwritten(self):
+  def _run_remote_manifest_helper(self, root, *, race_writer=None):
     import types
     image_id = "sha256:" + "1" * 64
-    competing_id = "sha256:" + "9" * 64
-    ref = "decent-keycloak:publish-" + "a" * 32 + "-provider"
+    run_id = "a" * 32
+    component = "provider"
+    ref = f"decent-keycloak:publish-{run_id}-{component}"
     commands = []
-    ref_id = None
     def fake_run(command, **_kwargs):
-      nonlocal ref_id
       commands.append(command)
-      if command == ["podman", "image", "exists", ref]:
-        return types.SimpleNamespace(returncode=0 if ref_id else 1, stdout=b"")
-      if command == ["podman", "image", "exists", image_id]:
-        return types.SimpleNamespace(returncode=0, stdout=b"")
       if command == ["podman", "load"]:
-        # Model another publisher installing the ref after our initial check.
-        ref_id = competing_id
         return types.SimpleNamespace(returncode=0, stdout=b"")
       if command == ["podman", "image", "inspect", "--format", "{{.Id}}", image_id]:
         return types.SimpleNamespace(returncode=0, stdout=image_id.encode())
-      if command == ["podman", "image", "inspect", "--format", "{{.Id}}", ref]:
-        return types.SimpleNamespace(returncode=0, stdout=ref_id.encode())
-      if command[:2] == ["podman", "tag"]:
-        ref_id = image_id
-        return types.SimpleNamespace(returncode=0, stdout=b"")
       raise AssertionError(command)
     fake_subprocess = types.SimpleNamespace(run=fake_run, PIPE=-1, DEVNULL=-3)
+    helper = cli.PUBLISH_REMOTE_HELPER.replace("/var/lib/decent-keycloak/publish-manifests", str(root))
     output = io.StringIO()
+    import os
+    real_open = os.open
+    injected = False
+    def create_writer(path, flags, mode=0o777, *, dir_fd=None):
+      nonlocal injected
+      if race_writer is not None and flags & os.O_EXCL and not injected:
+        injected = True
+        race_writer(root / path if dir_fd is None else root / path)
+      return real_open(path, flags, mode, dir_fd=dir_fd)
     with patch.dict(sys.modules, {"subprocess": fake_subprocess}), \
-         patch.object(sys, "argv", ["remote-helper", image_id, ref]), \
+         patch.object(os, "open", side_effect=create_writer), \
+         patch.object(sys, "argv", ["remote-helper", image_id, run_id, component, ref]), \
          redirect_stdout(output):
-      with self.assertRaises(SystemExit) as exited:
-        exec(compile(cli.PUBLISH_REMOTE_HELPER, "<publish-remote-helper>", "exec"), {})
-    self.assertEqual(2, exited.exception.code)
-    self.assertEqual(competing_id, ref_id)
-    self.assertIn(["podman", "load"], commands)
-    self.assertEqual(2, commands.count(["podman", "image", "exists", ref]), repr(commands))
-    self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
-    self.assertEqual({"ok": False, "category": "image_transfer_failed"}, json.loads(output.getvalue()))
+      try:
+        exec(compile(helper, "<publish-remote-helper>", "exec"), {})
+        code = 0
+      except SystemExit as exited:
+        code = exited.code
+    return code, json.loads(output.getvalue()), root / f"{run_id}-{component}.json", commands
 
-  def test_contributor_docs_describe_limited_publish_scope(self):
-    text = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    self.assertIn("transfer of the sealed provider and RP fixture images", text)
-    self.assertIn("separate out-of-band owner approval", text)
-    self.assertIn("No live operation was performed", text)
-    self.assertNotIn("publication are deferred", text)
+  def test_manifest_created_by_independent_writer_at_final_commit_is_never_overwritten(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-race-") as tmp:
+      root = Path(tmp)
+      conflict = b'{"independent":"writer"}\n'
+      def writer(path): path.write_bytes(conflict)
+      code, result, path, commands = self._run_remote_manifest_helper(root, race_writer=writer)
+      self.assertEqual(2, code)
+      self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+      self.assertEqual(conflict, path.read_bytes())
+      self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
 
-  def test_target_ref_conflict_stops_before_load_or_tag(self):
-    import types
-    image_id = "sha256:" + "1" * 64
-    ref = f"decent-keycloak:publish-{self.run_id}-provider"
-    commands = []
-    def fake_run(command, **_kwargs):
-      commands.append(command)
-      return types.SimpleNamespace(returncode=0, stdout=b"")
-    fake_subprocess = types.SimpleNamespace(run=fake_run, PIPE=-1, DEVNULL=-3)
-    output = io.StringIO()
-    with patch.dict(sys.modules, {"subprocess": fake_subprocess}), \
-         patch.object(sys, "argv", ["remote-helper", image_id, ref]), \
-         redirect_stdout(output):
-      with self.assertRaises(SystemExit) as exited:
-        exec(compile(cli.PUBLISH_REMOTE_HELPER, "<publish-remote-helper>", "exec"), {})
-    self.assertEqual(2, exited.exception.code)
-    self.assertEqual(["podman", "image", "exists", ref], commands[0])
-    self.assertEqual(["podman", "image", "inspect", "--format", "{{.Id}}", ref], commands[1])
-    self.assertEqual(2, len(commands))
-    self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
-    response = json.loads(output.getvalue())
-    self.assertEqual({"ok": False, "category": "image_transfer_failed"}, response)
+  def test_matching_prior_manifest_is_idempotent_and_conflicting_mapping_fails(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-existing-") as tmp:
+      root = Path(tmp)
+      path = root / ("a" * 32 + "-provider.json")
+      expected = cli.canonical_json({"component": "provider", "document_type": "decent-keycloak-publish-reference",
+          "image_id": "sha256:" + "1" * 64, "run_id": "a" * 32,
+          "target_ref": "decent-keycloak:publish-" + "a" * 32 + "-provider", "version": 1})
+      path.write_bytes(expected); path.chmod(0o600)
+      code, result, readback, _ = self._run_remote_manifest_helper(root)
+      self.assertEqual(0, code)
+      self.assertEqual("sha256:" + "1" * 64, result["image_id"])
+      self.assertEqual(expected, readback.read_bytes())
+      self.assertEqual(0o600, readback.stat().st_mode & 0o777)
+      self.assertFalse(any(command[:2] == ["podman", "tag"] for command in _))
+      conflict = expected.replace(b"1" * 64, b"2" * 64)
+      path.write_bytes(conflict)
+      code, result, readback, _ = self._run_remote_manifest_helper(root)
+      self.assertEqual(2, code)
+      self.assertEqual(conflict, readback.read_bytes())
+
+  def test_issue74_docs_describe_write_once_publish_and_open_gates(self):
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    for text in (readme, contributing):
+      self.assertIn("write-once", text)
+      self.assertIn("manifest", text)
+      self.assertIn("not a Podman tag", text)
+      self.assertIn("fake-tested", text)
+      self.assertIn("owner approval", text)
+      self.assertIn("no live transfer", text)
+    self.assertNotIn("publication are deferred", readme)
+    self.assertIn("or Registry promotion", contributing)
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):
     calls = []
     with patch.object(cli, "transfer_publish_image", create=True, side_effect=lambda target, image_id, ref: calls.append(
-        (target, image_id, ref)) or {"ok": True, "image_id": image_id, "target_ref": ref}), \
+        (target, image_id, ref)) or {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}), \
          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
       result = self._publish("--allow-live", "--approval-ref", "audit-record",
           "--approval-sha256", "a" * 64)
