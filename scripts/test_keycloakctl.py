@@ -3491,6 +3491,20 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     return ("--baseline", str(fixture.baseline_path),
             "--projection", str(fixture.projection_path))
 
+  @unittest.skipUnless(os.name == "posix", "bounded subprocess capture requires POSIX")
+  def test_bounded_subprocess_returns_when_child_exits_after_output_eof(self):
+    child = ("import os, time; os.write(2, b'java version output'); "
+             "os.close(1); os.close(2); time.sleep(0.2)")
+    result = keycloakctl_cli.run_bounded_subprocess([sys.executable, "-c", child], timeout=2)
+    self.assertEqual((0, b"", b"java version output"),
+                     (result.returncode, result.stdout, result.stderr))
+
+  @unittest.skipUnless(os.name == "posix", "bounded subprocess capture requires POSIX")
+  def test_bounded_subprocess_times_out_when_child_keeps_running_after_output_eof(self):
+    child = "import os, time; os.close(1); os.close(2); time.sleep(5)"
+    with self.assertRaises(subprocess.TimeoutExpired):
+      keycloakctl_cli.run_bounded_subprocess([sys.executable, "-c", child], timeout=0.5)
+
   def test_bounded_subprocess_kills_process_group_on_overflow_and_pipe_timeout(self):
     if os.name != "posix":
       self.skipTest("process-group termination is POSIX-specific")

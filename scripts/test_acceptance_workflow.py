@@ -16,7 +16,7 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     self.assertIn("uses: actions/checkout@", checkout)
     self.assertIn("persist-credentials: false", checkout)
 
-  def test_workflow_is_limited_to_read_only_setup_and_offline_acceptance(self):
+  def test_workflow_is_limited_to_setup_offline_acceptance_and_diagnostics(self):
     workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
     lines = workflow.splitlines()
     permissions = workflow.split("permissions:\n", 1)[1].split("\nconcurrency:", 1)[0]
@@ -27,13 +27,25 @@ class AcceptanceWorkflowTest(unittest.TestCase):
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
         "actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0",
         "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0",
+        "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2",
     ], uses)
 
     run_commands = [line.strip()[5:] for line in lines if line.strip().startswith("run:")]
     self.assertEqual([
         "python -m pip install --require-hashes -r requirements/issue8-oidc.lock",
         "./keycloakctl acceptance --profile offline",
+        "|",
     ], run_commands)
+    diagnostic, upload = workflow.split("      - name: Diagnose local preflight failure (sanitized)\n", 1)[1].split(
+        "      - name: Upload sanitized acceptance diagnostics\n", 1)
+    self.assertIn("if: failure() && steps.acceptance.outcome == 'failure'", diagnostic)
+    self.assertEqual([
+        "name: keycloakctl-acceptance-diagnostics",
+        "path: |",
+        "target/keycloakctl/acceptance/*.json",
+        "if-no-files-found: ignore",
+        "retention-days: 7",
+    ], [line.strip() for line in upload.split("        with:\n", 1)[1].splitlines()])
     self.assertIn("persist-credentials: false", workflow)
     self.assertNotIn("secrets.", workflow)
     self.assertNotIn("GITHUB_TOKEN", workflow)

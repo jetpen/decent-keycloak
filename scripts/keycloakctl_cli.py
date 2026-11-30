@@ -1082,7 +1082,7 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
       selector.register(descriptor, selectors.EVENT_READ)
 
     deadline = time.monotonic() + timeout
-    while selector.get_map() or process.poll() is None:
+    while selector.get_map():
       remaining = deadline - time.monotonic()
       if remaining <= 0:
         timed_out = True
@@ -1115,6 +1115,13 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
       if overflow or capture_error:
         break
 
+    if not (timed_out or overflow or capture_error):
+      # EOF on both pipes does not mean the process has exited. An empty
+      # selector cannot wake us on exit, so wait with the original deadline.
+      try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+      except subprocess.TimeoutExpired:
+        timed_out = True
     if timed_out or overflow or capture_error:
       terminate_group()
     reap_process()
