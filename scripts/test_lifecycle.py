@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from scripts import keycloakctl_local_gates
 from scripts import lifecycle
 from scripts import keycloakctl_cli
 from scripts import wallet_login_live_e2e as probe
@@ -92,13 +93,14 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertIn("scripts.test_keycloakctl_publish", lifecycle.PYTHON_TESTS)
 
   def test_python_suite_fetches_hash_locked_wheels_then_installs_offline(self):
-    with mock.patch.object(lifecycle, "run", return_value=0) as run, \
-        mock.patch.object(lifecycle, "extract_verified_wheelhouse", return_value=0) as extract, \
-        mock.patch.object(lifecycle.subprocess, "run", return_value=subprocess.CompletedProcess(
+    self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
+    with mock.patch.object(keycloakctl_local_gates, "run", return_value=0) as run, \
+        mock.patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0) as extract, \
+        mock.patch.object(keycloakctl_local_gates.subprocess, "run", return_value=subprocess.CompletedProcess(
             [], 0, "Ran 21 tests in 0.5s\\n", "")) as suite_run:
-      self.assertEqual(0, lifecycle.run_python_tests())
+      self.assertEqual(0, keycloakctl_local_gates.run_python_tests())
 
-    self.assertEqual([sys.executable, "-m", "unittest", *lifecycle.PYTHON_TESTS, "-q"],
+    self.assertEqual([sys.executable, "-m", "unittest", *keycloakctl_local_gates.PYTHON_TESTS, "-q"],
                      suite_run.call_args.args[0])
     calls = run.call_args_list
     commands = [call.args[0] for call in calls]

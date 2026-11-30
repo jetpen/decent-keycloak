@@ -16,6 +16,7 @@ from unittest.mock import patch
 import zipfile
 
 from scripts import keycloakctl_cli
+from scripts import keycloakctl_local_gates
 from scripts import lifecycle
 
 
@@ -1693,7 +1694,7 @@ class KeycloakctlTest(unittest.TestCase):
     shutil.copy2(ROOT / "container/Dockerfile", self.repo / "container/Dockerfile")
     shutil.copy2(ROOT / "container/rp-fixture/Dockerfile", self.repo / "container/rp-fixture/Dockerfile")
     shutil.copy2(ROOT / "scripts/oidc_rp_fixture.py", self.repo / "scripts/oidc_rp_fixture.py")
-    for relative in ("scripts/lifecycle.py", "scripts/remote_test_host.py"):
+    for relative in ("scripts/keycloakctl_local_gates.py", "scripts/lifecycle.py", "scripts/remote_test_host.py"):
       shutil.copy2(ROOT / relative, self.repo / relative)
     for module in ROOT.glob("scripts/keycloakctl*.py"):
       shutil.copy2(module, self.repo / "scripts")
@@ -1742,7 +1743,7 @@ class KeycloakctlTest(unittest.TestCase):
     result = self.cli("acceptance", "--profile", "offline")
 
     self.assertEqual(2, result.returncode)
-    self.assertIn("acceptance stage failed; receipt:", result.stderr)
+    self.assertIn("acceptance stage failed (preflight); receipt:", result.stderr)
     self.assertFalse(marker.exists(), "keycloakctl acceptance must own stages instead of delegating lifecycle profile run")
     receipt_path = Path(result.stderr.strip().split("receipt: ", 1)[1])
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -1871,11 +1872,14 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertEqual("rp-fixture-smoke", keycloakctl_cli.TEST_STEPS[-2])
     self.assertNotIn("rp-fixture-smoke", {step["name"] for step in lifecycle.plan("ci")["steps"]})
 
-  def test_acceptance_python_stage_uses_the_canonical_lifecycle_runner(self):
-    with patch.object(lifecycle, "run_python_tests", return_value=0) as runner:
+  def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
+    self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertEqual(22, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(22, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
-    runner.assert_called_once_with()
+    runner.assert_called_once_with(root=keycloakctl_cli.ROOT)
 
   def test_contributor_acceptance_instructions_match_retained_image_contract(self):
     instructions = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
@@ -1894,16 +1898,18 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", self.repo), patch.dict(os.environ, {"PR_BASE_SHA": base}):
       self.assertNotEqual(0, keycloakctl_cli.verify_diff_check())
 
-  def test_acceptance_diff_check_rejects_untracked_whitespace(self):
-    (self.repo / "untracked_with_trailing_whitespace.txt").write_text(
-        "candidate has trailing whitespace \n", encoding="utf-8")
-    with (patch.object(keycloakctl_cli, "ROOT", self.repo),
-          patch.dict(os.environ, {"PR_BASE_SHA": ""}),
-          redirect_stdout(io.StringIO()) as output,
-          redirect_stderr(io.StringIO()) as errors):
-      self.assertNotEqual(0, keycloakctl_cli.verify_diff_check())
-    self.assertIn("untracked_with_trailing_whitespace.txt:1: trailing whitespace",
-                  output.getvalue() + errors.getvalue())
+  def test_acceptance_diff_check_rejects_untracked_whitespace_including_crlf(self):
+    cases = (
+        ("untracked_with_trailing_whitespace.txt", b"candidate has trailing whitespace " + bytes((10,))),
+        ("untracked_crlf_with_trailing_whitespace.txt", b"candidate has trailing whitespace " + bytes((13, 10))),
+    )
+    for filename, content in cases:
+      (self.repo / filename).write_bytes(content)
+      with self.subTest(filename=filename), patch.object(keycloakctl_cli, "ROOT", self.repo), \
+          patch.dict(os.environ, {"PR_BASE_SHA": ""}), \
+          redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+        self.assertNotEqual(0, keycloakctl_cli.verify_diff_check())
+      self.assertIn(f"{filename}:1: trailing whitespace", output.getvalue() + errors.getvalue())
 
   def test_acceptance_rejects_surefire_reports_untouched_by_maven(self):
     self.write_java_acceptance_artifacts(self.repo)
@@ -1955,13 +1961,30 @@ class KeycloakctlTest(unittest.TestCase):
                      [(stage["name"], stage["status"]) for stage in receipt["stages"]])
     cleanup.assert_not_called()
 
+    output = io.StringIO()
+    shutil.copytree(self.repo / "config/keycloakctl", root / "config/keycloakctl")
+    with patch.object(keycloakctl_cli, "ROOT", root), \
+         patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "c" * 64}), \
+         patch.object(keycloakctl_cli, "perform_local_preflight"), \
+         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
+         patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
+         patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-tests" else 0), \
+         patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
+         patch.object(keycloakctl_cli, "verify_provider_registration", return_value=0), \
+         patch.object(lifecycle, "_cleanup_owned_images"), \
+         redirect_stderr(output):
+      result = keycloakctl_cli.main(["acceptance", "--profile", "offline"])
+    self.assertEqual(2, result)
+    self.assertRegex(output.getvalue(),
+                     r"acceptance stage failed \(python-tests\); receipt: .+\.json\n$")
+
   def test_python_stage_rejects_successful_zero_test_summary(self):
-    successful_setup = patch.object(lifecycle, "run", return_value=0)
-    wheelhouse = patch.object(lifecycle, "extract_verified_wheelhouse", return_value=0)
-    zero_tests = patch.object(lifecycle.subprocess, "run", return_value=subprocess.CompletedProcess(
-        [], 0, "", "Ran 0 tests in 0.000s\\n"))
+    successful_setup = patch.object(keycloakctl_local_gates, "run", return_value=0)
+    wheelhouse = patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0)
+    zero_tests = patch.object(keycloakctl_local_gates.subprocess, "run", return_value=subprocess.CompletedProcess(
+        [], 0, "", "Ran 0 tests in 0.000s\n"))
     with successful_setup, wheelhouse, zero_tests:
-      self.assertEqual(2, lifecycle.run_python_tests())
+      self.assertEqual(2, keycloakctl_local_gates.run_python_tests())
 
   def test_python_stage_failure_cleans_its_temporary_package_tree(self):
     created = []
@@ -1981,11 +2004,11 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertFalse(created[0].exists(), "failed canonical stage must remove its isolated temp tree")
 
   def test_acceptance_refuses_a_zero_test_python_suite(self):
-    with patch.object(lifecycle, "run", return_value=0), \
-         patch.object(lifecycle, "extract_verified_wheelhouse", return_value=0), \
-         patch.object(lifecycle.subprocess, "run", return_value=subprocess.CompletedProcess(
-             [], 0, "", "Ran 0 tests in 0.000s\\n")):
-      self.assertEqual(2, lifecycle.run_python_tests())
+    with patch.object(keycloakctl_local_gates, "run", return_value=0), \
+         patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0), \
+         patch.object(keycloakctl_local_gates.subprocess, "run", return_value=subprocess.CompletedProcess(
+             [], 0, "", "Ran 0 tests in 0.000s\n")):
+      self.assertEqual(2, keycloakctl_local_gates.run_python_tests())
 
   def test_acceptance_rejects_ci_profile_in_public_cli(self):
     result = self.cli("acceptance", "--profile", "ci")
@@ -2735,6 +2758,9 @@ else: raise SystemExit(91)
     failed_surefire_run = self.setup_run()
     surefire_rebuild = self.cli("build", "--run-id", failed_surefire_run)
     self.assertEqual(0, surefire_rebuild.returncode, surefire_rebuild.stderr)
+    failed_python_run = self.setup_run()
+    python_rebuild = self.cli("build", "--run-id", failed_python_run)
+    self.assertEqual(0, python_rebuild.returncode, python_rebuild.stderr)
     failed_fixture_smoke_run = self.setup_run()
     fixture_build = self.cli("build", "--run-id", failed_fixture_smoke_run)
     self.assertEqual(0, fixture_build.returncode, fixture_build.stderr)
@@ -2750,6 +2776,7 @@ else: raise SystemExit(91)
 
     test_log = self.cwd / "python-tests.log"
     surefire_log = self.cwd / "surefire.log"
+    lifecycle_dispatch_log = self.cwd / "lifecycle-dispatches.log"
     step_log = self.cwd / "steps.log"
     mvn = self.cwd / "mvn"
     mvn.write_text('''#!/usr/bin/env python3.11
@@ -2762,30 +2789,58 @@ if "clean" in sys.argv[1:]: shutil.rmtree(Path.cwd() / "target", ignore_errors=T
 raise SystemExit(int(os.environ.get("MAVEN_EXIT", "0")))
 ''', encoding="utf-8")
     mvn.chmod(0o700)
-    (self.repo / "scripts/lifecycle.py").write_text('''import os, sys
+    (self.repo / "scripts/keycloakctl_local_gates.py").write_text('''import os, sys
 from pathlib import Path
-def java_21_runtime(output):
-  return "JVM: 21" in output
+
+def surefire_report_snapshot(*, root=None):
+  return {}
+
+def verify_surefire_reports():
+  with open(os.environ["STEP_LOG"], "a") as out: out.write("surefire\\n")
+  Path(os.environ["SUREFIRE_LOG"]).write_text("verified\\n")
+  return int(os.environ.get("SUREFIRE_EXIT", "0"))
+
+def run_python_tests():
+  with open(os.environ["STEP_LOG"], "a") as out: out.write("python-tests\\n")
+  Path(os.environ["PYTHON_TEST_LOG"]).write_text("passed\\n")
+  return int(os.environ.get("PYTHON_TEST_EXIT", "0"))
+
+def compile_sources():
+  with open(os.environ["STEP_LOG"], "a") as out: out.write("python-compile\\n")
+  raise SystemExit(int(os.environ.get("PYTHON_COMPILE_EXIT", "0")))
+
+def verify_diff_check():
+  with open(os.environ["STEP_LOG"], "a") as out: out.write("diff-check\\n")
+  return int(os.environ.get("DIFF_CHECK_EXIT", "0"))
+
 if __name__ == "__main__":
-  if sys.argv[1:] == ["verify-surefire"]:
-    with open(os.environ["STEP_LOG"], "a") as out: out.write("surefire\\n")
-    Path(os.environ["SUREFIRE_LOG"]).write_text("verified\\n")
-    raise SystemExit(int(os.environ.get("SUREFIRE_EXIT", "0")))
-  elif sys.argv[1:] in (["python-tests"], ["python-compile"], ["diff-check"]):
-    action = sys.argv[1]
-    with open(os.environ["STEP_LOG"], "a") as out: out.write(action + "\\n")
-    if action == "python-tests":
-      Path(os.environ["PYTHON_TEST_LOG"]).write_text("passed\\n")
-    raise SystemExit(int(os.environ.get(action.upper().replace('-', '_') + "_EXIT", "0")))
-  else: raise SystemExit(91)
+  if sys.argv[1:2] == ["verify-surefire"]: raise SystemExit(verify_surefire_reports())
+  if sys.argv[1:] == ["python-tests"]: raise SystemExit(run_python_tests())
+  if sys.argv[1:] == ["python-compile"]: compile_sources()
+  if sys.argv[1:] == ["diff-check"]: raise SystemExit(verify_diff_check())
+  raise SystemExit(91)
 ''', encoding="utf-8")
+    lifecycle_path = self.repo / "scripts/lifecycle.py"
+    lifecycle_path.write_text('''import os, sys
+
+def java_21_runtime(output): return "JVM: 21" in output
+
+if __name__ == "__main__":
+  with open(os.environ["LIFECYCLE_DISPATCH_LOG"], "a") as out:
+    out.write(" ".join(sys.argv[1:]) + "\\n")
+  raise SystemExit(0)
+''', encoding="utf-8")
+
     self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
     self.env["STEP_LOG"] = str(step_log)
     self.env["MAVEN_LOG"] = str(self.cwd / "maven.log")
     self.env["SUREFIRE_LOG"] = str(surefire_log)
     self.env["PYTHON_TEST_LOG"] = str(test_log)
+    self.env["LIFECYCLE_DISPATCH_LOG"] = str(lifecycle_dispatch_log)
+    lifecycle_dispatch_log.write_text("", encoding="utf-8")
     tested = self.cli("test", "--run-id", run_id)
     self.assertEqual((0, "test verified\n", ""), (tested.returncode, tested.stdout, tested.stderr))
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
     self.assertTrue((self.run_directory(run_id) / "manifest.json").exists())
     self.assertEqual("passed\n", test_log.read_text())
     self.assertEqual(["--offline", "--batch-mode", "--no-transfer-progress", "package"],
@@ -2820,6 +2875,7 @@ if __name__ == "__main__":
     resumed = self.cli("test", "--run-id", run_id)
     self.assertEqual((0, "test verified\n", ""), (resumed.returncode, resumed.stdout, resumed.stderr))
     self.assertEqual("passed\n", test_log.read_text())
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
     self.assertEqual(3, sum(command[:3] == ["run", "--rm", "--network=none"]
                              for command in map(json.loads, engine_log.read_text().splitlines())))
     java_test_source = next((self.repo / "src/test/java").rglob("*.java"))
@@ -2842,8 +2898,22 @@ if __name__ == "__main__":
     self.assertFalse((self.run_directory(failed_java_run) / "test.json").exists())
     self.assertFalse(test_log.exists())
     self.assertEqual(["java-tests"], step_log.read_text().splitlines()[-1:])
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
 
     self.env["MAVEN_EXIT"] = "0"
+    self.env["PYTHON_TEST_EXIT"] = "9"
+    failed_python = self.cli("test", "--run-id", failed_python_run)
+    self.assertEqual((3, "", "error: Python acceptance suite failed\n"),
+                     (failed_python.returncode, failed_python.stdout, failed_python.stderr))
+    python_failure = json.loads(next(self.run_directory(failed_python_run).glob("failure-*.json")).read_text())
+    self.assertEqual({"version": 1, "run_id": failed_python_run,
+                      "phase": "python-tests", "status": "failed"}, python_failure)
+    self.assertFalse((self.run_directory(failed_python_run) / "test.json").exists())
+    self.assertEqual(["java-tests", "surefire", "python-tests"], step_log.read_text().splitlines()[-3:])
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
+
+    self.env["PYTHON_TEST_EXIT"] = "0"
+    test_log.unlink()
     self.env["SUREFIRE_EXIT"] = "19"
     failed_surefire = self.cli("test", "--run-id", failed_surefire_run)
     self.assertEqual(3, failed_surefire.returncode)
@@ -2854,6 +2924,7 @@ if __name__ == "__main__":
     self.assertFalse((self.run_directory(failed_surefire_run) / "test.json").exists())
     self.assertFalse(test_log.exists())
     self.assertEqual(["java-tests", "surefire"], step_log.read_text().splitlines()[-2:])
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
     engine_commands = [json.loads(line) for line in engine_log.read_text().splitlines()]
     self.assertEqual(3, sum(command[:3] == ["run", "--rm", "--network=none"]
                              for command in engine_commands))
@@ -2898,6 +2969,7 @@ if __name__ == "__main__":
     self.assertFalse((self.run_directory(failed_compile_run) / "test.json").exists())
     self.assertEqual(["java-tests", "surefire", "python-tests", "python-compile"],
                      step_log.read_text().splitlines()[-4:])
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
 
     self.env["PYTHON_COMPILE_EXIT"] = "0"
     self.env["RP_SMOKE_EXIT"] = "0"
@@ -2913,6 +2985,7 @@ if __name__ == "__main__":
     self.assertFalse((self.run_directory(failed_diff_run) / "test.json").exists())
     self.assertEqual(["java-tests", "surefire", "python-tests", "python-compile", "image-smoke", "rp-fixture-smoke", "diff-check"],
                      step_log.read_text().splitlines()[-7:])
+    self.assertEqual([], lifecycle_dispatch_log.read_text().splitlines())
 
   def test_build_stops_before_engine_when_locked_input_fetch_fails(self):
     self.prepare_build_inputs()
@@ -3673,6 +3746,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
     (self.repo / "config/keycloakctl").mkdir(parents=True)
     shutil.copy2(ROOT / "keycloakctl", self.repo / "keycloakctl")
     shutil.copy2(ROOT / "scripts/keycloakctl_cli.py", self.repo / "scripts/keycloakctl_cli.py")
+    shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.repo / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "config/keycloakctl/issue74-artifact.schema.json",
                  self.repo / "config/keycloakctl/issue74-artifact.schema.json")
     shutil.copy2(ROOT / "config/keycloakctl/config.schema.json",
