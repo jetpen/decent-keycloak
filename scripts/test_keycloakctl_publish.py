@@ -349,9 +349,9 @@ class PublishDispatchTest(unittest.TestCase):
     bin_dir.mkdir()
     self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
     (bin_dir / "podman").write_text(
-        "#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'fake archive')\n")
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'fake archive')\n")
     (bin_dir / "tailscale").write_text(
-        "#!/usr/bin/env python3\nimport json, re, sys\n"
+        f"#!{sys.executable}\nimport json, re, sys\n"
         "command=sys.argv[-1]; image_id=re.search(r'sha256:[0-9a-f]{64}',command).group(0); match=re.search(r'decent-keycloak:publish-([0-9a-f]{32})-(provider|rp-fixture)',command); print(json.dumps({'ok':True,'image_id':image_id,'manifest':match.group(1)+'-'+match.group(2)+'.json'},sort_keys=True))\n")
     for tool in ("podman", "tailscale"):
       (bin_dir / tool).chmod(0o755)

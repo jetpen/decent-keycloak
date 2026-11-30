@@ -38,6 +38,106 @@ jobs:
         run: python -m pip install --require-hashes -r requirements/issue8-oidc.lock
 
       - name: Run keycloakctl acceptance stages
+        id: acceptance
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: ./keycloakctl acceptance --profile offline
+
+      - name: Diagnose local preflight failure (sanitized)
+        if: failure() && steps.acceptance.outcome == 'failure'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from scripts import keycloakctl_cli as cli
+
+          observations = []
+
+          def probe_name(executable, arguments):
+            first = tuple(arguments[:2])
+            if executable == "java": return "java-client"
+            if executable == "mvn": return "maven-client"
+            if executable == "git": return "git-client"
+            if executable == "docker":
+              return {("--version",): "docker-client", ("version", "--format"): "docker-server",
+                      ("buildx", "version"): "docker-buildx", ("image", "ls"): "docker-image-inventory"}.get(first, "docker-probe")
+            if executable == "podman":
+              return {("--version",): "podman-client", ("info", "--format"): "podman-info",
+                      ("images", "--no-trunc"): "podman-image-inventory"}.get(first, "podman-probe")
+            return "other-local-probe"
+
+          original_command = cli.local_command
+          def observed_command(executable, arguments, **kwargs):
+            name = probe_name(executable, arguments)
+            try:
+              value = original_command(executable, arguments, **kwargs)
+            except Exception as error:
+              category = ("os-error" if isinstance(error, OSError) else
+                          "timeout" if type(error).__name__ == "TimeoutExpired" else
+                          "rejected" if isinstance(error, cli.Rejected) else "other")
+              observations.append({"probe": name, "status": "fail", "error_class": category})
+              raise
+            observations.append({"probe": name, "status": "pass"})
+            return value
+
+          original_endpoint = cli.endpoint_is_local
+          def observed_endpoint(endpoint, *, docker):
+            result = original_endpoint(endpoint, docker=docker)
+            observations.append({"probe": "container-endpoint-locality",
+                                "status": "pass" if result else "fail"})
+            return result
+
+          original_match = cli.version_match
+          def observed_match(pattern, output):
+            result = original_match(pattern, output)
+            name = ("java-version" if "java) version" in pattern else
+                    "maven-version" if "Apache Maven" in pattern else
+                    "git-version" if "git version" in pattern else
+                    "docker-buildx-version" if "buildx" in pattern else
+                    "container-client-version" if "podman version" in pattern else
+                    "docker-server-version" if pattern == r"(\d+(?:\.\d+){1,2})" else None)
+            if name:
+              passed = result is not None and (name != "java-version" or result[0] == 21)
+              observations.append({"probe": name, "status": "pass" if passed else "fail",
+                                  "version": ".".join(map(str, result)) if result else None})
+            return result
+
+          original_inventory = cli.validate_inventory
+          def observed_inventory(output, *, docker):
+            result = original_inventory(output, docker=docker)
+            observations.append({"probe": "docker-inventory-validation" if docker
+                                  else "podman-inventory-validation",
+                                "status": "pass" if result else "fail"})
+            return result
+
+          cli.local_command = observed_command
+          cli.endpoint_is_local = observed_endpoint
+          cli.version_match = observed_match
+          cli.validate_inventory = observed_inventory
+          engine = "docker" if os.environ.get("CI", "").lower() == "true" else "podman"
+          try:
+            cli.perform_local_preflight({"version": 1, "profile": "dev", "engine": engine}, "dev")
+            outcome = "pass"
+          except Exception:
+            outcome = "fail"
+          report = {"version": 1, "python_version": ".".join(map(str, sys.version_info[:3])),
+                    "python_pin": "pass" if sys.version_info[:3] == (3, 11, 13) else "fail",
+                    "engine": engine, "outcome": outcome, "probes": observations}
+          directory = Path("target/keycloakctl/acceptance")
+          directory.mkdir(parents=True, exist_ok=True)
+          (directory / "preflight-diagnostics.json").write_text(
+              json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+          PY
+
+      - name: Upload sanitized acceptance diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keycloakctl-acceptance-diagnostics
+          path: |
+            target/keycloakctl/acceptance/*.json
+          if-no-files-found: ignore
+          retention-days: 7
