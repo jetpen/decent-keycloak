@@ -1743,7 +1743,7 @@ class KeycloakctlTest(unittest.TestCase):
     result = self.cli("acceptance", "--profile", "offline")
 
     self.assertEqual(2, result.returncode)
-    self.assertIn("acceptance stage failed; receipt:", result.stderr)
+    self.assertIn("acceptance stage failed (preflight); receipt:", result.stderr)
     self.assertFalse(marker.exists(), "keycloakctl acceptance must own stages instead of delegating lifecycle profile run")
     receipt_path = Path(result.stderr.strip().split("receipt: ", 1)[1])
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -1960,6 +1960,23 @@ class KeycloakctlTest(unittest.TestCase):
                       ("cleanup", "not_run")],
                      [(stage["name"], stage["status"]) for stage in receipt["stages"]])
     cleanup.assert_not_called()
+
+    output = io.StringIO()
+    shutil.copytree(self.repo / "config/keycloakctl", root / "config/keycloakctl")
+    with patch.object(keycloakctl_cli, "ROOT", root), \
+         patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "c" * 64}), \
+         patch.object(keycloakctl_cli, "perform_local_preflight"), \
+         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
+         patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
+         patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-tests" else 0), \
+         patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
+         patch.object(keycloakctl_cli, "verify_provider_registration", return_value=0), \
+         patch.object(lifecycle, "_cleanup_owned_images"), \
+         redirect_stderr(output):
+      result = keycloakctl_cli.main(["acceptance", "--profile", "offline"])
+    self.assertEqual(2, result)
+    self.assertRegex(output.getvalue(),
+                     r"acceptance stage failed \(python-tests\); receipt: .+\.json\n$")
 
   def test_python_stage_rejects_successful_zero_test_summary(self):
     successful_setup = patch.object(keycloakctl_local_gates, "run", return_value=0)

@@ -1872,7 +1872,14 @@ def run_acceptance(profile: str) -> int:
     except OSError:
       print("error: acceptance failure receipt could not be written", file=sys.stderr)
       return 2
-    print(f"error: acceptance stage failed; receipt: {path}", file=sys.stderr)
+    failed_stages = [stage["name"] for stage in receipt["stages"]
+                     if stage["status"] == "fail"]
+    if failed_stages:
+      stage_list = ", ".join(failed_stages)
+      print(f"error: acceptance stage failed ({stage_list}); receipt: {path}",
+            file=sys.stderr)
+    else:
+      print(f"error: acceptance stage failed; receipt: {path}", file=sys.stderr)
     return 2
   receipt["status"] = "complete"
   try:
