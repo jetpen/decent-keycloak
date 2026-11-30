@@ -8,9 +8,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -1715,6 +1717,7 @@ class KeycloakctlTest(unittest.TestCase):
         "LC_ALL": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
         "TMPDIR": str(self.cwd),
+        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
     }
 
   def refresh_surefire_reports(self, root):
@@ -2221,9 +2224,21 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
-    self.assertIn("| 4. Full local build/test/image acceptance and CI no-remote-side-effect gates | The canonical receipt is generated under ignored `target/`, not committed; upon publication, the PR description will carry the exact run ID and stage outcomes for this candidate.", migration_map)
-    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` passed all local stages (receipt `553d93f459df4712b8d60404a4f6f887.json`, cleanup `not_run`)", migration_map)
-    self.assertIn("Hosted CI has not run; the broader criterion remains incomplete.", migration_map)
+    self.assertIn("The first canonical `./keycloakctl acceptance --profile offline` run on the v6 candidate failed at `python-tests`", migration_map)
+    self.assertIn("A later canonical run on a pre-final candidate passed all local stages; receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json` records source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `a9691fd098f8b12d7a13daf42abf275fdc399913155474496bd977a5685b79d8`, image builds/smokes passed, and cleanup `not_run`. That prior receipt does not qualify a later worktree snapshot.", migration_map)
+    self.assertIn("A subsequent canonical offline run on the pre-ledger-correction candidate completed with receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`: source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `eb62db9dd21d990f80cab830028934ddddf9d4ad4efea5c305b92e7ac0ce582b`, all 11 execution stages passed, and cleanup `not_run`. This receipt is candidate-bound to that pre-correction snapshot and does not qualify the post-correction tree; the exact run ID and stage map for the frozen PR candidate will be reported in the PR description. The hosted PR workflow is separate evidence, and the broader Issue #74 criteria remain open.", migration_map)
+    self.assertIn("| Partial (local acceptance is candidate-bound; hosted PR acceptance and broader Issue #74 criteria remain separate open gates) |", migration_map)
+    self.assertNotIn("current candidate is unqualified", migration_map)
+    self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
+    self.assertIn("Both shims now use `sys.executable`.", migration_map)
+    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
+    self.assertIn("Hosted acceptance passed on merged PR #89 head `e64e6f4d3bc456426ce57be79d5cfaa36c7da277` (run `46344180160`); that is separate evidence for #89, not this candidate.", migration_map)
+    self.assertNotIn("final candidate local lifecycle and workflow configuration verified", migration_map)
+    self.assertNotIn("Hosted CI has not run", migration_map)
+    self.assertIn("| 6. Read-only preflight topology/proxy/network/App Links |", migration_map)
+    self.assertIn("oversized local tool and remote SSH output, descendant-held pipes during overflow/timeout", migration_map)
+    self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
+    self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
@@ -3127,11 +3142,13 @@ else: raise SystemExit(91)
     path = self.config_file(config)
     run_id = self.setup_run("--config", path)
     self.install_preflight_adapters()
+    artifact_args = self.preflight_artifact_args(config, path)
     original = self.storage_snapshot()
     for _ in range(2):
       result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
-                      "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64)
-      self.assertEqual((0, "preflight passed\n", ""),
+                      "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                      *artifact_args)
+      self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
                        (result.returncode, result.stdout, result.stderr))
     self.assertEqual(original, self.storage_snapshot())
     manifest = self.run_directory(run_id) / "manifest.json"
@@ -3377,21 +3394,46 @@ else: raise SystemExit(91)
         self.assertFalse(any(call == "tailscale" for call in calls))
         self.assertEqual(before, self.storage_snapshot())
 
-  def install_preflight_adapters(self, *, ip="100.64.12.100", rootless=True, malformed=False, ssh_status=0):
+  def test_preflight_adapters_use_the_pinned_interpreter_with_inherited_pythonpath(self):
+    self.install_preflight_adapters()
+    python311_stdlib = subprocess.check_output(
+        [sys.executable, "-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"],
+        text=True).strip()
+    self.env["PYTHONPATH"] = python311_stdlib
+    for executable, arguments in (("tailscale", ["version"]), ("podman", ["--version"])):
+      with self.subTest(executable=executable):
+        result = subprocess.run([executable, *arguments], cwd=self.cwd, env=self.env,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(0, result.returncode, result.stderr)
+    self.assertEqual(["tailscale version", "podman --version"],
+                     (self.cwd / "tool.jsonl").read_text(encoding="utf-8").splitlines())
+
+  def install_preflight_adapters(self, *, ip="100.64.12.100", rootless=True, malformed=False,
+                                 ssh_status=0):
     tailscale = self.cwd / "tailscale"
-    tailscale.write_text('''#!/usr/bin/python3
-import json, os, sys
+    tailscale.write_text("#!" + sys.executable + "\n" + '''import json, os, sys
 args = sys.argv[1:]
 if args == ["version"]:
   with open(os.environ["TOOL_LOG"], "a") as out: out.write("tailscale version" + chr(10))
   if os.environ.get("FAIL_TOOL") == "tailscale": raise SystemExit(1)
+  if os.environ.get("OVERSIZED_LOCAL_TOOL") == "tailscale":
+    getattr(sys, os.environ["OVERSIZED_LOCAL_STREAM"]).write("x" * 65537)
+    raise SystemExit(0)
   raise SystemExit(0)
 if args[:1] != ["ssh"] or len(args) != 3: raise SystemExit(91)
 with open(os.environ["TAILSCALE_LOG"], "a") as out: out.write(json.dumps(args) + chr(10))
 if os.environ.get("SSH_STATUS", "0") != "0": raise SystemExit(int(os.environ["SSH_STATUS"]))
 command = args[2]
 if command == "tailscale status --json":
-  print(json.dumps({"Self": {"DNSName": os.environ["TARGET_DNS_NAME"], "TailscaleIPs": [os.environ["TARGET_IP"]]}}))
+  if os.environ.get("OVERSIZED_REMOTE_STDOUT"):
+    sys.stdout.write("x" * 65537)
+  elif os.environ.get("OVERSIZED_REMOTE_STDERR"):
+    sys.stderr.write("x" * 65537)
+  else:
+    self_status = {"DNSName": os.environ["TARGET_DNS_NAME"], "TailscaleIPs": [os.environ["TARGET_IP"]]}
+    if not os.environ.get("OMIT_NODE_ID"):
+      self_status["ID"] = os.environ.get("TARGET_NODE_ID", "node-17")
+    print(json.dumps({"Self": self_status}))
 elif command == "podman info --format json":
   if os.environ.get("MALFORMED"): print("not json")
   else: print(json.dumps({"host": {"security": {"rootless": os.environ["ROOTLESS"] == "true"}}}))
@@ -3399,11 +3441,14 @@ else: raise SystemExit(91)
 ''', encoding="utf-8")
     tailscale.chmod(0o700)
     podman = self.cwd / "podman"
-    podman.write_text('''#!/usr/bin/python3
-import os, sys
+    podman.write_text("#!" + sys.executable + "\n" + '''import os, sys
+args = sys.argv[1:]
 with open(os.environ["TOOL_LOG"], "a") as out:
-  out.write("podman " + " ".join(sys.argv[1:]) + chr(10))
+  out.write("podman " + " ".join(args) + chr(10))
 if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
+if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
+  getattr(sys, os.environ["OVERSIZED_LOCAL_STREAM"]).write("x" * 65537)
+  raise SystemExit(0)
 ''', encoding="utf-8")
     podman.chmod(0o700)
     self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
@@ -3414,7 +3459,270 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
     self.env["ROOTLESS"] = "true" if rootless else "false"
     self.env["MALFORMED"] = "1" if malformed else ""
     self.env["SSH_STATUS"] = str(ssh_status)
+    self.env["TARGET_NODE_ID"] = "node-17"
+    self.env["OMIT_NODE_ID"] = ""
     self.env["FAIL_TOOL"] = ""
+
+  def preflight_artifact_args(self, config, config_path, *, tailscale_node_id=None):
+    """Create a temporary, schema-valid artifact pair bound to this fake config."""
+    fixture = ArtifactValidationCliTest()
+    fixture.setUp()
+    self.addCleanup(fixture.doCleanups)
+    config_file = Path(config_path)
+    if not config_file.is_absolute():
+      config_file = self.cwd / config_file
+    config_raw = config_file.read_bytes()
+    fixture.config_raw = config_raw
+    fixture.baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
+    remote = config["remote"]
+    target = fixture.baseline["target"]
+    self.assertEqual("node-17", target["tailscale_node_id"])
+    if tailscale_node_id is not None:
+      target["tailscale_node_id"] = tailscale_node_id
+    target["dns_name"] = remote.get("target_dns_name", target["dns_name"])
+    target["ip_address"] = remote.get("target_ip", target.get("ip_address"))
+    target["os_account"] = remote.get("target_user", target["os_account"])
+    fixture.baseline["route"]["public_origin"] = remote.get(
+        "public_origin", fixture.baseline["route"]["public_origin"])
+    fixture.baseline["route"]["rp_public_origin"] = remote.get(
+        "rp_public_origin", fixture.baseline["route"]["rp_public_origin"])
+    fixture.baseline["case_inventory"]["sha256"] = sha256(fixture.projection_bytes()).hexdigest()
+    fixture.write_artifacts()
+    return ("--baseline", str(fixture.baseline_path),
+            "--projection", str(fixture.projection_path))
+
+  def test_bounded_subprocess_kills_process_group_on_overflow_and_pipe_timeout(self):
+    if os.name != "posix":
+      self.skipTest("process-group termination is POSIX-specific")
+    child_script = "import time; time.sleep(2)"
+    cases = (("overflow", keycloakctl_cli.OutputLimitExceeded, 5),
+             ("held-pipe", subprocess.TimeoutExpired, 0.1))
+    for mode, expected_error, timeout in cases:
+      with self.subTest(mode=mode):
+        runner = self.cwd / f"{mode}.py"
+        runner.write_text(
+            "import subprocess, sys\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {child_script!r}])\n"
+            "if sys.argv[1] == 'overflow':\n"
+            "  sys.stdout.write('x' * 65537)\n"
+            "  sys.stdout.flush()\n"
+            "else:\n"
+            "  print('child started')\n",
+            encoding="utf-8")
+        started = time.monotonic()
+        with self.assertRaises(expected_error):
+          keycloakctl_cli.run_bounded_subprocess(
+              [sys.executable, str(runner), mode], timeout=timeout)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+  def test_bounded_subprocess_rejects_non_posix_before_spawn(self):
+    with patch.object(keycloakctl_cli.os, "name", "nt"):
+      with patch.object(keycloakctl_cli.subprocess, "Popen") as spawn:
+        with self.assertRaisesRegex(OSError, "POSIX pipe support"):
+          keycloakctl_cli.run_bounded_subprocess(["unused"], timeout=1)
+        spawn.assert_not_called()
+
+  def test_bounded_subprocess_reaps_child_when_post_spawn_initialization_fails(self):
+    if os.name != "posix":
+      self.skipTest("process-group termination is POSIX-specific")
+    pid_file = self.cwd / "blocked-child.pid"
+    runner = self.cwd / "blocked-child.py"
+    runner.write_text(
+        "import os, time\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8")
+    real_monotonic = time.monotonic
+    failed = False
+
+    def fail_after_child_starts():
+      nonlocal failed
+      if not failed:
+        deadline = real_monotonic() + 2
+        while not pid_file.exists() and real_monotonic() < deadline:
+          time.sleep(0.01)
+        self.assertTrue(pid_file.exists(), "child did not start before initialization")
+        failed = True
+        raise OSError("simulated post-spawn initialization failure")
+      return real_monotonic()
+
+    child_pid = None
+    try:
+      with patch.object(keycloakctl_cli.time, "monotonic",
+                        side_effect=fail_after_child_starts):
+        with self.assertRaisesRegex(OSError, "simulated post-spawn initialization failure"):
+          keycloakctl_cli.run_bounded_subprocess(
+              [sys.executable, str(runner)], timeout=5)
+      child_pid = int(pid_file.read_text(encoding="utf-8"))
+      with self.assertRaises(ProcessLookupError):
+        os.kill(child_pid, 0)
+    finally:
+      if pid_file.exists():
+        child_pid = child_pid or int(pid_file.read_text(encoding="utf-8"))
+        try:
+          os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+          pass
+        try:
+          os.waitpid(child_pid, 0)
+        except ChildProcessError:
+          pass
+
+  def test_local_command_kills_oversized_tool_before_its_timeout(self):
+    if os.name != "posix":
+      self.skipTest("process-group termination is POSIX-specific")
+    tool = self.cwd / "oversized-local-tool"
+    for stream in ("stdout", "stderr"):
+      with self.subTest(stream=stream):
+        tool.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, time\n"
+            f"sys.{stream}.write('x' * 65537)\n"
+            f"sys.{stream}.flush()\n"
+            "time.sleep(30)\n",
+            encoding="utf-8")
+        tool.chmod(0o700)
+        with patch.object(keycloakctl_cli.shutil, "which", return_value=str(tool)):
+          with patch.object(keycloakctl_cli, "ROOT", self.cwd):
+            started = time.monotonic()
+            with self.assertRaisesRegex(keycloakctl_cli.Rejected,
+                                        "^preflight local tool check failed$"):
+              keycloakctl_cli.local_command("fixture-tool", [])
+            self.assertLess(time.monotonic() - started, 3)
+
+  def test_remote_preflight_bounds_local_tool_version_output(self):
+    for tool, stream in (("tailscale", "stdout"), ("tailscale", "stderr"),
+                         ("podman", "stdout"), ("podman", "stderr")):
+      with self.subTest(tool=tool, stream=stream):
+        config = self.live_config()
+        path = self.config_file(config)
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(config, path)
+        self.env["OVERSIZED_LOCAL_TOOL"] = tool
+        self.env["OVERSIZED_LOCAL_STREAM"] = stream
+
+        result = self.cli("preflight", "--run-id", run_id, "--config", path,
+                          "--allow-live", "--approval-ref", "fixture-ref",
+                          "--approval-sha256", "a" * 64, *artifact_args)
+
+        self.assertEqual((2, "", "error: preflight local tool check failed\n"),
+                         (result.returncode, result.stdout, result.stderr))
+        self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+        self.assertFalse((self.cwd / "ssh.jsonl").exists())
+
+  def test_preflight_rejects_oversized_remote_output_before_next_probe(self):
+    for output_variable in ("OVERSIZED_REMOTE_STDOUT", "OVERSIZED_REMOTE_STDERR"):
+      with self.subTest(output_variable=output_variable):
+        config = self.live_config()
+        path = self.config_file(config)
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(config, path)
+        self.env["OVERSIZED_REMOTE_STDOUT"] = "1" if output_variable == "OVERSIZED_REMOTE_STDOUT" else ""
+        self.env["OVERSIZED_REMOTE_STDERR"] = "1" if output_variable == "OVERSIZED_REMOTE_STDERR" else ""
+        (self.cwd / "tailscale.jsonl").unlink(missing_ok=True)
+        (self.cwd / "tool.jsonl").unlink(missing_ok=True)
+
+        result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
+                          "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                          *artifact_args)
+
+        self.assertEqual((2, "", "error: preflight SSH check failed\n"),
+                         (result.returncode, result.stdout, result.stderr))
+        calls = [json.loads(line) for line in
+                 (self.cwd / "tailscale.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(["tailscale status --json"], [call[2] for call in calls])
+        self.assertEqual(["tailscale version", "podman --version"],
+                         (self.cwd / "tool.jsonl").read_text(encoding="utf-8").splitlines())
+
+  def test_preflight_rejects_missing_baseline_target_ip_before_probes(self):
+    config = self.live_config()
+    path = self.config_file(config)
+    run_id = self.setup_run("--config", path)
+    self.install_preflight_adapters()
+    artifact_args = self.preflight_artifact_args(config, path)
+    baseline_path = Path(artifact_args[1])
+    baseline = json.loads(baseline_path.read_bytes())
+    baseline["target"].pop("ip_address")
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+
+    result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
+                      "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                      *artifact_args)
+
+    self.assertEqual((2, "", "error: preflight target does not match pinned baseline\n"),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+    self.assertFalse((self.cwd / "tool.jsonl").exists())
+
+  def test_preflight_rejects_non_string_baseline_origins_before_probes(self):
+    for field in ("public_origin", "rp_public_origin"):
+      with self.subTest(field=field):
+        config = self.live_config()
+        path = self.config_file(config)
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(config, path)
+        baseline_path = Path(artifact_args[1])
+        baseline = json.loads(baseline_path.read_bytes())
+        baseline["route"][field] = 17
+        baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+        before = self.storage_snapshot()
+
+        result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
+                          "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                          *artifact_args)
+
+        self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                         (result.returncode, result.stdout, result.stderr))
+        self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+        self.assertFalse((self.cwd / "tool.jsonl").exists())
+        self.assertEqual(before, self.storage_snapshot())
+
+  def test_preflight_rejects_missing_or_mismatched_baseline_tailscale_node_id(self):
+    cases = (("node-17", {}, True),
+             ("node-17", {"TARGET_NODE_ID": "node-18"}, False),
+             ("node-17", {"OMIT_NODE_ID": "1"}, False),
+             ("node-99", {}, False))
+    for baseline_node_id, overrides, should_pass in cases:
+      with self.subTest(baseline_node_id=baseline_node_id, overrides=overrides):
+        config = self.live_config()
+        path = self.config_file(config)
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(
+            config, path, tailscale_node_id=baseline_node_id)
+        baseline_path = Path(artifact_args[1])
+        baseline = json.loads(baseline_path.read_bytes())
+        self.assertEqual(baseline_node_id, baseline["target"]["tailscale_node_id"])
+        self.env.update(overrides)
+        (self.cwd / "tailscale.jsonl").unlink(missing_ok=True)
+        (self.cwd / "tool.jsonl").unlink(missing_ok=True)
+
+        result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
+                          "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                          *artifact_args)
+
+        if should_pass:
+          self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
+                           (result.returncode, result.stdout, result.stderr))
+          remote_calls = [json.loads(line) for line in
+                          (self.cwd / "tailscale.jsonl").read_text(encoding="utf-8").splitlines()]
+          self.assertEqual(["tailscale status --json", "podman info --format json"],
+                           [call[2] for call in remote_calls])
+          tool_calls = (self.cwd / "tool.jsonl").read_text(encoding="utf-8").splitlines()
+          self.assertEqual(["tailscale version", "podman --version"], tool_calls)
+        else:
+          self.assertEqual((2, "", "error: preflight identity mismatch\n"),
+                           (result.returncode, result.stdout, result.stderr))
+          remote_calls = [json.loads(line) for line in
+                          (self.cwd / "tailscale.jsonl").read_text(encoding="utf-8").splitlines()]
+          self.assertEqual(1, len(remote_calls))
+          self.assertEqual("tailscale status --json", remote_calls[0][2])
+          tool_log = self.cwd / "tool.jsonl"
+          self.assertEqual(["tailscale version", "podman --version"],
+                           tool_log.read_text(encoding="utf-8").splitlines())
 
   def test_preflight_fails_closed_on_target_identity_and_remote_rootless_check(self):
     cases = (("identity mismatch", {"TARGET_IP": "100.64.12.101"}),
@@ -3431,10 +3739,12 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
         path = self.config_file(config)
         run_id = self.setup_run("--config", path)
         self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(config, path)
         self.env.update(overrides)
         before = self.storage_snapshot()
         result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
-                          "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64)
+                          "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                          *artifact_args)
         self.assertEqual((2, "", f"error: preflight {message}\n"),
                          (result.returncode, result.stdout, result.stderr))
         self.assertEqual(before, self.storage_snapshot())
@@ -3460,12 +3770,93 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
     path = self.config_file(config)
     run_id = self.setup_run("--config", path)
     self.install_preflight_adapters()
+    artifact_args = self.preflight_artifact_args(config, path)
 
     result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
-                      "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64)
+                      "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+                      *artifact_args)
 
-    self.assertEqual((2, "", "error: preflight requires matching operator inputs and route attestation\n"),
+    self.assertEqual((2, "", "error: preflight requires matching operator inputs and route-attestation acknowledgement\n"),
                      (result.returncode, result.stdout, result.stderr))
+
+  def test_preflight_binds_exact_pretty_config_bytes_before_fake_adapters(self):
+    config = self.live_config()
+    config_raw = (json.dumps(config, indent=2) + "\n").encode("utf-8")
+    config_path = self.cwd / "pretty-runtime.json"
+    config_path.write_bytes(config_raw)
+    with patch.object(keycloakctl_cli, "ROOT", self.repo):
+      state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+    self.install_preflight_adapters()
+    artifact_args = self.preflight_artifact_args(config, config_path.name)
+    common = ("preflight", "--run-id", state["run_id"], "--config", config_path.name,
+              "--allow-live", "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
+              *artifact_args)
+
+    valid = self.cli(*common)
+    self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
+                     (valid.returncode, valid.stdout, valid.stderr))
+    calls_before_mutation = (self.cwd / "tailscale.jsonl").read_bytes()
+    tools_before_mutation = (self.cwd / "tool.jsonl").read_bytes()
+
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    changed_bytes = self.cli(*common)
+    self.assertEqual((2, "", "error: run configuration readback conflict\n"),
+                     (changed_bytes.returncode, changed_bytes.stdout, changed_bytes.stderr))
+    self.assertEqual(calls_before_mutation, (self.cwd / "tailscale.jsonl").read_bytes())
+    self.assertEqual(tools_before_mutation, (self.cwd / "tool.jsonl").read_bytes())
+
+  def test_remote_preflight_authorizes_before_artifacts_and_binds_them_before_fake_ssh(self):
+    config = self.live_config()
+    config_raw = keycloakctl_cli.canonical_json(config)
+    config_path = self.cwd / "runtime.json"
+    config_path.write_bytes(config_raw)
+    run_id = self.setup_run("--config", config_path.name)
+    self.install_preflight_adapters()
+
+    artifact_args = self.preflight_artifact_args(config, config_path.name)
+    baseline_path = Path(artifact_args[1])
+
+    common = ("preflight", "--run-id", run_id, "--config", config_path.name)
+    approved = ("--allow-live", "--approval-ref", "fixture-ref",
+                "--approval-sha256", "a" * 64)
+    before = self.storage_snapshot()
+
+    denied = self.cli(*common)
+    self.assertEqual((2, "", "error: preflight requires --allow-live on this invocation\n"),
+                     (denied.returncode, denied.stdout, denied.stderr))
+    self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+    self.assertFalse((self.cwd / "tool.jsonl").exists())
+
+    missing = self.cli(*common, *approved)
+    self.assertEqual((2, "", "error: preflight requires --baseline and --projection\n"),
+                     (missing.returncode, missing.stdout, missing.stderr))
+    one_missing = self.cli(*common, *approved, "--baseline", str(baseline_path))
+    self.assertEqual((2, "", "error: preflight requires --baseline and --projection\n"),
+                     (one_missing.returncode, one_missing.stdout, one_missing.stderr))
+    self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+    self.assertFalse((self.cwd / "tool.jsonl").exists())
+
+    baseline = json.loads(baseline_path.read_bytes())
+    original_origin = baseline["route"]["public_origin"]
+    baseline["route"]["public_origin"] = "https://fictional-other.example.org/"
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    # No network adapter should be attempted after a pinned-origin mismatch.
+    mismatch = self.cli(*common, *approved, *artifact_args)
+    self.assertEqual((2, "", "error: preflight origin does not match pinned baseline\n"),
+                     (mismatch.returncode, mismatch.stdout, mismatch.stderr))
+    self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+    self.assertFalse((self.cwd / "tool.jsonl").exists())
+
+    baseline["route"]["public_origin"] = original_origin
+    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    valid = self.cli(*common, *approved,
+                     *artifact_args)
+    self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
+                     (valid.returncode, valid.stdout, valid.stderr))
+    calls = [json.loads(line) for line in (self.cwd / "tailscale.jsonl").read_text().splitlines()]
+    self.assertEqual(["tailscale status --json", "podman info --format json"],
+                     [call[2] for call in calls])
+    self.assertEqual(before, self.storage_snapshot())
 
   def test_full_accepts_only_local_profiles_and_requires_one_run_selector(self):
     base = ("full", "--profile", "dev")
@@ -3628,8 +4019,9 @@ if os.environ.get("FAIL_TOOL") == "podman": raise SystemExit(1)
         path = self.config_file({**config, "remote": remote})
         run_id = self.setup_run("--config", path)
         original = self.storage_snapshot()
-        self.rejection(2, "preflight requires matching operator inputs and route attestation",
+        self.rejection(2, "preflight requires matching operator inputs and route-attestation acknowledgement",
                        "preflight", "--run-id", run_id, "--config", path, "--allow-live",
+                       "--baseline", "baseline.json", "--projection", "projection.json",
                        "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64)
         self.assertEqual(original, self.storage_snapshot())
 

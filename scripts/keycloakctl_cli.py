@@ -12,13 +12,16 @@ import os
 from pathlib import Path
 import posixpath
 import re
-import shutil
+import selectors
 import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from scripts import keycloakctl_local_gates
 from urllib.parse import urlsplit
@@ -31,6 +34,7 @@ LIVE_PROFILES = ("readiness", "qualification")
 FULL_PROFILES = (*LOCAL_PROFILES, *LIVE_PROFILES)
 PROFILES = FULL_PROFILES
 MAX_JSON_BYTES = 8192
+MAX_REMOTE_OUTPUT_BYTES = 65536
 RESERVATIONS = (".keycloakctl", "run-ids")
 RUNS = ("target", "keycloakctl", "runs")
 PREPARE = ("setup", "preflight", "build", "test", "publish", "deploy", "configure")
@@ -69,6 +73,10 @@ class Rejected(Exception):
 
 class Unavailable(Rejected):
   """An eligible phase which the foundation does not execute."""
+
+
+class OutputLimitExceeded(Exception):
+  """A bounded subprocess emitted more data than the caller may parse."""
 
 
 class BuildPrerequisiteError(Exception):
@@ -505,6 +513,16 @@ def checked_run(args) -> tuple[dict, dict | None]:
     if getattr(args, "command", None) in ("full", "publish"):
       config, config_raw = load_config_source(args.config, state["profile"])
       config_digest = sha256(config_raw).hexdigest()
+    elif getattr(args, "command", None) == "preflight":
+      config, config_raw = load_config_source(args.config, state["profile"])
+      args.config_raw = config_raw
+      config_digest = sha256(config_raw).hexdigest()
+      # setup records the canonical form; full-created runs preserve their
+      # exact input bytes. Prefer an exact match, and retain setup compatibility
+      # only when the state digest is the canonical config digest.
+      if (config_digest != state["config_sha256"]
+          and sha256(canonical_json(config)).hexdigest() == state["config_sha256"]):
+        config_digest = state["config_sha256"]
     else:
       config = load_config(args.config, state["profile"])
       config_digest = sha256(canonical_json(config)).hexdigest()
@@ -864,23 +882,70 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
         or remote["public_origin"].endswith(".invalid")
         or remote["rp_public_origin"].endswith(".invalid")
         or issuer_host == rp_host):
-      raise Rejected("preflight requires matching operator inputs and route attestation")
+      raise Rejected("preflight requires matching operator inputs and route-attestation acknowledgement")
 
 
-def attempt_phase(phase: str, state: dict, config: dict | None) -> None:
+def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
   guard_phase(phase, state, config)
   if phase == "preflight":
     if state["profile"] in LOCAL_PROFILES:
       perform_local_preflight(config, state["profile"])
     else:
-      perform_preflight(config)
-    print("preflight passed")
+      if config is None:
+        raise Rejected("preflight requires --config")
+      baseline_raw, projection_raw = preflight_artifact_bytes(args, config)
+      perform_preflight(config, baseline_raw)
+      print(
+          "preflight partial checks passed; proxy route, fixed-port availability, "
+          "public DNS/TLS, and App Links remain unverified")
+    if state["profile"] in LOCAL_PROFILES:
+      print("preflight passed")
     return
   raise Unavailable(f"{phase} unavailable in the offline foundation")
 
 
-def perform_preflight(config: dict | None) -> None:
+def preflight_artifact_bytes(args, config: dict) -> tuple[bytes, bytes]:
+  """Capture required baseline/projection bytes, then validate their binding."""
+  baseline_path = getattr(args, "baseline", None)
+  projection_path = getattr(args, "projection", None)
+  if not baseline_path or not projection_path:
+    raise Rejected("preflight requires --baseline and --projection")
+  origin_mismatch = False
+  try:
+    baseline_raw = read_bounded_regular(baseline_path, 65536)
+    projection_raw = read_bounded_regular(projection_path, 65536)
+    config_raw = canonical_json(config) if getattr(args, "config_raw", None) is None else args.config_raw
+    # Validate all artifact shapes before reading fields; malformed input must
+    # remain a bounded rejection rather than an uncaught attribute error.
+    validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+    baseline = parse_json(baseline_raw)
+    remote = config.get("remote", {})
+    route = baseline["route"]
+    target = baseline["target"]
+    origin_mismatch = (type(remote) is not dict
+        or remote.get("public_origin") != route["public_origin"].rstrip("/")
+        or remote.get("rp_public_origin") != route["rp_public_origin"].rstrip("/"))
+    if (remote.get("target_dns_name") != target["dns_name"]
+        or remote.get("target_user") != target["os_account"]
+        or type(target.get("ip_address")) is not str
+        or remote.get("target_ip") != target["ip_address"]):
+      raise Rejected("preflight target does not match pinned baseline")
+    if origin_mismatch:
+      raise Rejected("preflight origin does not match pinned baseline")
+    return baseline_raw, projection_raw
+  except Rejected:
+    raise
+  except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+    raise Rejected("invalid artifacts or bindings") from None
+
+
+def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
+  """Read-only remote target and public route checks using pinned artifacts."""
   remote = (config or {}).get("remote", {})
+  try:
+    expected_node_id = parse_json(baseline_raw)["target"]["tailscale_node_id"]
+  except (UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+    raise Rejected("preflight invalid baseline identity") from None
   target_host = remote.get("target_host", "ben-x260")
   target_dns_name = remote.get("target_dns_name")
   target_user = remote.get("target_user")
@@ -890,15 +955,13 @@ def perform_preflight(config: dict | None) -> None:
     raise Rejected("preflight requires a valid SSH target")
   if not isinstance(target_user, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None:
     raise Rejected("preflight requires a valid SSH user")
-
   for tool, arguments in (("tailscale", ["version"]), ("podman", ["--version"])):
     executable = shutil.which(tool)
     if executable is None:
       raise Rejected("preflight local tool check failed")
     try:
-      result = subprocess.run([executable, *arguments], cwd=ROOT,
-          capture_output=True, text=True, encoding="utf-8", check=False, timeout=5)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+      result = run_bounded_subprocess([executable, *arguments], timeout=5)
+    except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded):
       raise Rejected("preflight local tool check failed") from None
     if result.returncode:
       raise Rejected("preflight local tool check failed")
@@ -911,9 +974,8 @@ def perform_preflight(config: dict | None) -> None:
 
   def run_remote(command: str) -> subprocess.CompletedProcess:
     try:
-      result = subprocess.run([tailscale, "ssh", target, command], cwd=ROOT,
-          capture_output=True, text=True, encoding="utf-8", check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+      result = run_bounded_subprocess([tailscale, "ssh", target, command], timeout=10)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError, OutputLimitExceeded):
       raise Rejected("preflight SSH check failed") from None
     if result.returncode:
       raise Rejected("preflight SSH check failed")
@@ -921,26 +983,156 @@ def perform_preflight(config: dict | None) -> None:
 
   identity = run_remote("tailscale status --json")
   try:
-    status = parse_json(identity.stdout.encode("utf-8"))
+    status = parse_json(identity.stdout)
   except (UnicodeError, ValueError, RecursionError):
     raise Rejected("preflight invalid identity response") from None
   self_status = status.get("Self") if type(status) is dict else None
+  node_id = self_status.get("ID") if type(self_status) is dict else None
   dns_name = self_status.get("DNSName") if type(self_status) is dict else None
   addresses = self_status.get("TailscaleIPs") if type(self_status) is dict else None
   expected_name = target_dns_name.rstrip(".").lower() if isinstance(target_dns_name, str) else ""
   observed_name = dns_name.rstrip(".").lower() if isinstance(dns_name, str) else ""
-  if observed_name != expected_name or type(addresses) is not list or target_ip not in addresses:
+  if (type(expected_node_id) is not str or type(node_id) is not str
+      or node_id != expected_node_id or observed_name != expected_name
+      or type(addresses) is not list or target_ip not in addresses):
     raise Rejected("preflight identity mismatch")
 
   podman = run_remote("podman info --format json")
   try:
-    info = parse_json(podman.stdout.encode("utf-8"))
+    info = parse_json(podman.stdout)
   except (UnicodeError, ValueError, RecursionError):
     raise Rejected("preflight invalid Podman response") from None
   if (type(info) is not dict or type(info.get("host")) is not dict
       or type(info["host"].get("security")) is not dict
       or info["host"]["security"].get("rootless") is not True):
     raise Rejected("preflight not rootless")
+
+  # A local-address DNS lookup is not route evidence, and TCP connect only says
+  # a listener exists; neither establishes proxy ownership or forwarding.
+  # Keep this criterion partial until an owner-reviewed target-side observer
+  # can check the fixed free-port contract without mutating target state.
+
+
+def run_bounded_subprocess(arguments: list[str], *, timeout: float,
+                           stdout_limit: int = MAX_REMOTE_OUTPUT_BYTES,
+                           stderr_limit: int = MAX_REMOTE_OUTPUT_BYTES) -> subprocess.CompletedProcess:
+  """Capture bounded output with nonblocking reads and process-group cleanup."""
+  if os.name != "posix":
+    raise OSError("bounded subprocess capture requires POSIX pipe support")
+  if any(type(limit) is not int or limit < 0
+         for limit in (stdout_limit, stderr_limit)):
+    raise ValueError("subprocess output limits must be nonnegative integers")
+
+  selector = selectors.DefaultSelector()
+  process = None
+  streams = {}
+  buffers = {"stdout": bytearray(), "stderr": bytearray()}
+
+  def terminate_group() -> None:
+    if process is None:
+      return
+    try:
+      os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+    except OSError:
+      if process.poll() is None:
+        process.kill()
+
+  def reap_process() -> None:
+    if process is None:
+      return
+    try:
+      process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+      process.kill()
+      process.wait()
+
+  def close_streams() -> None:
+    if process is not None:
+      for pipe in (process.stdout, process.stderr):
+        if pipe is None:
+          continue
+        try:
+          selector.unregister(pipe.fileno())
+        except (KeyError, OSError, ValueError):
+          pass
+        try:
+          pipe.close()
+        except (OSError, ValueError):
+          pass
+    try:
+      selector.close()
+    except OSError:
+      pass
+
+  timed_out = False
+  overflow = False
+  capture_error = False
+  try:
+    process = subprocess.Popen(
+        arguments, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        bufsize=0, start_new_session=True)
+    assert process.stdout is not None and process.stderr is not None
+    for name, pipe, limit in (("stdout", process.stdout, stdout_limit),
+                              ("stderr", process.stderr, stderr_limit)):
+      descriptor = pipe.fileno()
+      streams[descriptor] = (pipe, buffers[name], limit)
+      os.set_blocking(descriptor, False)
+      selector.register(descriptor, selectors.EVENT_READ)
+
+    deadline = time.monotonic() + timeout
+    while selector.get_map() or process.poll() is None:
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        timed_out = True
+        break
+      events = selector.select(remaining)
+      if not events:
+        if time.monotonic() >= deadline:
+          timed_out = True
+          break
+        continue
+      for key, _ in events:
+        descriptor = key.fd
+        pipe, destination, limit = streams[descriptor]
+        try:
+          chunk = os.read(descriptor, min(8192, limit - len(destination) + 1))
+        except BlockingIOError:
+          continue
+        except OSError:
+          capture_error = True
+          break
+        if not chunk:
+          selector.unregister(descriptor)
+          pipe.close()
+          del streams[descriptor]
+          continue
+        if len(destination) + len(chunk) > limit:
+          overflow = True
+          break
+        destination.extend(chunk)
+      if overflow or capture_error:
+        break
+
+    if timed_out or overflow or capture_error:
+      terminate_group()
+    reap_process()
+  except BaseException:
+    terminate_group()
+    reap_process()
+    close_streams()
+    raise
+
+  assert process is not None
+  returncode = process.returncode
+  close_streams()
+  if timed_out:
+    raise subprocess.TimeoutExpired(arguments, timeout)
+  if overflow or capture_error:
+    raise OutputLimitExceeded
+  return subprocess.CompletedProcess(arguments, returncode, bytes(buffers["stdout"]),
+                                     bytes(buffers["stderr"]))
 
 
 def local_command(executable: str, arguments: list[str], *, max_output_bytes: int = 65536) -> str:
@@ -949,11 +1141,12 @@ def local_command(executable: str, arguments: list[str], *, max_output_bytes: in
   if path is None:
     raise Rejected("preflight local tool check failed")
   try:
-    result = subprocess.run([path, *arguments], cwd=ROOT, capture_output=True,
-                            check=False, timeout=15)
-  except (OSError, subprocess.TimeoutExpired):
+    result = run_bounded_subprocess(
+        [path, *arguments], timeout=15, stdout_limit=max_output_bytes,
+        stderr_limit=MAX_REMOTE_OUTPUT_BYTES)
+  except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded):
     raise Rejected("preflight local tool check failed") from None
-  if result.returncode or len(result.stdout) > max_output_bytes or len(result.stderr) > 65536:
+  if result.returncode:
     raise Rejected("preflight local tool check failed")
   try:
     return (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="strict")
@@ -1695,6 +1888,11 @@ No remote or live operation is authorized by this CLI help.
                            help="exact adopted-design case-projection bytes")
       command.add_argument("--run-plan", required=True, metavar="FILE",
                            help="candidate-local schema-backed run scope input")
+    if name == "preflight":
+      command.add_argument("--baseline", metavar="FILE",
+                           help="exact adopted-design environment-baseline bytes; required for remote preflight")
+      command.add_argument("--projection", metavar="FILE",
+                           help="exact adopted-design case-projection bytes; required for remote preflight")
     if name == "acceptance":
       command.add_argument("--profile", choices=("offline",), required=True)
     elif name in ("setup", "validate-config", "full"):
@@ -2904,11 +3102,22 @@ def main(argv: list[str] | None = None) -> int:
       raise Unavailable("promote unavailable in the offline foundation")
     else:
       phase = f"verify {args.scope}" if args.command == "verify" else args.command
+      initial_state = None
       if phase != "preflight":
         authorize(phase, args)
+      if phase == "preflight":
+        # The run manifest is local metadata needed to distinguish local from
+        # remote preflight. For remote profiles, authorize before config/artifact
+        # parsing and before any local-tool or remote adapter is invoked.
+        initial_state = read_run(args.run_id)
+        if initial_state["profile"] in LIVE_PROFILES:
+          authorize("preflight", args)
+          if not getattr(args, "baseline", None) or not getattr(args, "projection", None):
+            raise Rejected("preflight requires --baseline and --projection")
       state, config = checked_run(args)
-      if phase == "preflight" and state["profile"] in LIVE_PROFILES:
-        authorize("preflight", args)
+      if (initial_state is not None
+          and state["profile"] != initial_state["profile"]):
+        raise Rejected("run readback conflict")
       if phase == "build":
         guard_phase(phase, state, config)
         perform_build(state, config)
@@ -2919,7 +3128,7 @@ def main(argv: list[str] | None = None) -> int:
         guard_phase(phase, state, config)
         perform_publish(args, state, config)
       else:
-        attempt_phase(phase, state, config)
+        attempt_phase(phase, state, config, args)
     return 0
   except Rejected as error:
     print(f"error: {error}", file=sys.stderr)

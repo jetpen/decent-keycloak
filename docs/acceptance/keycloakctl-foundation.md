@@ -103,8 +103,13 @@ at setup. Before live preflight, the config must provide the canonical
 Keycloak issuer/App Link origin in `public_origin`, a separate test-RP HTTPS
 origin in `rp_public_origin` with a different DNS hostname, a valid configured
 Tailscale SSH user and exact expected Tailscale DNS name (`target_dns_name`),
-distinct target/proxy Tailscale IPv4 addresses, and `route_attested: true` for
-the operator's route, ACL and forwarded-header review. Both origins use the form
+distinct target/proxy Tailscale IPv4 addresses, and `route_attested: true` as an
+explicit operator acknowledgement. It is not itself an evidence reference or
+proof: the pinned strict baseline separately requires opaque route/ACL evidence
+references and a forwarded-header contract hash. Preflight validates those
+fields' shape and the config-to-baseline binding, but does not fetch or verify
+the referenced material, confirm owner review, or establish its truth. Both
+origins use the form
 `https://<DNS-host>[:port]` (maximum 267 characters: DNS host at most 253
 characters; optional canonical port 1–65535), with no credentials, path, query
 or fragment. The default SSH target name is `ben-x260`; `target_host` can
@@ -168,9 +173,11 @@ the canonical Keycloak issuer/App Link authority
 review before any deployment. `/keycloak` is not a second issuer and remains
 private/unconfigured. The exact realm/path allowlist, forwarded-header
 contract, ACL, and route attestation remain pending; this command does not
-verify that topology. It does not verify proxy Tailscale identity, fixed-port
-availability, reviewed ACL or forwarded-header evidence beyond the operator's
-`route_attested` boolean, public DNS/TLS, the App Links document, or configured
+verify that topology or referenced material. The pinned baseline's route/ACL
+evidence references and forwarded-header contract hash are shape-validated and
+bound to the config, but `route_attested` is only operator acknowledgement, not
+proof of truth or owner review. It does not verify proxy Tailscale identity,
+fixed-port availability, public DNS/TLS, the App Links document, or configured
 origin/proxy-route behavior. Those checks, as well as all deployment and live
 qualification activity, remain out of scope for this bounded local check.
 
