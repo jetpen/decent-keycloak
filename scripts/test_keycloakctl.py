@@ -2199,6 +2199,9 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
+    self.assertIn("already-absent IDs are skipped; their absence alone does not establish that a prior cleanup occurred or who performed it",
+                  migration_map)
+    self.assertNotIn("already-absent IDs are skipped as previously cleaned", migration_map)
     self.assertIn(
         "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "

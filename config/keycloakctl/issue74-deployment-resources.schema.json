@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:decent-keycloak:issue-74:deployment-resources:v1",
   "title": "Issue #74 local deployment resource ownership record",
-  "description": "Offline syntax and internal-consistency data only. A valid record is untrusted input: it is not an owner-authenticated observation, witnessed deployment, proof of ownership, approved operation, readiness result, successful cleanup, or qualification evidence. Resource identifiers are opaque, non-secret references whose exact syntax is component-owned and unverified here; never store credential contents.",
+  "description": "Offline syntax and internal-consistency data only. A valid record is untrusted input and provides no deployment, owner authentication, proof of ownership, actual cleanup, approval, readiness, or qualification evidence. Resource identifiers are opaque, non-secret references whose exact syntax is component-owned and unverified here; never store credential contents.",
   "type": "object",
   "additionalProperties": false,
   "required": ["document_type", "schema_version", "run_id", "intent_sha256", "resources"],
@@ -13,6 +13,7 @@
     "intent_sha256": {"$ref": "#/$defs/sha256"},
     "resources": {
       "type": "array",
+      "minItems": 1,
       "maxItems": 128,
       "items": {"$ref": "#/$defs/resource"}
     }
@@ -24,7 +25,7 @@
       "additionalProperties": false,
       "required": ["kind", "resource_id", "owner_run_id"],
       "properties": {
-        "kind": {"enum": ["container", "realm-data", "temporary-config", "temporary-credential", "proxy-process", "funnel-config"]},
+        "kind": {"enum": ["container", "keycloak-container", "rp-container", "realm-data", "temporary-config", "temporary-credential", "proxy-process", "web-server-process", "funnel-config"]},
         "resource_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^*?\\[\\]{}\\u0000-\\u001f\\u007f]+$"},
         "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
       }
