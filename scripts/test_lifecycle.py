@@ -58,7 +58,8 @@ class LifecycleCliTest(unittest.TestCase):
       self.assertEqual("pass", receipt["steps"]["teardown"]["status"])
 
   def test_local_source_provenance_preserves_git_execution_errors(self):
-    with mock.patch.object(lifecycle, "capture_command", side_effect=FileNotFoundError("git")):
+    with mock.patch("scripts.keycloakctl_source.subprocess.run",
+        side_effect=FileNotFoundError("git")):
       with self.assertRaisesRegex(RuntimeError, "provenance unavailable"):
         lifecycle.local_source_provenance()
 
@@ -263,7 +264,11 @@ class LifecycleCliTest(unittest.TestCase):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("compiled jar" + chr(10))
-      with mock.patch.object(lifecycle, "ROOT", root):
+      config_schema = root / "config/keycloakctl/config.schema.json"
+      config_schema.parent.mkdir(parents=True, exist_ok=True)
+      config_schema.write_bytes((ROOT / "config/keycloakctl/config.schema.json").read_bytes())
+      with mock.patch.object(lifecycle, "ROOT", root), \
+          mock.patch.object(keycloakctl_cli, "ROOT", root):
         before_build = lifecycle.fingerprint_source()
         runtime = lifecycle.fingerprint_source(include_build_artifacts=True)
         issue6 = lifecycle.fingerprint_source(include_build_artifacts=True,

@@ -24,6 +24,7 @@ import threading
 import time
 import zipfile
 from scripts import keycloakctl_local_gates
+from scripts.keycloakctl_source import IMAGE_BUILD_ARTIFACTS_BY_TARGET
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -46,13 +47,7 @@ PLANS = {
 }
 LIVE_PHASES = {"publish", "deploy", "configure", "integration-test", "verify readiness", "verify qualification", "teardown"}
 TEST_STEPS = ("java-tests", "surefire", "python-tests", "python-compile", "image-smoke", "rp-fixture-smoke", "diff-check")
-IMAGE_FINGERPRINT_TARGETS = (
-  "issue6-callback-gate-test-runtime",
-  "issue6-postconsume-test-runtime",
-  "issue7-store-recovery-test-runtime",
-  "issue7-user-readback-test-runtime",
-  "runtime",
-)
+IMAGE_FINGERPRINT_TARGETS = tuple(sorted(IMAGE_BUILD_ARTIFACTS_BY_TARGET))
 PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
@@ -1359,9 +1354,9 @@ def build_image(engine: str, run_id: str, name: str, dockerfile: str, context: s
 
 
 def provider_build_fingerprints() -> tuple[str, dict[str, str]]:
-  try:
-    from scripts.lifecycle import fingerprint_source
+  from scripts.keycloakctl_source import fingerprint_source
 
+  try:
     fingerprints = fingerprint_source(include_build_artifacts=True, image_target="runtime")
   except (OSError, RuntimeError, ValueError):
     raise Rejected("build source inputs unavailable") from None
@@ -1751,7 +1746,7 @@ def perform_test(state: dict, config: dict | None) -> None:
   try:
     smoke = subprocess.run(smoke_command, cwd=ROOT, capture_output=True, text=True,
                            check=False, timeout=120)
-    from scripts.lifecycle import java_21_runtime
+    from scripts.keycloakctl_source import java_21_runtime
   except (OSError, subprocess.TimeoutExpired):
     record_test_failure(state, "image-smoke")
     raise Unavailable("provider image smoke failed") from None
@@ -1953,9 +1948,9 @@ No remote or live operation is authorized by this CLI help.
 
 
 def acceptance_source_provenance() -> dict:
-  """Return shared lifecycle provenance for the current source tree."""
-  from scripts.lifecycle import fingerprint_source, local_source_provenance
-  return {**local_source_provenance(ROOT), **fingerprint_source()}
+  """Return shared keycloakctl provenance for the current source tree."""
+  from scripts.keycloakctl_source import fingerprint_source, local_source_provenance
+  return {**local_source_provenance(ROOT), **fingerprint_source(root=ROOT)}
 
 
 def surefire_report_snapshot() -> dict[Path, tuple[int, int, int]]:
@@ -2165,13 +2160,14 @@ def run_acceptance_command(stage: str, before=None) -> int:
 
 def run_image_fingerprints(target: str, field: str) -> int:
   """Print one validated fingerprint for an image target and its build inputs."""
-  from scripts.lifecycle import IMAGE_BUILD_ARTIFACTS_BY_TARGET, fingerprint_source
+  from scripts.keycloakctl_source import IMAGE_BUILD_ARTIFACTS_BY_TARGET, fingerprint_source
   if target not in IMAGE_BUILD_ARTIFACTS_BY_TARGET:
     raise Rejected("unknown image target")
   if field not in ("image_source_sha256", "image_artifacts_sha256"):
     raise Rejected("unknown image fingerprint field")
   try:
-    fingerprints = fingerprint_source(include_build_artifacts=True, image_target=target)
+    fingerprints = fingerprint_source(include_build_artifacts=True,
+        image_target=target, root=ROOT)
   except (OSError, RuntimeError, ValueError):
     raise Rejected("image fingerprint failed") from None
   value = fingerprints.get(field)
@@ -2219,7 +2215,7 @@ def validate_run_intent_inputs(config: dict, profile: str, *, config_raw: bytes)
 
 def source_cli_helper_sha256(source: dict) -> str:
   """Fingerprint the captured CLI entry point and its lifecycle helpers."""
-  paths = {"keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py"}
+  paths = {"keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py"}
   entries = {entry["path"]: entry for entry in source["files"]
              if type(entry) is dict and entry.get("path") in paths}
   if entries.keys() != paths:
@@ -2703,11 +2699,11 @@ def full_input_snapshot(source_manifest_raw: bytes, run_id: str, selected_paths:
   """Run local phases against a private materialization of the validated inputs."""
   original_root = ROOT
   try:
-    from scripts import lifecycle as lifecycle_module
-    original_lifecycle_root = lifecycle_module.ROOT
+    from scripts import keycloakctl_source as source_module
+    original_source_root = source_module.ROOT
   except ImportError:
-    lifecycle_module = None
-    original_lifecycle_root = None
+    source_module = None
+    original_source_root = None
   try:
     source = parse_json(source_manifest_raw)
     if type(source) is not dict or source.keys() != {"version", "files"} \
@@ -2839,16 +2835,16 @@ def full_input_snapshot(source_manifest_raw: bytes, run_id: str, selected_paths:
       if capture_source_manifest(snapshot, includes=tuple(selected_paths)) != source_manifest_raw:
         raise Rejected("source inputs changed while snapshotting")
       globals()["ROOT"] = snapshot
-      if lifecycle_module is not None:
-        lifecycle_module.ROOT = snapshot
+      if source_module is not None:
+        source_module.ROOT = snapshot
       try:
         yield snapshot
       finally:
         # Preserve generated prerequisites and run evidence even when a stage fails.
         archive_snapshot_build_inputs(snapshot, run_id)
         globals()["ROOT"] = original_root
-        if lifecycle_module is not None:
-          lifecycle_module.ROOT = original_lifecycle_root
+        if source_module is not None:
+          source_module.ROOT = original_source_root
         install_snapshot_run_state(snapshot, run_id)
 
 
@@ -2858,8 +2854,8 @@ def full_input_snapshot(source_manifest_raw: bytes, run_id: str, selected_paths:
     raise
   finally:
     globals()["ROOT"] = original_root
-    if lifecycle_module is not None:
-      lifecycle_module.ROOT = original_lifecycle_root
+    if source_module is not None:
+      source_module.ROOT = original_source_root
 
 
 def load_full_input_artifacts(args, config_raw: bytes) -> tuple[bytes, bytes, bytes]:

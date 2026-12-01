@@ -21,9 +21,10 @@ import uuid
 import xml.etree.ElementTree as ET
 
 try:
-  from scripts import remote_test_host
+  from scripts import remote_test_host, keycloakctl_source
 except ModuleNotFoundError:
   import remote_test_host
+  import keycloakctl_source
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE_TEST_HOST = os.environ.get("REMOTE_TEST_HOST", "ben-x260.tailca8b51.ts.net").strip()
@@ -427,13 +428,7 @@ def check_tool(name: str, command: list[str], expected: str) -> bool:
 
 
 def java_21_runtime(output: str) -> bool:
-  """Accept any Java 21 patch/build from either the JDK or Keycloak smoke output."""
-  for line in output.splitlines():
-    candidate = line.split(":", 1)[1].strip() if line.startswith("JVM:") else line
-    match = re.search(r'(?:version\s+)?"?(\d+)(?:[.+_-]|\s|"|$)', candidate)
-    if match and int(match.group(1)) == 21:
-      return True
-  return False
+  return keycloakctl_source.java_21_runtime(output)
 
 
 def check_java_21() -> bool:
@@ -588,107 +583,30 @@ def digest_file(path: Path) -> str:
   return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-IMAGE_SOURCE_FILES = (
-  "container/Dockerfile",
-  "container/rotation_registry_roundtrip.py",
-  "container/verify_resolver_runtime_inputs.py",
-  "container/patch_resolver_runtime.py",
-  "container/pinned_lookup_outcomes.py",
-  "scripts/test_pinned_dht_peer_outcomes.py",
-  "scripts/test_pinned_registry_lookup_outcomes.py",
-  "scripts/test_pinned_adversarial_identity_peer.py",
-  "scripts/test_rotation_registry_roundtrip.py",
-  "scripts/rotation_registry_roundtrip.py",
-  "scripts/issue5_adversarial_cases.py",
-)
-IMAGE_SOURCE_DIRECTORIES = ("src/main/java", "src/main/resources")
-IMAGE_BUILD_ARTIFACT_FILES = (
-  "target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar",
-  "target/providers/java-json-canonicalization-1.1.jar",
-  "target/providers/core-3.4.0.jar",
-)
-IMAGE_BUILD_ARTIFACTS_BY_TARGET = {
-  "runtime": IMAGE_BUILD_ARTIFACT_FILES,
-  "issue7-user-readback-test-runtime": IMAGE_BUILD_ARTIFACT_FILES + (
-    "target/issue7-user-readback-provider.jar",),
-  "issue7-store-recovery-test-runtime": IMAGE_BUILD_ARTIFACT_FILES + (
-    "target/issue7-fault-provider.jar",),
-  "issue6-postconsume-test-runtime": IMAGE_BUILD_ARTIFACT_FILES + (
-    "target/issue6-postconsume-receipt-failure-provider.jar",),
-  "issue6-callback-gate-test-runtime": IMAGE_BUILD_ARTIFACT_FILES + (
-    "target/issue6-postconsume-callback-gate-failure-provider.jar",),
-}
+IMAGE_SOURCE_FILES = keycloakctl_source.IMAGE_SOURCE_FILES
+IMAGE_SOURCE_DIRECTORIES = keycloakctl_source.IMAGE_SOURCE_DIRECTORIES
+IMAGE_BUILD_ARTIFACT_FILES = keycloakctl_source.IMAGE_BUILD_ARTIFACT_FILES
+IMAGE_BUILD_ARTIFACTS_BY_TARGET = keycloakctl_source.IMAGE_BUILD_ARTIFACTS_BY_TARGET
 
 
 def _digest_named_contents(items: list[tuple[str, bytes]]) -> tuple[str, int]:
-  digest = hashlib.sha256()
-  for relative, payload in sorted(items):
-    relative_bytes = relative.encode("utf-8")
-    digest.update(len(relative_bytes).to_bytes(4, "big"))
-    digest.update(relative_bytes)
-    digest.update(len(payload).to_bytes(8, "big"))
-    digest.update(payload)
-  return digest.hexdigest(), len(items)
+  return keycloakctl_source._digest_named_contents(items)
 
 
 def _digest_named_files(paths: list[Path]) -> tuple[str, int]:
-  return _digest_named_contents([
-      (path.relative_to(ROOT).as_posix(), path.read_bytes()) for path in paths])
+  return keycloakctl_source._digest_named_files(paths, root=ROOT)
 
 
 def fingerprint_image_source_at_revision(source_revision: str) -> dict:
-  """Read image-source inputs from a Git commit, excluding worktree-only changes."""
-  if re.fullmatch(r"[0-9a-f]{40,64}", source_revision) is None:
-    raise ValueError("source revision is invalid")
-  command = ["git", "ls-tree", "-r", "--name-only", "-z", source_revision,
-      "--", *IMAGE_SOURCE_DIRECTORIES]
-  tree = subprocess.run(command, cwd=ROOT, capture_output=True, check=False)
-  if tree.returncode:
-    raise ValueError("source revision is unavailable")
-  source_paths: set[str] = set(IMAGE_SOURCE_FILES)
-  for raw_path in tree.stdout.split(b"\0"):
-    if raw_path:
-      source_paths.add(raw_path.decode("utf-8"))
-  contents = []
-  for relative in sorted(source_paths):
-    result = subprocess.run(["git", "show", f"{source_revision}:{relative}"],
-        cwd=ROOT, capture_output=True, check=False)
-    if result.returncode:
-      raise ValueError("source revision lacks an image source input")
-    contents.append((relative, result.stdout))
-  source_hash, source_count = _digest_named_contents(contents)
-  return {"image_source_sha256": source_hash, "image_source_file_count": source_count}
+  return keycloakctl_source.fingerprint_image_source_at_revision(source_revision, root=ROOT)
 
 
 def fingerprint_source(*, include_build_artifacts: bool = False,
     image_target: str = "runtime") -> dict:
-  """Fingerprint repository inputs and target-specific artifacts used by an image."""
-  source_paths = {ROOT / relative for relative in IMAGE_SOURCE_FILES}
-  for relative in IMAGE_SOURCE_DIRECTORIES:
-    directory = ROOT / relative
-    if directory.is_dir():
-      source_paths.update(path for path in directory.rglob("*") if path.is_file())
-  missing_sources = [path for path in source_paths if not path.is_file()]
-  if missing_sources:
-    raise RuntimeError("unable to fingerprint a required container image source input")
-  source_hash, source_count = _digest_named_files(list(source_paths))
-  fingerprint = {
-    "image_source_sha256": source_hash,
-    "image_source_file_count": source_count,
-  }
-  if include_build_artifacts:
-    artifact_files = IMAGE_BUILD_ARTIFACTS_BY_TARGET.get(image_target)
-    if artifact_files is None:
-      raise ValueError("unknown container image target for artifact fingerprint")
-    artifact_paths = [ROOT / relative for relative in artifact_files]
-    if any(not path.is_file() for path in artifact_paths):
-      raise RuntimeError("unable to fingerprint a required container image artifact")
-    artifact_hash, artifact_count = _digest_named_files(artifact_paths)
-    fingerprint.update({
-      "image_artifacts_sha256": artifact_hash,
-      "image_artifact_file_count": artifact_count,
-    })
-  return fingerprint
+  return keycloakctl_source.fingerprint_source(
+      include_build_artifacts=include_build_artifacts, image_target=image_target, root=ROOT)
+
+
 
 
 def write_receipt(receipt_path: Path, receipt: dict) -> None:
@@ -1117,46 +1035,7 @@ def _run_capture(command: list[str], *, env: dict[str, str] | None = None) -> tu
 
 
 def local_source_provenance(root: Path | None = None) -> dict:
-  """Fingerprint the commit and exact tracked/untracked worktree contents."""
-  root = ROOT if root is None else root
-  try:
-    revision = capture_command(["git", "rev-parse", "--verify", "HEAD"], cwd=root, echo=False)
-    status = capture_command(["git", "status", "--porcelain=v1", "--untracked-files=all",
-                              "--", ".", ":!target/**"], cwd=root, echo=False)
-    # Hash patch bytes, not the caller's preferred diff presentation.
-    tracked_diff = subprocess.run(["git", "diff", "--binary", "--no-color", "--no-ext-diff",
-        "--no-textconv", "--diff-algorithm=myers", "--no-indent-heuristic", "--no-renames",
-        "--unified=3", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
-        "HEAD", "--", ".", ":!target/**"], cwd=root, capture_output=True, check=False)
-    untracked = capture_command(["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=root, echo=False)
-  except OSError as error:
-    raise RuntimeError("local source provenance unavailable") from error
-  value = revision.stdout.strip()
-  if (revision.returncode or status.returncode or tracked_diff.returncode or untracked.returncode
-      or re.fullmatch(r"[0-9a-f]{40,64}", value) is None):
-    raise RuntimeError("local source provenance unavailable")
-  digest = hashlib.sha256()
-  digest.update(b"tracked-diff\0")
-  digest.update(tracked_diff.stdout)
-  untracked_paths = sorted(path for path in untracked.stdout.split("\0")
-      if path and not path.startswith("target/"))
-  for relative in untracked_paths:
-    path = root / relative
-    try:
-      contents = path.read_bytes()
-    except OSError as error:
-      raise RuntimeError("local source provenance unavailable") from error
-    digest.update(len(relative.encode("utf-8")).to_bytes(8, "big"))
-    digest.update(relative.encode("utf-8"))
-    digest.update(len(contents).to_bytes(8, "big"))
-    digest.update(contents)
-  return {
-    "source_revision": value,
-    "worktree_clean": status.stdout == "",
-    "worktree_diff_sha256": digest.hexdigest(),
-    "worktree_untracked_file_count": len(untracked_paths),
-  }
+  return keycloakctl_source.local_source_provenance(ROOT if root is None else root)
 
 
 def run_profile(profile: str, *, pull_base: bool = False, retain_image: bool = False) -> int:

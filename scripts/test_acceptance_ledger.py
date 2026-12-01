@@ -34,7 +34,7 @@ class AcceptanceLedgerTest(unittest.TestCase):
     self.assertIn("decent-ecosystem", readme)
     self.assertIn("not production-ready", readme)
     self.assertIn("./keycloakctl acceptance --profile offline", readme)
-    self.assertIn("Build and retain a local image", readme)
+    self.assertIn("retains its built images", readme)
     self.assertIn("decent.wallet.registry.bootstrap", readme)
     self.assertIn("## Configure a disposable realm", readme)
     self.assertIn("CONTRIBUTING.md", readme)

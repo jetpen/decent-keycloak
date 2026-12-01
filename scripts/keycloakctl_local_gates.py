@@ -1,4 +1,4 @@
-"""Local test gates owned by keycloakctl; lifecycle.py keeps separate callers."""
+"""Local/offline acceptance gates dispatched by keycloakctl."""
 
 from __future__ import annotations
 
