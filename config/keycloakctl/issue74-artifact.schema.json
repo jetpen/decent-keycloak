@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:decent-keycloak:issue-74:adopted-design-artifacts:v1",
   "title": "Issue 74 offline environment-baseline and #66 case projection",
-  "description": "Strict local input schema selected by this Issue #74 candidate for offline validation within the adopted baseline/projection artifact split; field-level owner review remains pending and this does not represent owner ratification, run intent, authorization, readiness, or execution.",
+  "description": "Owner-selected canonical field-level schema for offline #73 baseline/projection validation by #74. It defines input structure only; it does not establish approval of actual artifacts, access restriction, readiness, run intent, authorization, or execution.",
   "oneOf": [
     {
       "$ref": "#/$defs/environmentBaseline"
