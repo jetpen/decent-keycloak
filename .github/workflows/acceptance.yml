@@ -37,6 +37,9 @@ jobs:
       - name: Install pinned OIDC validation dependency
         run: python -m pip install --require-hashes -r requirements/issue8-oidc.lock
 
+      - name: Prime Maven cache for offline acceptance
+        run: mvn --batch-mode --no-transfer-progress package
+
       - name: Run keycloakctl acceptance stages
         id: acceptance
         env:
