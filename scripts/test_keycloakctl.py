@@ -4407,5 +4407,71 @@ class ArtifactValidationCliTest(unittest.TestCase):
     self.assertEqual([], list((self.repo / "target").glob("**/*")) if (self.repo / "target").exists() else [])
 
 
+class Issue73BaselineProjectionDraftSchemaTest(unittest.TestCase):
+  SCHEMA_PATH = ROOT / "config/keycloakctl/issue73-baseline-projection-draft.schema.json"
+  CASE_IDS = ["LOGIN-01", "TLS-01", "TLS-02", *(f"NEG-{index:02d}" for index in range(1, 8))]
+
+  def load_schema(self):
+    self.assertTrue(self.SCHEMA_PATH.is_file(), "owner-review draft schema is missing")
+    return json.loads(self.SCHEMA_PATH.read_text(encoding="utf-8"))
+
+  def test_draft_schema_is_valid_draft_2020_12(self):
+    import jsonschema
+
+    schema = self.load_schema()
+    self.assertEqual("https://json-schema.org/draft/2020-12/schema", schema["$schema"])
+    self.assertIn("DRAFT", schema["description"])
+    self.assertIn("owner review", schema["description"].lower())
+    jsonschema.Draft202012Validator.check_schema(schema)
+
+  def test_proposed_baseline_fields_trace_to_explicit_requirements(self):
+    schema = self.load_schema()
+    baseline = schema["$defs"]["environmentBaseline"]["properties"]
+    projection = schema["$defs"]["caseInventoryProjection"]["properties"]
+    expected = {
+        "baseline_id": "baseline identifier cited by run-intents",
+        "revision": "baseline revision",
+        "runtime_config_sha256": "exact #74 runtime-config hash",
+        "projection_sha256": "exact #66 projection hash",
+        "environment_policy": "environment policy",
+        "readiness": "readiness",
+        "source_runtime_constraints": "source/runtime constraints",
+        "realm_provider": "realm/provider",
+        "test_rp": "test RP source/revision/client",
+        "public_https_app_link_origin": "public HTTPS/App Link origin",
+        "browser_wallet_android": "browser and Wallet artifact/package/signer/Android target/image when available",
+        "proxy_public_origin_tls": "proxy/public-origin/TLS facts",
+        "non_secret_config_manifest_hashes": "non-secret config manifest hashes",
+        "safe_secret_roles_locations": "safe secret location/roles without values",
+        "wallet_rp_readiness_gaps": "explicit Wallet/RP readiness gaps",
+    }
+    self.assertEqual(set(expected), set(baseline))
+    self.assertEqual("integer", baseline["revision"]["type"])
+    self.assertEqual(1, baseline["revision"]["minimum"])
+    self.assertEqual("string", projection["source_snapshot_ref"]["type"])
+    self.assertEqual(1, projection["source_snapshot_ref"]["minLength"])
+    for name, requirement in expected.items():
+      with self.subTest(field=name):
+        self.assertIn("PROPOSED", baseline[name]["description"])
+        self.assertIn(requirement, baseline[name]["description"])
+    self.assertEqual("object", baseline["environment_policy"]["type"])
+    self.assertEqual("array", baseline["wallet_rp_readiness_gaps"]["type"])
+    self.assertNotIn("operator", str(baseline).lower())
+    self.assertNotIn("window", str(baseline).lower())
+
+  def test_projection_maps_only_the_ten_issue_66_ids_in_source_order(self):
+    schema = self.load_schema()
+    projection = schema["$defs"]["caseInventoryProjection"]["properties"]
+    self.assertEqual(
+        {"source_snapshot_ref", "source_snapshot_sha256", "case_ids", "cases"}, set(projection))
+    ids = projection["case_ids"]["prefixItems"]
+    self.assertEqual(self.CASE_IDS, [entry["const"] for entry in ids])
+    cases = schema["$defs"]["caseInventoryProjection"]["properties"]["cases"]
+    self.assertEqual(set(self.CASE_IDS), set(cases["properties"]))
+    self.assertEqual(set(self.CASE_IDS), set(cases["required"]))
+    self.assertFalse(cases["additionalProperties"])
+    self.assertNotIn("SIGNUP", str(schema).upper())
+
+
 if __name__ == "__main__":
   unittest.main()
