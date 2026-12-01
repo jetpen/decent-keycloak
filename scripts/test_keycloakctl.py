@@ -1877,8 +1877,8 @@ class KeycloakctlTest(unittest.TestCase):
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(22, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(22, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(23, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(23, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2199,6 +2199,9 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
+    self.assertIn("already-absent IDs are skipped; their absence alone does not establish that a prior cleanup occurred or who performed it",
+                  migration_map)
+    self.assertNotIn("already-absent IDs are skipped as previously cleaned", migration_map)
     self.assertIn(
         "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
@@ -4081,6 +4084,11 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     run_id = self.setup_run("--config", self.config_file(config))
     state_path = self.run_directory(run_id) / "manifest.json"
     original = state_path.read_bytes()
+    for command in ("deploy", "teardown"):
+      result = self.cli(command, "--run-id", run_id)
+      self.assertEqual((2, "", f"error: {command} requires --allow-live on this invocation\n"),
+                       (result.returncode, result.stdout, result.stderr))
+      self.assertEqual(original, state_path.read_bytes())
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "d" * 64)
     result = self.cli("teardown", "--run-id", run_id, *auth)
     self.assertEqual((2, "", "error: teardown requires exact run-owned deployment readback\n"),
