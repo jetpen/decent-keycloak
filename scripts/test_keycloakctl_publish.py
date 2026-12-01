@@ -57,6 +57,7 @@ class PublishDispatchTest(unittest.TestCase):
     import shutil
     shutil.copy2(ROOT / "keycloakctl", self.root / "keycloakctl")
     shutil.copy2(ROOT / "scripts/keycloakctl_cli.py", self.root / "scripts/keycloakctl_cli.py")
+    shutil.copy2(ROOT / "scripts/keycloakctl_source.py", self.root / "scripts/keycloakctl_source.py")
     shutil.copy2(ROOT / "scripts/lifecycle.py", self.root / "scripts/lifecycle.py")
     (self.root / ".gitignore").write_text("target/\n.keycloakctl/\n")
     import subprocess
@@ -690,9 +691,9 @@ class PublishDispatchTest(unittest.TestCase):
         "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
-    for claim in ("fake-tested", "owner approval", "no live transfer"):
+    for claim in ("fake-tested", "owner approval", "no real transfer"):
       self.assertIn(claim, contributing)
-    self.assertIn("or Registry promotion", contributing)
+    self.assertIn("and Registry promotion remain gated", contributing)
 
   def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):
     calls = []

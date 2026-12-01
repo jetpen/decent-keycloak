@@ -33,20 +33,18 @@ This inventory describes repository-built images used by local lifecycle helpers
 
 `container/Dockerfile` pins upstream UBI and Keycloak bases by digest. They are not this repository's artifacts and are excluded from the local age cleaner; builder caches are also out of scope. For pull requests, `.github/workflows/acceptance.yml` runs keycloakctl's Maven/Surefire, provider service-registration, canonical Python, compilation, whitespace, provider-image build/smoke, and test-only RP fixture image build/smoke stages using the offline profile. It does not publish images, contact a remote target, or grant package-write permissions. The `decent-integration-test` repository documents Identity CLI integration tests rather than consuming this Keycloak image. The PR workflow's image build/smoke does not exercise `keycloakctl full`.
 
-## Legacy local image lifecycle
+## Local image lifecycle
 
-The canonical local lifecycle builds the component-and-role image `localhost/decent-keycloak/wallet-provider`, labels it with the source revision and source/artifact fingerprints, and writes the exact immutable image ID to its sanitized receipt. The lifecycle's run tag is unique; use the receipt's `image.immutable_id` for same-machine consumers rather than resolving a mutable tag later. Podman consumers in this and other checkouts share the same per-user local image store; no local registry or remote push is needed. This helper is separate from `keycloakctl full`.
-
-Build and retain a local image with the canonical lifecycle by using its offline run with `--retain-image`; this is separate from keycloakctl acceptance.
+The supported local acceptance path uses `keycloakctl`; it builds the provider image, records its immutable ID in a sanitized acceptance receipt, and retains images for explicit local cleanup. This does not run live qualification or contact a remote target.
 
 ```bash
-python3.11 scripts/lifecycle.py run offline --retain-image  # legacy helper; not keycloakctl acceptance or full
-# Read image.immutable_id and image.run_owned_tag from target/lifecycle/evidence/<run-id>.json
+./keycloakctl acceptance --profile offline
+# Read image identity from the verified receipt under target/keycloakctl/acceptance/.
 podman run --rm --entrypoint /opt/keycloak/bin/kc.sh \
   "sha256:<immutable-image-id>" --version
 ```
 
-The offline acceptance profile is pull-request-only and does not publish or contact a remote target. PR CI retains local build images; local image cleanup is a separate explicit action. This bounded acceptance is not a qualification or release decision.
+The offline acceptance profile is local-only and does not publish or contact a remote target. Local image cleanup is a separate explicit action. This bounded acceptance is not a qualification or release decision.
 
 Repository-built images carry repository/component/role and source-revision labels. The canonical runtime lifecycle additionally labels its image-source and compiled-artifact fingerprints; its temporary tag includes the `lifecycle-<run-id>`. See [Issue #26 lifecycle evidence](docs/acceptance/issue-26-image-lifecycle.md) for the target inventory and verified provenance details.
 

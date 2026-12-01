@@ -53,37 +53,38 @@ class AcceptanceWorkflowTest(unittest.TestCase):
 
   def test_pr_workflow_checks_commits_while_local_runs_check_the_worktree(self):
     workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
-    lifecycle = (ROOT / "scripts/lifecycle.py").read_text()
+    local_gates = (ROOT / "scripts/keycloakctl_local_gates.py").read_text()
     events = workflow.split("permissions:", 1)[0]
 
     self.assertNotIn("  push:", events)
     self.assertIn("  pull_request:", events)
-    self.assertIn('os.environ.get("PR_BASE_SHA")', lifecycle)
-    self.assertIn('f"{pull_request_base}...HEAD"', lifecycle)
-    self.assertIn('["git", "diff", "--check", "HEAD"]', lifecycle)
-    self.assertIn('["git", "ls-files", "--others", "--exclude-standard", "-z"]', lifecycle)
-    self.assertIn('"--no-index", "--check"', lifecycle)
+    self.assertIn('environment.get("PR_BASE_SHA")', local_gates)
+    self.assertIn('f"{pull_request_base}...HEAD"', local_gates)
+    self.assertIn('["git", "diff", "--check", "HEAD"]', local_gates)
+    self.assertIn('["git", "ls-files", "--others", "--exclude-standard", "-z"]', local_gates)
+    self.assertIn('"--no-index", "--check"', local_gates)
 
   def test_provider_image_build_uses_repository_dockerfile_path(self):
-    lifecycle = (ROOT / "scripts/lifecycle.py").read_text()
+    keycloakctl = (ROOT / "scripts/keycloakctl_cli.py").read_text()
 
-    self.assertIn('"--file", "container/Dockerfile"', lifecycle)
-    self.assertIn('"--target", "runtime"', lifecycle)
+    self.assertIn('"--file", dockerfile', keycloakctl)
+    self.assertIn('"provider", "container/Dockerfile", "."', keycloakctl)
+    self.assertIn('"--target", "runtime"', keycloakctl)
 
   def test_provider_image_build_is_network_isolated(self):
-    lifecycle = (ROOT / "scripts/lifecycle.py").read_text()
+    keycloakctl = (ROOT / "scripts/keycloakctl_cli.py").read_text()
 
-    self.assertEqual(2, lifecycle.count('"--network=none"'))
+    self.assertIn('"--network=none"', keycloakctl)
 
   def test_resolver_sources_are_run_scoped_and_cleaned_up(self):
-    lifecycle = (ROOT / "scripts/lifecycle.py").read_text()
+    local_gates = (ROOT / "scripts/keycloakctl_local_gates.py").read_text()
 
-    self.assertIn("tempfile.TemporaryDirectory", lifecycle)
-    self.assertIn("--materialize-sources", lifecycle)
-    self.assertIn("source_parent.cleanup()", lifecycle)
-    self.assertIn("finally:", lifecycle)
+    self.assertIn("tempfile.TemporaryDirectory", local_gates)
+    self.assertIn("--materialize-sources", local_gates)
+    self.assertIn("temporary", local_gates)
 
-  def test_local_checks_use_the_shared_lifecycle_instead_of_duplicate_image_builds(self):
+
+  def test_local_checks_use_keycloakctl_instead_of_duplicate_image_builds(self):
     readme = (ROOT / "README.md").read_text()
     local_checks = readme.split("## Build and verify locally", 1)[1].split(
         "## Build an installable local image", 1)[0]

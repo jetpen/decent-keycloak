@@ -185,7 +185,7 @@ class FullLocalOnlyTest(unittest.TestCase):
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_bytes(keycloakctl_cli.canonical_json(run_plan))
     (root / "scripts").mkdir(exist_ok=True)
-    for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py"):
+    for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py", "scripts/lifecycle.py"):
       path = root / relative
       if not path.exists():
         path.write_text(f"fixture:{relative}\\n", encoding="utf-8")
@@ -453,7 +453,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           write_exclusive(directory, name, data)
 
         (root / "scripts").mkdir(exist_ok=True)
-        for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py"):
+        for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py", "scripts/lifecycle.py"):
           (root / relative).write_text(f"fixture:{relative}\\n", encoding="utf-8")
         state = keycloakctl_cli.create_run(config, config_raw=config_raw)
         build = {"version": 1, "run_id": state["run_id"], "status": "complete",
@@ -524,7 +524,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                          intent["build_receipt_sha256"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(test)).hexdigest(), intent["test_receipt_sha256"])
         source_files = json.loads(manifest_before)["files"]
-        identity_paths = {"keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py"}
+        identity_paths = {"keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py"}
         identity = {entry["path"]: entry for entry in source_files if entry["path"] in identity_paths}
         self.assertEqual(identity_paths, set(identity))
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(identity)).hexdigest(), intent["cli_helper_sha256"])
@@ -1487,14 +1487,15 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual("verified", receipt["status"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(build)).hexdigest(), receipt["build_sha256"])
         self.assertEqual(test["test_source_sha256"], receipt["test_source_sha256"])
-        self.assertEqual(12, receipt["source_manifest_count"])
+        self.assertEqual(13, receipt["source_manifest_count"])
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           source_raw = keycloakctl_cli.read_regular("source-manifest.json", dir_fd=run_directory)
           source = keycloakctl_cli.parse_json(source_raw)
         self.assertEqual(receipt["source_manifest_sha256"], sha256(source_raw).hexdigest())
         files = {entry["path"]: entry for entry in source["files"]}
         self.assertEqual({".gitignore", "tracked-source.txt", "untracked-build-input.bin", "config.json",
-                          "keycloakctl", "scripts/keycloakctl_cli.py", "scripts/lifecycle.py",
+                          "keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py",
+                          "scripts/lifecycle.py",
                           "config/keycloakctl/config.schema.json",
                           "config/keycloakctl/issue74-artifact.schema.json",
                           "config/keycloakctl/issue74-run-intent.schema.json",
@@ -1739,6 +1740,12 @@ class KeycloakctlTest(unittest.TestCase):
         "if __name__ == '__main__':",
         f"  Path({str(marker)!r}).write_text(' '.join(__import__('sys').argv[1:]))",
         "  raise SystemExit(0)",
+        "")), encoding="utf-8")
+    (self.repo / "scripts/keycloakctl_source.py").write_text("\n".join((
+        "IMAGE_BUILD_ARTIFACTS_BY_TARGET = {'runtime': ('artifact.jar',)}",
+        "def fingerprint_source(**kwargs): return {'image_source_sha256': '0' * 64}",
+        "def local_source_provenance(root=None): return {'source_revision': '0' * 40, 'worktree_clean': True, 'worktree_diff_sha256': '0' * 64, 'worktree_untracked_file_count': 0}",
+        "def java_21_runtime(output): return True",
         "")), encoding="utf-8")
     self.install_fixture_test()
     self.write_java_acceptance_artifacts(self.repo)
@@ -2125,7 +2132,7 @@ with patch.object(cli, 'ROOT', root), \
     unpin_image.assert_called_once_with("docker", "sha256:" + "1" * 64, "integration-test")
     extend_image.assert_called_once_with("docker", "sha256:" + "1" * 64, 14)
 
-  def test_image_fingerprints_is_available_on_public_cli(self):
+  def test_image_fingerprints_is_available_on_public_cli_without_legacy_lifecycle(self):
     self.assertEqual(tuple(sorted(lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET)),
                      keycloakctl_cli.IMAGE_FINGERPRINT_TARGETS)
     fingerprints = {"image_source_sha256": "a" * 64,
@@ -2134,15 +2141,24 @@ with patch.object(cli, 'ROOT', root), \
         ("image_source_sha256", fingerprints["image_source_sha256"]),
         ("image_artifacts_sha256", fingerprints["image_artifacts_sha256"])):
       output = io.StringIO()
-      with (patch.object(lifecycle, "fingerprint_source", return_value=fingerprints) as fingerprint,
+      with (patch.dict("sys.modules", {"scripts.lifecycle": None}),
+            patch("scripts.keycloakctl_source.fingerprint_source", return_value=fingerprints) as fingerprint,
             redirect_stdout(output)):
         result = keycloakctl_cli.main([
             "image-fingerprints", "--target", "runtime", "--field", field])
       self.assertEqual(0, result)
       self.assertEqual(expected + "\n", output.getvalue())
       fingerprint.assert_called_once_with(include_build_artifacts=True,
-                                          image_target="runtime")
+          image_target="runtime", root=ROOT)
       fingerprint.reset_mock()
+
+  def test_acceptance_source_provenance_is_owned_without_legacy_lifecycle(self):
+    source = {"source_revision": "1" * 40, "tree_sha256": "2" * 64}
+    fingerprints = {"image_source_sha256": "3" * 64}
+    with (patch.dict("sys.modules", {"scripts.lifecycle": None}),
+          patch("scripts.keycloakctl_source.local_source_provenance", return_value=source),
+          patch("scripts.keycloakctl_source.fingerprint_source", return_value=fingerprints)):
+      self.assertEqual({**source, **fingerprints}, keycloakctl_cli.acceptance_source_provenance())
 
   def test_issue73_historical_proposal_does_not_misstate_current_issue_text(self):
     proposal = (ROOT / "docs/acceptance/issue-73-environment-baseline-proposal.md").read_text(
@@ -4160,6 +4176,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
     (self.repo / "config/keycloakctl").mkdir(parents=True)
     shutil.copy2(ROOT / "keycloakctl", self.repo / "keycloakctl")
     shutil.copy2(ROOT / "scripts/keycloakctl_cli.py", self.repo / "scripts/keycloakctl_cli.py")
+    shutil.copy2(ROOT / "scripts/keycloakctl_source.py", self.repo / "scripts/keycloakctl_source.py")
     shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.repo / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "config/keycloakctl/issue74-artifact.schema.json",
                  self.repo / "config/keycloakctl/issue74-artifact.schema.json")
