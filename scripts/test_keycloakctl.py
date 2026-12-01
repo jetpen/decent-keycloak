@@ -2243,7 +2243,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
     self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
-    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. The #73 proposal-only environment/projection schema remains unchanged. | Partial (bounded validation/binding subclaims only) |",
+    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
@@ -4253,6 +4253,21 @@ class ArtifactValidationCliTest(unittest.TestCase):
     result = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""), (result.returncode, result.stdout, result.stderr))
 
+  def test_public_validate_artifacts_is_bound_to_the_shared_canonical_schema_path(self):
+    schema_path = self.repo / "config/keycloakctl/issue74-artifact.schema.json"
+    original_schema = schema_path.read_bytes()
+    valid = self.validate()
+    self.assertEqual((0, "artifacts valid\n", ""),
+                     (valid.returncode, valid.stdout, valid.stderr))
+
+    changed_schema = json.loads(original_schema)
+    changed_schema["allOf"] = [{"required": ["owner_selected_schema_probe"]}]
+    schema_path.write_bytes(json.dumps(changed_schema).encode("utf-8"))
+    rejected = self.validate()
+    self.assertEqual(2, rejected.returncode)
+    self.assertEqual("", rejected.stdout)
+    self.assertEqual("error: invalid artifacts or bindings\n", rejected.stderr)
+
   def test_projection_must_use_exact_canonical_utf8_bytes(self):
     projection = json.loads(self.projection_bytes())
     projection["cases"]["LOGIN-01"]["expected_observations"] = ["café observation"]
@@ -4407,70 +4422,39 @@ class ArtifactValidationCliTest(unittest.TestCase):
     self.assertEqual([], list((self.repo / "target").glob("**/*")) if (self.repo / "target").exists() else [])
 
 
-class Issue73BaselineProjectionDraftSchemaTest(unittest.TestCase):
-  SCHEMA_PATH = ROOT / "config/keycloakctl/issue73-baseline-projection-draft.schema.json"
-  CASE_IDS = ["LOGIN-01", "TLS-01", "TLS-02", *(f"NEG-{index:02d}" for index in range(1, 8))]
+class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
+  def test_issue_73_and_74_docs_share_the_owner_selected_canonical_schema(self):
+    issue73_path = ROOT / "docs/acceptance/issue-73-environment-baseline-proposal.md"
+    issue74_path = ROOT / "docs/acceptance/issue-74-offline-migration-map.md"
+    status_path = ROOT / "docs/acceptance/issue-73-field-contract-status.md"
+    issue73 = issue73_path.read_text(encoding="utf-8")
+    issue74 = issue74_path.read_text(encoding="utf-8")
+    self.assertTrue(status_path.is_file(), "field-contract status note is missing")
+    status = status_path.read_text(encoding="utf-8")
 
-  def load_schema(self):
-    self.assertTrue(self.SCHEMA_PATH.is_file(), "owner-review draft schema is missing")
-    return json.loads(self.SCHEMA_PATH.read_text(encoding="utf-8"))
-
-  def test_draft_schema_is_valid_draft_2020_12(self):
-    import jsonschema
-
-    schema = self.load_schema()
-    self.assertEqual("https://json-schema.org/draft/2020-12/schema", schema["$schema"])
-    self.assertIn("DRAFT", schema["description"])
-    self.assertIn("owner review", schema["description"].lower())
-    jsonschema.Draft202012Validator.check_schema(schema)
-
-  def test_proposed_baseline_fields_trace_to_explicit_requirements(self):
-    schema = self.load_schema()
-    baseline = schema["$defs"]["environmentBaseline"]["properties"]
-    projection = schema["$defs"]["caseInventoryProjection"]["properties"]
-    expected = {
-        "baseline_id": "baseline identifier cited by run-intents",
-        "revision": "baseline revision",
-        "runtime_config_sha256": "exact #74 runtime-config hash",
-        "projection_sha256": "exact #66 projection hash",
-        "environment_policy": "environment policy",
-        "readiness": "readiness",
-        "source_runtime_constraints": "source/runtime constraints",
-        "realm_provider": "realm/provider",
-        "test_rp": "test RP source/revision/client",
-        "public_https_app_link_origin": "public HTTPS/App Link origin",
-        "browser_wallet_android": "browser and Wallet artifact/package/signer/Android target/image when available",
-        "proxy_public_origin_tls": "proxy/public-origin/TLS facts",
-        "non_secret_config_manifest_hashes": "non-secret config manifest hashes",
-        "safe_secret_roles_locations": "safe secret location/roles without values",
-        "wallet_rp_readiness_gaps": "explicit Wallet/RP readiness gaps",
-    }
-    self.assertEqual(set(expected), set(baseline))
-    self.assertEqual("integer", baseline["revision"]["type"])
-    self.assertEqual(1, baseline["revision"]["minimum"])
-    self.assertEqual("string", projection["source_snapshot_ref"]["type"])
-    self.assertEqual(1, projection["source_snapshot_ref"]["minLength"])
-    for name, requirement in expected.items():
-      with self.subTest(field=name):
-        self.assertIn("PROPOSED", baseline[name]["description"])
-        self.assertIn(requirement, baseline[name]["description"])
-    self.assertEqual("object", baseline["environment_policy"]["type"])
-    self.assertEqual("array", baseline["wallet_rp_readiness_gaps"]["type"])
-    self.assertNotIn("operator", str(baseline).lower())
-    self.assertNotIn("window", str(baseline).lower())
-
-  def test_projection_maps_only_the_ten_issue_66_ids_in_source_order(self):
-    schema = self.load_schema()
-    projection = schema["$defs"]["caseInventoryProjection"]["properties"]
-    self.assertEqual(
-        {"source_snapshot_ref", "source_snapshot_sha256", "case_ids", "cases"}, set(projection))
-    ids = projection["case_ids"]["prefixItems"]
-    self.assertEqual(self.CASE_IDS, [entry["const"] for entry in ids])
-    cases = schema["$defs"]["caseInventoryProjection"]["properties"]["cases"]
-    self.assertEqual(set(self.CASE_IDS), set(cases["properties"]))
-    self.assertEqual(set(self.CASE_IDS), set(cases["required"]))
-    self.assertFalse(cases["additionalProperties"])
-    self.assertNotIn("SIGNUP", str(schema).upper())
+    canonical = "config/keycloakctl/issue74-artifact.schema.json"
+    for document in (issue73, issue74, status):
+      with self.subTest(document=document[:60]):
+        self.assertIn(canonical, document)
+    self.assertFalse((ROOT / "config/keycloakctl/issue73-baseline-projection-draft.schema.json").exists())
+    schema = json.loads((ROOT / canonical).read_text(encoding="utf-8"))
+    self.assertIn("owner-selected canonical field-level schema", schema["description"].lower())
+    self.assertNotIn("field-level schema review remains pending", issue73.lower())
+    self.assertNotIn("field-level schema review remains pending", issue74.lower())
+    self.assertIn("owner-selected field schema", status.lower())
+    for unresolved in ("actual restricted", "case-definition", "readback", "readiness", "authorization"):
+      with self.subTest(unresolved=unresolved):
+        self.assertIn(unresolved, status.lower())
+    self.assertIn("| 1 |", status)
+    self.assertIn("not evidenced fully", status.lower())
+    self.assertIn("| 2 |", status)
+    self.assertIn("partial: field-contract identity selected only", status.lower())
+    self.assertIn("does not claim criterion 2 complete", status.lower())
+    self.assertIn("| 3 |", status)
+    self.assertIn("not run; gated", status.lower())
+    self.assertIn("one-off operation window has expired", status.lower())
+    self.assertIn("| 4 |", status)
+    self.assertIn("no live #66 case or secrets published", status.lower())
 
 
 if __name__ == "__main__":

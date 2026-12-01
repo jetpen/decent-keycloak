@@ -33,6 +33,7 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     run_commands = [line.strip()[5:] for line in lines if line.strip().startswith("run:")]
     self.assertEqual([
         "python -m pip install --require-hashes -r requirements/issue8-oidc.lock",
+        "mvn --batch-mode --no-transfer-progress package",
         "./keycloakctl acceptance --profile offline",
         "|",
     ], run_commands)
