@@ -21,7 +21,7 @@ class ObservationRejected(ValueError):
   """Fixed, value-free failure at the observer-record boundary."""
 
 
-def _pairs(pairs):
+def _unique_object_from_pairs(pairs):
   result = {}
   for key, value in pairs:
     if key in result:
@@ -30,8 +30,8 @@ def _pairs(pairs):
   return result
 
 
-def _parse(raw: bytes):
-  return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs,
+def _parse_strict_json(raw: bytes):
+  return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object_from_pairs,
                     parse_constant=lambda _v: (_ for _ in ()).throw(ValueError()),
                     parse_float=lambda _v: (_ for _ in ()).throw(ValueError()))
 
@@ -47,7 +47,7 @@ def _format_checker(jsonschema, keycloakctl_cli):
 def _intent_binding(run_id: str, intent_raw: bytes) -> tuple[dict, str]:
   if type(run_id) is not str or RUN_RE.fullmatch(run_id) is None or type(intent_raw) is not bytes or len(intent_raw) > MAX_BYTES:
     raise ValueError
-  intent = _parse(intent_raw)
+  intent = _parse_strict_json(intent_raw)
   if type(intent) is not dict or intent.get("run_id") != run_id:
     raise ValueError
   import jsonschema
@@ -61,7 +61,7 @@ def _intent_binding(run_id: str, intent_raw: bytes) -> tuple[dict, str]:
 
 
 def _schema():
-  return _parse(SCHEMA_PATH.read_bytes())
+  return _parse_strict_json(SCHEMA_PATH.read_bytes())
 
 
 def validate_observation(facts: object, run_id: str, intent_raw: bytes) -> dict:
@@ -168,7 +168,7 @@ def persist_observation(facts: object, run_id: str, intent_raw: bytes, *, root: 
     owned = False
     os.fsync(directory)
     readback = _read_at(directory, FILENAME)
-    parsed = _parse(readback)
+    parsed = _parse_strict_json(readback)
     validate_observation(parsed, run_id, intent_raw)
     if readback != raw:
       raise ValueError
@@ -187,13 +187,15 @@ def persist_observation(facts: object, run_id: str, intent_raw: bytes, *, root: 
 
 def read_observation(run_id: str, intent_raw: bytes, *, root: Path = ROOT) -> dict:
   try:
+    # Reject invalid run/intent before opening run-state paths; validation repeats
+    # binding checks against the persisted record after it is read.
     _intent_binding(run_id, intent_raw)
     directory = _run_directory(run_id, root)
     try:
       raw = _read_at(directory, FILENAME)
     finally:
       os.close(directory)
-    record = _parse(raw)
+    record = _parse_strict_json(raw)
     validate_observation(record, run_id, intent_raw)
     return record
   except Exception:
