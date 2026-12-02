@@ -46,6 +46,7 @@ PYTHON_TESTS = (
   "scripts.test_acceptance_workflow",
   "scripts.test_keycloakctl",
   "scripts.test_issue74_deployment_record",
+  "scripts.test_issue74_observed_deployment",
   "scripts.test_keycloakctl_publish",
   "scripts.test_keycloakctl_evidence",
   "scripts.test_oidc_rp_fixture",
