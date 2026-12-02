@@ -1917,8 +1917,8 @@ class KeycloakctlTest(unittest.TestCase):
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(23, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(23, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(24, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(24, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2248,9 +2248,9 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
-    self.assertIn("already-absent IDs are skipped; their absence alone does not establish that a prior cleanup occurred or who performed it",
-                  migration_map)
-    self.assertNotIn("already-absent IDs are skipped as previously cleaned", migration_map)
+    self.assertIn("This bounded increment adds a distinct strict v1 `keycloakctl-observed-deployment` artifact", migration_map)
+    self.assertIn("Existing #91 local-only records remain unchanged and are not reinterpreted as observed evidence.", migration_map)
+    self.assertIn("Public deploy and teardown remain unavailable; all live removal/readback gates remain open.", migration_map)
     self.assertIn(
         "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "

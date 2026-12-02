@@ -170,15 +170,17 @@ class OwnershipRecordTest(unittest.TestCase):
 
   def test_acceptance_inventories_and_map_include_offline_scope(self):
     module = "scripts.test_issue74_deployment_record"
-    self.assertIn(module, keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_issue74_observed_deployment", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertEqual(keycloakctl_local_gates.PYTHON_TESTS, lifecycle.PYTHON_TESTS)
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
     criteria = [line for line in migration_map.splitlines() if line.startswith(tuple(f"| {number}." for number in range(1, 11)))]
     self.assertEqual(10, len(criteria))
     criterion_nine = next(line for line in criteria if line.startswith("| 9."))
-    self.assertIn("fake-adapter", criterion_nine)
-    self.assertIn("public deploy and teardown remain unavailable", criterion_nine)
-    self.assertIn("no witnessed deployment", criterion_nine)
+    self.assertIn("observed-record producer", criterion_nine)
+    self.assertIn("Public deploy and teardown remain unavailable", criterion_nine)
+    self.assertIn("does not run a deployment", criterion_nine)
+    self.assertIn("\n| 7. Separately authorized readiness run | None; no readiness or authorization claim. | Open |", migration_map)
+    self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)
 
 
 if __name__ == "__main__":

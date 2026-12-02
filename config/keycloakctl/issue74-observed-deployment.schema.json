@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:decent-keycloak:issue-74:observed-deployment:v1",
+  "title": "Issue #74 observed deployment record",
+  "description": "Strict non-secret artifact of independently supplied observer facts. This record is not authenticated owner approval, readiness, qualification, or authorization to deploy or teardown.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["document_type", "schema_version", "run_id", "intent_sha256", "target", "provider_image_id", "rp_fixture_image_id", "containers"],
+  "properties": {
+    "document_type": {"const": "keycloakctl-observed-deployment"},
+    "schema_version": {"const": 1},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "intent_sha256": {"$ref": "#/$defs/sha256"},
+    "target": {"$ref": "#/$defs/target"},
+    "provider_image_id": {"$ref": "#/$defs/image_id"},
+    "rp_fixture_image_id": {"$ref": "#/$defs/image_id"},
+    "containers": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/container"}}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "image_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["tailscale_node_id", "dns_name", "os_account"],
+      "properties": {
+        "tailscale_node_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "dns_name": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"},
+        "os_account": {"type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,31}$"},
+        "ip_address": {"oneOf": [{"type": "string", "format": "ipv4"}, {"type": "string", "format": "ipv6"}]}
+      }
+    },
+    "container": {
+      "type": "object", "additionalProperties": false,
+      "required": ["container_id", "role", "owner_run_id", "image_id", "target"],
+      "properties": {
+        "container_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"},
+        "role": {"enum": ["provider", "rp-fixture"]},
+        "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "image_id": {"$ref": "#/$defs/image_id"},
+        "target": {"$ref": "#/$defs/target"}
+      }
+    }
+  }
+}
