@@ -175,6 +175,9 @@ def validate_config(value, profile: str | None) -> None:
     elif (type(entry) is not str or len(entry) > rule.get("maxLength", 253)
           or re.fullmatch(rule["pattern"], entry) is None):
       raise ValueError
+  if ("public_origin" in remote and "rp_public_origin" in remote
+      and remote["public_origin"] != remote["rp_public_origin"]):
+    raise ValueError
 
 
 def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
@@ -206,22 +209,25 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
     canonical_projection = json.dumps(
         projection, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         allow_nan=False).encode("utf-8")
-    route = baseline["route"]
-    route_hosts = (urlsplit(route["public_origin"]).hostname,
-                   urlsplit(route["rp_public_origin"]).hostname)
     if (projection_raw != canonical_projection
-        or route_hosts[0] == route_hosts[1]
         or sha256(config_raw).hexdigest() != baseline["runtime_config"]["sha256"]
         or sha256(projection_raw).hexdigest() != baseline["case_inventory"]["sha256"]
         or baseline["case_inventory"]["case_ids"] != case_ids
         or projection["case_ids"] != case_ids
         or set(projection["cases"]) != set(case_ids)):
       raise ValueError
+    remote = config.get("remote", {})
+    route = baseline["route"]
+    # Only the baseline's public_origin grammar permits a single trailing slash.
+    # Ignore it for comparison, never for hashing; keep the exact host and port.
+    origin = route["public_origin"].removesuffix("/")
+    if (route["rp_public_origin"] != origin
+        or any(remote[field] != origin for field in ("public_origin", "rp_public_origin") if field in remote)):
+      raise ValueError
     # Bounded offline target binding: remote DNS name -> baseline dns_name,
     # SSH user -> os_account, and target IP -> ip_address when the baseline has
     # one. target_host is an SSH alias, not a DNS/IP synonym; proxy_ip is a
     # separate hop. Neither is inferred from baseline target data.
-    remote = config.get("remote")
     target = baseline["target"]
     if (type(remote) is dict
         and (("target_dns_name" in remote
@@ -870,13 +876,9 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
     remote = (config or {}).get("remote", {})
     required = {"target_user", "target_dns_name", "target_ip", "proxy_ip",
                 "public_origin", "rp_public_origin"}
-    issuer_host = urlsplit(remote.get("public_origin", "")).hostname
-    rp_host = urlsplit(remote.get("rp_public_origin", "")).hostname
     if (not required <= remote.keys() or remote.get("route_attested") is not True
         or remote["target_ip"] == remote["proxy_ip"]
-        or remote["public_origin"].endswith(".invalid")
-        or remote["rp_public_origin"].endswith(".invalid")
-        or issuer_host == rp_host):
+        or urlsplit(remote["public_origin"]).hostname.endswith(".invalid")):
       raise Rejected("preflight requires matching operator inputs and route-attestation acknowledgement")
 
 
@@ -905,28 +907,21 @@ def preflight_artifact_bytes(args, config: dict) -> tuple[bytes, bytes]:
   projection_path = getattr(args, "projection", None)
   if not baseline_path or not projection_path:
     raise Rejected("preflight requires --baseline and --projection")
-  origin_mismatch = False
   try:
     baseline_raw = read_bounded_regular(baseline_path, 65536)
     projection_raw = read_bounded_regular(projection_path, 65536)
     config_raw = canonical_json(config) if getattr(args, "config_raw", None) is None else args.config_raw
-    # Validate all artifact shapes before reading fields; malformed input must
-    # remain a bounded rejection rather than an uncaught attribute error.
+    # The same validator used by full binds both route fields and exact config
+    # bytes before preflight checks the required target IP or invokes probes.
     validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
     baseline = parse_json(baseline_raw)
     remote = config.get("remote", {})
-    route = baseline["route"]
     target = baseline["target"]
-    origin_mismatch = (type(remote) is not dict
-        or remote.get("public_origin") != route["public_origin"].rstrip("/")
-        or remote.get("rp_public_origin") != route["rp_public_origin"].rstrip("/"))
     if (remote.get("target_dns_name") != target["dns_name"]
         or remote.get("target_user") != target["os_account"]
         or type(target.get("ip_address")) is not str
         or remote.get("target_ip") != target["ip_address"]):
       raise Rejected("preflight target does not match pinned baseline")
-    if origin_mismatch:
-      raise Rejected("preflight origin does not match pinned baseline")
     return baseline_raw, projection_raw
   except Rejected:
     raise
@@ -935,7 +930,7 @@ def preflight_artifact_bytes(args, config: dict) -> tuple[bytes, bytes]:
 
 
 def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
-  """Read-only remote target and public route checks using pinned artifacts."""
+  """Read-only target identity and rootless-engine checks using pinned inputs."""
   remote = (config or {}).get("remote", {})
   try:
     expected_node_id = parse_json(baseline_raw)["target"]["tailscale_node_id"]

@@ -98,24 +98,21 @@ floating-point spellings, non-finite numbers, non-UTF-8 input and files over 8 K
 Do not pass secrets in config or argv. Raw configuration values, authorization
 flags, and paths are not written to the manifest or echoed in refusals.
 
-Only remote profiles accept `remote`. Its non-secret inputs can be incomplete
-at setup. Before live preflight, the config must provide the canonical
-Keycloak issuer/App Link origin in `public_origin`, a separate test-RP HTTPS
-origin in `rp_public_origin` with a different DNS hostname, a valid configured
-Tailscale SSH user and exact expected Tailscale DNS name (`target_dns_name`),
-distinct target/proxy Tailscale IPv4 addresses, and `route_attested: true` as an
-explicit operator acknowledgement. It is not itself an evidence reference or
-proof: the pinned strict baseline separately requires opaque route/ACL evidence
-references and a forwarded-header contract hash. Preflight validates those
-fields' shape and the config-to-baseline binding, but does not fetch or verify
-the referenced material, confirm owner review, or establish its truth. Both
-origins use the form
-`https://<DNS-host>[:port]` (maximum 267 characters: DNS host at most 253
-characters; optional canonical port 1–65535), with no credentials, path, query
-or fragment. The default SSH target name is `ben-x260`; `target_host` can
-override it. Set `target_dns_name` to the exact expected Tailscale
-`Self.DNSName` (without a trailing dot); this is checked separately from the
-SSH target alias. The `.invalid` examples are intentionally non-runnable.
+Only `readiness` and `qualification` accept `remote`; inputs may be incomplete
+at setup. When both `public_origin` and `rp_public_origin` are supplied, the CLI
+requires the same bare `https://<DNS-host>[:port]` in both fields. If a port is
+written (1–65535), use the same explicit port everywhere; omitting it is not
+equivalent to spelling `:443` in this declaration. Userinfo, paths, queries,
+and fragments are not accepted. In the [canonical #73/#74 baseline schema](../../config/keycloakctl/issue74-artifact.schema.json),
+the CLI ignores one optional legacy trailing slash in `route.public_origin`
+for comparison only. `route.rp_public_origin` and both runtime fields must
+be bare. `validate-artifacts`, `full`, and preflight share the baseline/config
+binding check: both baseline fields and any supplied runtime route origins
+must match, in addition to the exact-byte SHA-256 bindings. The standalone
+schemas validate the fields' individual syntax; the CLI enforces equality.
+Neither comparison nor validation rewrites inputs or prior records. A changed
+bound config requires a new reviewed baseline revision, and changed bound
+config or source requires a new run-intent and separate current approval.
 
 Read-only `preflight` is repeatable for local and live profiles. For local
 `dev`/`ci` runs, it requires Python 3.11.13, Java 21, Maven, and Git, then validates
@@ -128,6 +125,63 @@ Docker also requires Buildx, and Podman must report `Host.Security.Rootless`
 exactly `true`. Probe output is
 not printed, no images are built/pulled/run/removed, no Tailscale command is
 invoked, and no run state is written. Success prints only `preflight passed`.
+
+## Single public HTTPS/App Link origin (Issue #74 input contract)
+
+For either live profile, preflight requires both runtime origin fields, a baseline
+and projection, a valid configured Tailscale SSH user, the exact expected
+Tailscale `Self.DNSName` (`target_dns_name`, no trailing dot), distinct target
+and proxy Tailscale IPv4 addresses, and `route_attested: true`. `target_host`
+is an SSH alias (default `ben-x260`), not the expected node identity. The
+`.invalid` examples are intentionally non-runnable, even with an explicit port.
+The acknowledgement is not evidence or proof. The baseline separately requires
+opaque route/ACL evidence references and a forwarded-header contract hash.
+The CLI validates these inputs but does not verify their truth or owner review.
+
+The operator supplies DNS/TLS for the public HTTPS origin and preconfigures a
+proxy that routes privately over the tailnet to `ben-x260` by default. The fixed
+backend listeners are `TAILSCALE_IP:18080` (Keycloak) and `TAILSCALE_IP:18081` (RP),
+with one active run at a time. Host firewall/proxy ACLs must allow only the
+attested proxy tailnet source to reach those listeners. The operator signs off
+on the route, ACLs, and forwarded-header contract in the reviewed non-secret
+manifest. These are operator-managed requirements, not facts verified by the
+current CLI; it does not inspect or change proxy internals.
+
+For a declared `ORIGIN`, the intended route contract is:
+
+- Keycloak's public context is `/keycloak`. The disposable realm issuer is
+  `ORIGIN/keycloak/realms/<realm>`, with OIDC discovery at
+  `ORIGIN/keycloak/realms/<realm>/.well-known/openid-configuration`.
+  The required realm frontend/OIDC endpoints and static assets under
+  `/keycloak/resources/` use the same origin and Keycloak context.
+- The test RP is under `/rp`, with the exact registered callback
+  `ORIGIN/rp/callback`.
+- Wallet association is at `ORIGIN/.well-known/assetlinks.json` at the origin
+  root, not under `/keycloak` or `/rp`. The live contract requires serving it
+  without a redirect and matching the approved Wallet package and signer.
+
+The pinned [Keycloak 26.8.0 reverse-proxy guide](https://github.com/keycloak/keycloak/blob/26.8.0/docs/guides/server/reverseproxy.adoc#L280-L362)
+documents prefixing the frontend paths and matching the public context with
+`http-relative-path` or equivalent hostname/proxy context configuration. Its
+RFC 8414 note about mapping an unprefixed metadata path is not a blanket
+`/.well-known/` route for this topology. This slice adds no proxy allowlist or
+public probes. Keep `/keycloak/admin/`, `/keycloak/realms/master/`, admin UI/API,
+and management listeners (including health/metrics) private; do not expose a
+catch-all `/keycloak` backend or broaden routes to get a check to pass.
+
+Before loading live-profile preflight config or invoking any probe, the CLI
+requires `--allow-live` and the approval reference/hash on that invocation. The
+operator must separately verify active owner approval for those exact inputs
+and scope. After local artifact checks, the current adapter checks local
+`tailscale version` and `podman --version`, and uses read-only `tailscale ssh`
+for `tailscale status --json` and `podman info --format json`. It binds the
+observed node ID, DNS name, and IP to the checked target and requires rootless
+Podman. Success is labelled **partial** and never advances phase state. These
+checks were exercised with fakes only. Criterion 6 still lacks observation of
+the operator-configured proxy and ACLs/forwarded headers, proxy Tailscale
+identity, fixed tailnet listener availability,
+public DNS/TLS and effective routing, public admin/management denial, and the
+actual App Links response. Neither readiness nor any #66 case is evidenced.
 
 ## Current local-only `full` behavior
 
@@ -148,38 +202,11 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A bounded `publish` command now transfers exact pinned image IDs and writes/readbacks atomic write-once target manifests; this is fake-tested only, not a live transfer. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred.
 
-For live readiness/qualification profiles preflight retains the existing local
-`tailscale version` and `podman --version` checks, then uses `tailscale ssh` with the configured target user and host.
-Tailscale SSH validates the destination host key against the node key advertised
-by Tailscale. The preflight checks exact normalized equality with the configured
-Tailscale DNS name and exact configured Tailscale IPv4 address, then requires
-`podman info --format json` to
-report `Host.Security.Rootless` exactly `true`. It refuses on missing tools,
-Tailscale SSH refusal, identity mismatch, failed/malformed Podman readback, or
-rootful Podman. This probe has no
-`--allow-live` gate and does not change the run manifest; it can be repeated.
-The read-only remote commands are limited to `tailscale status --json` and
-`podman info --format json`; remote commands are constants, while the target
-user/host are validated config fields.
-
-This implements only the bounded local-toolchain/engine subclaim plus the
-existing live target-identity/rootless-container subclaims of criterion 6;
-criterion 6 remains partial. The local `dev`/`ci` check does not verify target
-identity or the planned topology. The current diagnostic route proposal uses
-the canonical Keycloak issuer/App Link authority
-`https://benx1.tailca8b51.ts.net/realms/<realm>`, a separately served
-`/.well-known/assetlinks.json` on `benx1`, and the RP fixture at a distinct
-`https://ben-x260.tailca8b51.ts.net/rp` authority. This proposal is pending owner
-review before any deployment. `/keycloak` is not a second issuer and remains
-private/unconfigured. The exact realm/path allowlist, forwarded-header
-contract, ACL, and route attestation remain pending; this command does not
-verify that topology or referenced material. The pinned baseline's route/ACL
-evidence references and forwarded-header contract hash are shape-validated and
-bound to the config, but `route_attested` is only operator acknowledgement, not
-proof of truth or owner review. It does not verify proxy Tailscale identity,
-fixed-port availability, public DNS/TLS, the App Links document, or configured
-origin/proxy-route behavior. Those checks, as well as all deployment and live
-qualification activity, remain out of scope for this bounded local check.
+The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
+and root App Links on one host and `/rp` on a different host. That split-host
+proposal and the older ungated-preflight description are historical only;
+they do not govern Issue #74 inputs or authorize operation. See the one-origin
+contract and current preflight gates above.
 
 ## Local build and remaining gated phases
 
@@ -219,8 +246,9 @@ The historical sequence for qualification includes preparation through `configur
   unavailable until receipt and registry promotion safety are implemented.
   `publish` is a host transfer, separate from registry promotion.
 
-`publish`, `deploy`, `configure`, live `integration-test`, `verify readiness`,
-`teardown`, and `full` at a live phase require `--allow-live` on that invocation.
+Live-profile `preflight`, `publish`, `deploy`, `configure`, live
+`integration-test`, `verify readiness|qualification`, and `teardown` require
+`--allow-live` on that invocation. `full` has no live phase.
 `publish` has a bounded write-once manifest implementation but its real transfer
 has not been exercised; separate external owner approval is still mandatory.
 `promote` instead requires `--allow-publish`. Neither flag is persisted or

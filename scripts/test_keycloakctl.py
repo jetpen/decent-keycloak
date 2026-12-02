@@ -198,6 +198,39 @@ class FullLocalOnlyTest(unittest.TestCase):
             str(Path(config_path).parent / "target/keycloakctl-local-run-plan.json")]
     return keycloakctl_cli.main(args)
 
+  def test_full_rejects_contradictory_bound_origins_before_source_capture_or_reservation(self):
+    for profile in ("readiness", "qualification"):
+      with self.subTest(profile=profile), tempfile.TemporaryDirectory(prefix="full-origin-") as temporary:
+        root = Path(temporary)
+        origin = "https://other.example.net:8443"
+        config = {"version": 1, "profile": profile, "engine": "podman",
+                  "remote": {"public_origin": origin, "rp_public_origin": origin}}
+        config_raw = (json.dumps(config, indent=2) + "\n").encode()
+        _, _, baseline, projection = self._full_artifact_fixture(root, config_raw=config_raw, profile=profile)
+        baseline_value = json.loads(baseline.read_bytes())
+        self.assertEqual(sha256(config_raw).hexdigest(), baseline_value["runtime_config"]["sha256"])
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan = root / "target/keycloakctl-local-run-plan.json"
+        for baseline_rp in ("https://rp.example.net", "https://keycloak.example.net:8443"):
+          with self.subTest(baseline_rp=baseline_rp):
+            baseline_value["route"]["rp_public_origin"] = baseline_rp
+            baseline.write_text(json.dumps(baseline_value), encoding="utf-8")
+            paths = (baseline, projection, config_path, plan)
+            before = [path.read_bytes() for path in paths]
+            with (patch.object(keycloakctl_cli, "ROOT", root),
+                  patch.object(keycloakctl_cli, "full_source_snapshot", side_effect=keycloakctl_cli.Rejected(
+                      "unexpected source capture")) as capture,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+              result = keycloakctl_cli.main(["full", "--profile", profile, "--new-run", "--config", str(config_path),
+                  "--baseline", str(baseline), "--projection", str(projection), "--run-plan", str(plan)])
+            self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                             (result, output.getvalue(), errors.getvalue()))
+            capture.assert_not_called()
+            self.assertFalse((root / ".keycloakctl").exists())
+            self.assertFalse((root / "target/keycloakctl/runs").exists())
+            self.assertEqual(before, [path.read_bytes() for path in paths])
+
   def test_full_readiness_and_qualification_seal_real_local_intent(self):
     for profile in ("readiness", "qualification"):
       with self.subTest(profile=profile), tempfile.TemporaryDirectory(prefix="full-profile-local-") as temporary:
@@ -2227,8 +2260,12 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn(
         "scripts.test_keycloakctl scripts.test_keycloakctl_publish scripts.test_oidc_rp_fixture -v` ran **151 tests and passed**",
         migration_map)
-    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
-    self.assertIn("The canonical receipt is generated under ignored `target/` and is not reviewer-accessible in the source tree; upon publication, the PR description will carry the exact run ID and stage map.", migration_map)
+    self.assertIn("On an earlier publish evidence-correction snapshot,", migration_map)
+    self.assertIn("The 151-test result is historical, not evidence for the single-origin slice.", migration_map)
+    self.assertNotIn("On this evidence-corrected candidate", migration_map)
+    self.assertIn("Separately, the publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
+    self.assertIn("The canonical receipt was generated under ignored `target/` and is not reviewer-accessible in the source tree.", migration_map)
+    self.assertIn("[PR #88](https://github.com/jetpen/decent-keycloak/pull/88) separately reports the run ID and stage map for its final snapshot.", migration_map)
     self.assertIn("same revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
     self.assertIn("A standalone smoke of that exact provider image passed five times; the subsequent canonical run passed", migration_map)
     self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
@@ -2245,12 +2282,11 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Live operations were not performed", migration_map)
     self.assertIn("The first canonical `./keycloakctl acceptance --profile offline` run on the v6 candidate failed at `python-tests`", migration_map)
     self.assertIn("A later canonical run on a pre-final candidate passed all local stages; receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json` records source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `a9691fd098f8b12d7a13daf42abf275fdc399913155474496bd977a5685b79d8`, image builds/smokes passed, and cleanup `not_run`. That prior receipt does not qualify a later worktree snapshot.", migration_map)
-    self.assertIn("A subsequent canonical offline run on the pre-ledger-correction candidate completed with receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`: source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `eb62db9dd21d990f80cab830028934ddddf9d4ad4efea5c305b92e7ac0ce582b`, all 11 execution stages passed, and cleanup `not_run`. This receipt is candidate-bound to that pre-correction snapshot and does not qualify the post-correction tree; the exact run ID and stage map for the frozen PR candidate will be reported in the PR description. The hosted PR workflow is separate evidence, and the broader Issue #74 criteria remain open.", migration_map)
+    self.assertIn("A subsequent canonical offline run on the pre-ledger-correction candidate completed with receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`: source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `eb62db9dd21d990f80cab830028934ddddf9d4ad4efea5c305b92e7ac0ce582b`, all 11 execution stages passed, and cleanup `not_run`. This receipt is candidate-bound to that pre-correction snapshot and does not qualify any later snapshot. The hosted PR workflow is separate evidence, and the broader Issue #74 criteria remain open.", migration_map)
     self.assertIn("| Partial (local acceptance is candidate-bound; hosted PR acceptance and broader Issue #74 criteria remain separate open gates) |", migration_map)
     self.assertNotIn("current candidate is unqualified", migration_map)
     self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
     self.assertIn("Both shims now use `sys.executable`.", migration_map)
-    self.assertIn("The immediately preceding publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
     self.assertIn("Hosted acceptance passed on merged PR #89 head `e64e6f4d3bc456426ce57be79d5cfaa36c7da277` (run `46344180160`); that is separate evidence for #89, not this candidate.", migration_map)
     self.assertNotIn("final candidate local lifecycle and workflow configuration verified", migration_map)
     self.assertNotIn("Hosted CI has not run", migration_map)
@@ -2259,7 +2295,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
     self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
-    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. This increment proves closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
+    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. Existing local tests cover closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
@@ -2271,6 +2307,17 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("superseded by the adopted #73 run-intent contract", foundation)
     self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
     self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
+
+  def test_issue74_current_route_contract_does_not_claim_backend_verification(self):
+    foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
+    current = foundation.split("## Single public HTTPS/App Link origin", 1)[1].split("\n## ", 1)[0]
+    contract = " ".join(current.split())
+    for requirement in ("`TAILSCALE_IP:18080` (Keycloak)", "`TAILSCALE_IP:18081` (RP)",
+                        "one active run at a time", "only the attested proxy tailnet source",
+                        "operator-managed requirements, not facts verified by the current CLI"):
+      with self.subTest(requirement=requirement):
+        self.assertIn(requirement, contract)
+    self.assertIn("Success is labelled **partial** and never advances phase state.", contract)
 
   def test_public_help_spells_out_command_and_authorization_contract(self):
     top = self.cli("--help")
@@ -2375,9 +2422,15 @@ with patch.object(cli, 'ROOT', root), \
     self.assertEqual("configuration valid\n", result.stdout)
     for profile in ("dev", "ci", "readiness", "qualification"):
       with self.subTest(profile=profile):
-        result = self.cli("validate-config", "--profile", profile, "--config",
-                          str(self.repo / f"config/keycloakctl/{profile}.json"))
+        example = self.repo / f"config/keycloakctl/{profile}.json"
+        result = self.cli("validate-config", "--profile", profile, "--config", str(example))
         self.assertEqual(0, result.returncode, result.stderr)
+        if profile in ("readiness", "qualification"):
+          remote = json.loads(example.read_bytes())["remote"]
+          placeholder = f"https://{profile}.example.invalid"
+          self.assertEqual(placeholder, remote["public_origin"])
+          self.assertEqual(placeholder, remote.get("rp_public_origin"))
+          self.assertIs(remote["route_attested"], False)
 
     marker = "test-secret-marker-68f4b979e3"
     malformed = (
@@ -2428,7 +2481,7 @@ with patch.object(cli, 'ROOT', root), \
                    "https://a.example.org:65535"):
       with self.subTest(origin=origin):
         result = self.cli("validate-config", "--config", self.config_file(
-            {**base, "remote": {**base["remote"], "public_origin": origin}}))
+            {**base, "remote": {**base["remote"], "public_origin": origin, "rp_public_origin": origin}}))
         self.assertEqual(0, result.returncode, result.stderr)
     for origin in ("https://fictional-keycloak.example.org:0",
                    "https://fictional-keycloak.example.org:65536",
@@ -2436,10 +2489,23 @@ with patch.object(cli, 'ROOT', root), \
                    "https://fictional-keycloak.example.org:8443/keycloak",
                    "https://fictional-keycloak.example.org:8443?x=1",
                    "https://fictional-keycloak.example.org:8443#fragment"):
-      with self.subTest(origin=origin):
-        result = self.cli("validate-config", "--config", self.config_file(
-            {**base, "remote": {**base["remote"], "public_origin": origin}}))
-        self.assertEqual(2, result.returncode)
+      for field in ("public_origin", "rp_public_origin"):
+        with self.subTest(field=field, origin=origin):
+          # Test each field's grammar without a cross-field mismatch masking it.
+          result = self.cli("validate-config", "--config", self.config_file({**base, "remote": {field: origin}}))
+          self.assertEqual((2, "", "error: invalid configuration\n"),
+                           (result.returncode, result.stdout, result.stderr))
+
+  def test_setup_rejects_mixed_explicit_default_port_before_reservation(self):
+    for profile in ("readiness", "qualification"):
+      with self.subTest(profile=profile):
+        config = self.live_config(profile)
+        config["remote"]["rp_public_origin"] += ":443"
+        path = self.config_file(config)
+        self.rejection(2, "invalid configuration", "validate-config", "--config", path)
+        self.rejection(2, "invalid configuration", "setup", "--config", path)
+        self.assertFalse((self.repo / "target").exists())
+        self.assertFalse((self.repo / ".keycloakctl").exists())
 
   def test_config_rejects_a_fifo_without_waiting_for_a_writer(self):
     path = self.cwd / "config.pipe"
@@ -3870,17 +3936,18 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertFalse((self.cwd / "tool.jsonl").exists())
 
     baseline = json.loads(baseline_path.read_bytes())
-    original_origin = baseline["route"]["public_origin"]
-    baseline["route"]["public_origin"] = "https://fictional-other.example.org/"
+    original_route = dict(baseline["route"])
+    baseline["route"].update(public_origin="https://fictional-other.example.org/",
+                             rp_public_origin="https://fictional-other.example.org")
     baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
     # No network adapter should be attempted after a pinned-origin mismatch.
     mismatch = self.cli(*common, *approved, *artifact_args)
-    self.assertEqual((2, "", "error: preflight origin does not match pinned baseline\n"),
+    self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
                      (mismatch.returncode, mismatch.stdout, mismatch.stderr))
     self.assertFalse((self.cwd / "tailscale.jsonl").exists())
     self.assertFalse((self.cwd / "tool.jsonl").exists())
 
-    baseline["route"]["public_origin"] = original_origin
+    baseline["route"] = original_route
     baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
     valid = self.cli(*common, *approved,
                      *artifact_args)
@@ -3890,6 +3957,89 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertEqual(["tailscale status --json", "podman info --format json"],
                      [call[2] for call in calls])
     self.assertEqual(before, self.storage_snapshot())
+
+  def test_public_remote_preflight_requires_one_bound_origin_for_both_live_profiles(self):
+    origin = "https://fictional-keycloak.example.org:8443"
+    other_host = "https://fictional-rp.example.org:8443"
+    other_port = "https://fictional-keycloak.example.org:9443"
+    placeholder = "https://fictional.example.invalid:8443"
+    invalid_config = "invalid configuration"
+    invalid_binding = "invalid artifacts or bindings"
+    missing_inputs = "preflight requires matching operator inputs and route-attestation acknowledgement"
+    # Both named pairs are ordered (public_origin, rp_public_origin).
+    cases = {
+        "split runtime hosts": dict(baseline=(origin, other_host), runtime=(origin, other_host), error=invalid_config),
+        "split runtime ports": dict(baseline=(origin, origin), runtime=(origin, other_port), error=invalid_config),
+        "runtime path": dict(baseline=(origin, origin), runtime=(origin + "/keycloak", origin), error=invalid_config),
+        "runtime slash": dict(baseline=(origin, origin), runtime=(origin, origin + "/"), error=invalid_config),
+        "split baseline hosts": dict(baseline=(origin, other_host), runtime=(origin, origin), error=invalid_binding),
+        "split baseline ports": dict(baseline=(origin, other_port), runtime=(origin, origin), error=invalid_binding),
+        "baseline differs from config": dict(baseline=(other_host + "/", other_host),
+                                             runtime=(origin, origin), error=invalid_binding),
+        "baseline port differs from config": dict(baseline=(other_port, other_port),
+                                                  runtime=(origin, origin), error=invalid_binding),
+        "baseline has fragment": dict(baseline=(origin + "#", origin), runtime=(origin, origin), error=invalid_binding),
+        "port-qualified placeholder": dict(baseline=(placeholder, placeholder),
+                                           runtime=(placeholder, placeholder), error=missing_inputs),
+        "missing RP field": dict(baseline=(origin, origin), runtime=(origin, None), error=missing_inputs),
+        "shared non-default port": dict(baseline=(origin + "/", origin), runtime=(origin, origin), error=None),
+    }
+    self.install_preflight_adapters()
+    for profile in ("readiness", "qualification"):
+      for case, inputs in cases.items():
+        with self.subTest(profile=profile, case=case):
+          baseline_public, baseline_rp = inputs["baseline"]
+          runtime_public, runtime_rp = inputs["runtime"]
+          error = inputs["error"]
+          tool_log, ssh_log = self.cwd / "tool.jsonl", self.cwd / "tailscale.jsonl"
+          tool_log.unlink(missing_ok=True)
+          ssh_log.unlink(missing_ok=True)
+          config = self.live_config(profile)
+          config["remote"].update(public_origin=runtime_public, rp_public_origin=runtime_rp)
+          if runtime_rp is None:
+            del config["remote"]["rp_public_origin"]
+          if error == invalid_config:
+            # A malformed invocation must fail during config load (not at the
+            # run hash). Seed a run that would otherwise allow preflight.
+            seed = self.live_config(profile)
+            seed["remote"].update(public_origin=origin, rp_public_origin=origin)
+          else:
+            seed = config
+          run_id = self.setup_run("--config", self.config_file(seed))
+          path = self.config_file(config)
+          artifact_args = self.preflight_artifact_args(config, path)
+          baseline_path = Path(artifact_args[1])
+          baseline = json.loads(baseline_path.read_bytes())
+          baseline["route"].update(public_origin=baseline_public, rp_public_origin=baseline_rp)
+          baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+          baseline_raw = baseline_path.read_bytes()
+          config_raw = (self.cwd / path).read_bytes()
+          self.assertEqual(sha256(config_raw).hexdigest(), baseline["runtime_config"]["sha256"])
+          projection_path = Path(artifact_args[3])
+          projection_raw = projection_path.read_bytes()
+          before = self.storage_snapshot()
+          common = ("preflight", "--run-id", run_id, "--config", path, *artifact_args)
+          self.rejection(2, "preflight requires --allow-live on this invocation", *common)
+          self.assertFalse(tool_log.exists())
+          self.assertFalse(ssh_log.exists())
+          result = self.cli(*common, "--allow-live", "--approval-ref", "fixture-ref",
+                            "--approval-sha256", "a" * 64)
+          if error is None:
+            self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, "
+                                 "public DNS/TLS, and App Links remain unverified\n", ""),
+                             (result.returncode, result.stdout, result.stderr))
+            self.assertEqual(["tailscale version", "podman --version"], tool_log.read_text().splitlines())
+            self.assertEqual(
+                [["ssh", "ben@ben-x260", command] for command in
+                 ("tailscale status --json", "podman info --format json")],
+                [json.loads(line) for line in ssh_log.read_text().splitlines()])
+          else:
+            self.assertEqual((2, "", f"error: {error}\n"), (result.returncode, result.stdout, result.stderr))
+            self.assertFalse(tool_log.exists())
+            self.assertFalse(ssh_log.exists())
+          self.assertEqual(before, self.storage_snapshot())
+          self.assertEqual((baseline_raw, projection_raw, config_raw),
+                           (baseline_path.read_bytes(), projection_path.read_bytes(), (self.cwd / path).read_bytes()))
 
   def test_full_accepts_only_local_profiles_and_requires_one_run_selector(self):
     base = ("full", "--profile", "dev")
@@ -3915,7 +4065,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
         "target_user": "ben",
         "target_ip": "100.64.12.100", "proxy_ip": "100.127.12.101",
         "public_origin": "https://fictional-keycloak.example.org",
-        "rp_public_origin": "https://fictional-rp.example.org", "route_attested": True,
+        "rp_public_origin": "https://fictional-keycloak.example.org", "route_attested": True,
     }}
 
   def test_full_resume_accepts_only_the_same_local_run(self):
@@ -4042,10 +4192,10 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     config = self.live_config()
     missing_rp_origin = dict(config["remote"])
     missing_rp_origin.pop("rp_public_origin")
+    placeholder = "https://readiness.example.invalid"
+    self.install_preflight_adapters()
     for remote in ({}, {**config["remote"], "route_attested": False},
-                   {**config["remote"], "public_origin": "https://readiness.example.invalid"},
-                   {**config["remote"], "rp_public_origin": "https://rp.example.invalid"},
-                   {**config["remote"], "rp_public_origin": "https://fictional-keycloak.example.org:8443"},
+                   {**config["remote"], "public_origin": placeholder, "rp_public_origin": placeholder},
                    missing_rp_origin,
                    {**config["remote"], "proxy_ip": config["remote"]["target_ip"]}):
       with self.subTest(remote=remote):
@@ -4056,6 +4206,8 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                        "preflight", "--run-id", run_id, "--config", path, "--allow-live",
                        "--baseline", "baseline.json", "--projection", "projection.json",
                        "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64)
+        self.assertFalse((self.cwd / "tool.jsonl").exists())
+        self.assertFalse((self.cwd / "tailscale.jsonl").exists())
         self.assertEqual(original, self.storage_snapshot())
 
   def reservation(self, run_id):
@@ -4201,7 +4353,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
                           "operator_scope_ref": "restricted/operators"},
         "route": {"route_id": "route-17", "configuration_sha256": "3" * 64,
                   "public_origin": "https://keycloak.example.net:8443/",
-                  "rp_public_origin": "https://rp.example.net",
+                  "rp_public_origin": "https://keycloak.example.net:8443",
                   "forwarded_header_contract_sha256": "4" * 64,
                   "owner_attestation_ref": "restricted/route"},
         "software_constraints": {"keycloak_source_ref": "source/keycloak", "rp_fixture_source_ref": "source/rp",
@@ -4269,6 +4421,53 @@ class ArtifactValidationCliTest(unittest.TestCase):
   def test_public_cli_accepts_valid_baseline_projection_and_exact_config_bytes(self):
     result = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""), (result.returncode, result.stdout, result.stderr))
+
+  def test_public_artifact_validation_requires_one_bound_origin_for_both_live_profiles(self):
+    origin = "https://keycloak.example.net:8443"
+    other_host = "https://other.example.net:8443"
+    other_port = "https://keycloak.example.net:9443"
+    # Both named pairs are ordered (public_origin, rp_public_origin).
+    cases = {
+        "shared": dict(baseline=(origin, origin), runtime=(origin, origin), valid=True),
+        "legacy baseline slash": dict(baseline=(origin + "/", origin), runtime=(origin, origin), valid=True),
+        "split baseline hosts": dict(baseline=(origin, "https://rp.example.net:8443"),
+                                     runtime=(origin, origin), valid=False),
+        "split baseline ports": dict(baseline=(origin, other_port), runtime=(origin, origin), valid=False),
+        "different bound config": dict(baseline=(origin, origin), runtime=(other_host, other_host), valid=False),
+        "different bound port": dict(baseline=(origin, origin), runtime=(other_port, other_port), valid=False),
+        "matching public only": dict(baseline=(origin, origin), runtime=(origin, None), valid=True),
+        "matching RP only": dict(baseline=(origin, origin), runtime=(None, origin), valid=True),
+        "conflicting public only": dict(baseline=(origin, origin), runtime=(other_host, None), valid=False),
+        "conflicting RP only": dict(baseline=(origin, origin), runtime=(None, other_host), valid=False),
+        "RP baseline slash": dict(baseline=(origin, origin + "/"), runtime=(origin, origin), valid=False),
+        "baseline path": dict(baseline=(origin + "/keycloak", origin), runtime=(origin, origin), valid=False),
+        "runtime userinfo": dict(baseline=(origin, origin),
+                                 runtime=("https://user@keycloak.example.net:8443", origin), valid=False),
+        "runtime query": dict(baseline=(origin, origin), runtime=(origin, origin + "?"), valid=False),
+    }
+    for profile in ("readiness", "qualification"):
+      for case, inputs in cases.items():
+        with self.subTest(profile=profile, case=case):
+          baseline_public, baseline_rp = inputs["baseline"]
+          runtime_public, runtime_rp = inputs["runtime"]
+          remote = {key: value for key, value in (("public_origin", runtime_public),
+                                                 ("rp_public_origin", runtime_rp)) if value is not None}
+          config_raw = (json.dumps({"version": 1, "engine": "podman", "profile": profile,
+                                    "remote": remote}, indent=2) + "\n").encode()
+          self.config_path.write_bytes(config_raw)
+          baseline = {**self.baseline,
+                      "runtime_config": {**self.baseline["runtime_config"], "sha256": sha256(config_raw).hexdigest()},
+                      "route": {**self.baseline["route"], "public_origin": baseline_public,
+                                "rp_public_origin": baseline_rp}}
+          self.write_artifacts(baseline=baseline)
+          if inputs["valid"]:
+            result = self.validate()
+            self.assertEqual((0, "artifacts valid\n", ""),
+                             (result.returncode, result.stdout, result.stderr))
+          else:
+            self.assert_rejected_without_leak()
+          self.assertFalse((self.repo / "target").exists())
+          self.assertFalse((self.repo / ".keycloakctl").exists())
 
   def test_public_validate_artifacts_is_bound_to_the_shared_canonical_schema_path(self):
     schema_path = self.repo / "config/keycloakctl/issue74-artifact.schema.json"
@@ -4401,6 +4600,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
                       valid_rfc3339_offset.stderr))
 
     for origin in ("http://keycloak.example.net/", "https://user@keycloak.example.net/",
+                   "https://keycloak.example.net:8443//",
                    "https://keycloak.example.net/path", "https://keycloak.example.net/?token=x",
                    "https://keycloak.example.net/#fragment", "mailto:operator@example.net"):
       with self.subTest(origin=origin):
@@ -4409,9 +4609,9 @@ class ArtifactValidationCliTest(unittest.TestCase):
         self.write_artifacts(baseline=invalid)
         self.assert_rejected_without_leak()
 
-    for origin in ("http://rp.example.net/", "https://user@rp.example.net/",
-                   "https://rp.example.net/", "https://rp.example.net/path",
-                   "https://rp.example.net/?token=x", "https://rp.example.net/#fragment",
+    for origin in ("http://keycloak.example.net:8443", "https://user@keycloak.example.net:8443",
+                   "https://keycloak.example.net:8443/", "https://keycloak.example.net:8443/path",
+                   "https://keycloak.example.net:8443?token=x", "https://keycloak.example.net:8443#fragment",
                    "mailto:operator@example.net", "https://keycloak.example.net:9443/"):
       with self.subTest(rp_origin=origin):
         invalid = json.loads(json.dumps(self.baseline))
@@ -4421,7 +4621,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
 
     valid = json.loads(json.dumps(self.baseline))
     valid["route"]["public_origin"] = "https://keycloak.example.net:8443/"
-    valid["route"]["rp_public_origin"] = "https://rp.example.net:9443"
+    valid["route"]["rp_public_origin"] = "https://keycloak.example.net:8443"
     self.write_artifacts(baseline=valid)
     result = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""), (result.returncode, result.stdout, result.stderr))
@@ -4458,7 +4658,10 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertIn("owner-selected canonical field-level schema", schema["description"].lower())
     self.assertNotIn("field-level schema review remains pending", issue73.lower())
     self.assertNotIn("field-level schema review remains pending", issue74.lower())
-    self.assertIn("owner-selected field schema", status.lower())
+    self.assertIn("owner selected the existing", status.lower())
+    self.assertIn("as the single canonical shared field contract", status.lower())
+    self.assertIn("#73 is closed", status.lower())
+    self.assertNotIn("#73 remains open", status.lower())
     for unresolved in ("actual restricted", "case-definition", "readback", "readiness", "authorization"):
       with self.subTest(unresolved=unresolved):
         self.assertIn(unresolved, status.lower())
@@ -4466,7 +4669,8 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertIn("not evidenced fully", status.lower())
     self.assertIn("| 2 |", status)
     self.assertIn("partial: field-contract identity selected only", status.lower())
-    self.assertIn("does not claim criterion 2 complete", status.lower())
+    self.assertIn("criterion 2 is only partially evidenced here", status.lower())
+    self.assertIn("closure is not evidence of actual restricted baseline or projection artifacts", status.lower())
     self.assertIn("| 3 |", status)
     self.assertIn("not run; gated", status.lower())
     self.assertIn("one-off operation window has expired", status.lower())
