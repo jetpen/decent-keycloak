@@ -9,6 +9,7 @@
     "target_ip": "100.64.0.10",
     "proxy_ip": "100.64.0.11",
     "public_origin": "https://readiness.example.invalid",
+    "rp_public_origin": "https://readiness.example.invalid",
     "route_attested": false
   }
 }

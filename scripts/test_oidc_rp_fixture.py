@@ -310,10 +310,10 @@ class RPFixtureContractTest(unittest.TestCase):
     finally:
       fixture.close()
 
-  def test_public_https_issuer_metadata_stays_on_exact_configured_issuer_origin(self):
-    issuer_url = "https://benx1.tailca8b51.ts.net/realms/qualification"
+  def test_single_origin_login_uses_keycloak_discovery_and_rp_callback_paths(self):
+    issuer_url = "https://qualification.example.net:8443/keycloak/realms/qualification"
     config = FixtureConfig(issuer_url, self.issuer.client_id,
-        public_origin="https://ben-x260.tailca8b51.ts.net", route_prefix="/rp")
+        public_origin="https://qualification.example.net:8443", route_prefix="/rp")
     fixture = RPFixture(config)
     server = fixture.start()
 
@@ -328,7 +328,7 @@ class RPFixtureContractTest(unittest.TestCase):
       def read(self, _limit):
         return self.document
 
-    metadata_url = issuer_url + "/.well-known/openid-configuration"
+    metadata_url = "https://qualification.example.net:8443/keycloak/realms/qualification/.well-known/openid-configuration"
     metadata = {"issuer": issuer_url,
         "authorization_endpoint": issuer_url + "/protocol/openid-connect/auth",
         "token_endpoint": issuer_url + "/protocol/openid-connect/token",
@@ -345,21 +345,24 @@ class RPFixtureContractTest(unittest.TestCase):
         open_url.assert_called_once()
         self.assertEqual(metadata_url, open_url.call_args.args[0].full_url)
         authorization = urlsplit(headers["Location"])
-        self.assertEqual(("https", "benx1.tailca8b51.ts.net",
-                          "/realms/qualification/protocol/openid-connect/auth"),
+        self.assertEqual(("https", "qualification.example.net:8443",
+                          "/keycloak/realms/qualification/protocol/openid-connect/auth"),
                          (authorization.scheme, authorization.netloc, authorization.path))
         query = parse_qs(authorization.query, keep_blank_values=True)
-        self.assertEqual(["https://ben-x260.tailca8b51.ts.net/rp/callback"],
+        self.assertEqual(["https://qualification.example.net:8443/rp/callback"],
                          query["redirect_uri"])
 
-      foreign = {**metadata, "jwks_uri": "https://attacker.example/jwks"}
-      with patch("scripts.oidc_rp_fixture._open_issuer_request", return_value=Response(foreign)) as open_url:
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
-        connection.request("GET", "/rp/login")
-        response = connection.getresponse()
-        self.assertEqual((400, b"request rejected"), (response.status, response.read()))
-        connection.close()
-        open_url.assert_called_once()
+      for uri in ("https://attacker.example/jwks",
+                  "https://qualification.example.net:9443/keycloak/realms/qualification/protocol/openid-connect/certs"):
+        foreign = {**metadata, "jwks_uri": uri}
+        with (self.subTest(uri=uri),
+              patch("scripts.oidc_rp_fixture._open_issuer_request", return_value=Response(foreign)) as open_url):
+          connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+          connection.request("GET", "/rp/login")
+          response = connection.getresponse()
+          self.assertEqual((400, b"request rejected"), (response.status, response.read()))
+          connection.close()
+          open_url.assert_called_once()
     finally:
       fixture.close()
 

@@ -43,9 +43,12 @@ class PublishDispatchTest(unittest.TestCase):
     self.addCleanup(self.root_tmp.cleanup)
     profile = ("qualification" if self._testMethodName ==
                "test_qualification_v2_seals_publish_intent_for_later_dispatch" else "readiness")
-    self.config, self.config_raw, self.baseline, self.projection = self.helper._full_artifact_fixture(
-        self.root, config_raw=cli.canonical_json({"version": 1, "profile": profile, "engine": "podman"}),
-        profile=profile)
+    origin = "https://keycloak.example.net:8443"
+    self.config = {"version": 1, "profile": profile, "engine": "podman", "remote": {
+        "public_origin": origin, "rp_public_origin": origin,
+        "target_dns_name": "keycloak.example.net", "target_user": "operator"}}
+    _, self.config_raw, self.baseline, self.projection = self.helper._full_artifact_fixture(
+        self.root, config_raw=cli.canonical_json(self.config), profile=profile)
     if self._testMethodName != "test_v1_local_only_intent_cannot_authorize_publish":
       plan_path = self.root / "target/keycloakctl-local-run-plan.json"
       plan = json.loads(plan_path.read_bytes())
@@ -57,6 +60,7 @@ class PublishDispatchTest(unittest.TestCase):
     import shutil
     shutil.copy2(ROOT / "keycloakctl", self.root / "keycloakctl")
     shutil.copy2(ROOT / "scripts/keycloakctl_cli.py", self.root / "scripts/keycloakctl_cli.py")
+    shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.root / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "scripts/keycloakctl_source.py", self.root / "scripts/keycloakctl_source.py")
     shutil.copy2(ROOT / "scripts/lifecycle.py", self.root / "scripts/lifecycle.py")
     (self.root / ".gitignore").write_text("target/\n.keycloakctl/\n")
