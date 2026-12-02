@@ -175,20 +175,27 @@ class ObservedDeploymentTest(unittest.TestCase):
     other_root = self.root / "interrupted"
     other_dir = other_root / "target/keycloakctl/runs" / other
     other_dir.mkdir(parents=True, mode=0o700)
-    other_intent = json.dumps({"run_id": other, "target": TARGET, "provider_image_id": PROVIDER,
-                               "rp_fixture_image_id": RP}, sort_keys=True, separators=(",", ":")).encode()
+    other_intent = encode_intent({**full_intent(), "run_id": other})
     other_facts = fixture()
-    other_facts["run_id"] = other
-    other_facts["intent_sha256"] = sha256(other_intent).hexdigest()
-    for item in other_facts["containers"]:
-      item["owner_run_id"] = other
+    other_facts.update(run_id=other, intent_sha256=sha256(other_intent).hexdigest(),
+                       target=copy.deepcopy(TARGET), provider_image_id=PROVIDER,
+                       rp_fixture_image_id=RP)
+    other_facts["containers"] = [
+      {"container_id": "ctr-provider-other", "role": "provider", "owner_run_id": other,
+       "image_id": PROVIDER, "target": copy.deepcopy(TARGET)},
+      {"container_id": "ctr-rp-other", "role": "rp-fixture", "owner_run_id": other,
+       "image_id": RP, "target": copy.deepcopy(TARGET)},
+    ]
     real_write = os.write
+    write_calls = []
     def interrupted(fd, data):
+      write_calls.append(len(data[:12]))
       real_write(fd, data[:12])
       raise OSError("interrupt")
     with patch.object(observed.os, "write", side_effect=interrupted):
       with self.assertRaises(observed.ObservationRejected):
         observed.persist_observation(other_facts, other, other_intent, root=other_root)
+    self.assertEqual([12], write_calls)
     self.assertFalse((other_dir / observed.FILENAME).exists())
     self.assertEqual([], list(other_dir.iterdir()))
 
