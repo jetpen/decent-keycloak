@@ -20,6 +20,7 @@ import zipfile
 from scripts import keycloakctl_cli
 from scripts import keycloakctl_local_gates
 from scripts import lifecycle
+from scripts import issue74_restricted_artifacts
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -271,7 +272,9 @@ class FullLocalOnlyTest(unittest.TestCase):
                   "provider_image_id": bundle["records"]["provider"]["image_id"],
                   "steps": [{"name": name, "status": "pass"} for name in keycloakctl_cli.TEST_STEPS]}
               keycloakctl_cli.write_exclusive(directory, "test.json", keycloakctl_cli.canonical_json(receipt))
-          with (patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=lambda *_: events.append("local-preflight")),
+          with (patch.object(issue74_restricted_artifacts, "_open_store",
+                             side_effect=AssertionError("full read restricted store")),
+                patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=lambda *_: events.append("local-preflight")),
                 patch.object(keycloakctl_cli, "perform_build", side_effect=fake_build),
                 patch.object(keycloakctl_cli, "perform_test", side_effect=fake_test),
                 patch.object(keycloakctl_cli, "perform_preflight", side_effect=AssertionError("remote preflight reached")),
@@ -1951,8 +1954,8 @@ class KeycloakctlTest(unittest.TestCase):
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(25, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(25, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(26, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(26, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2335,8 +2338,9 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
     self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
-    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. Existing local tests cover closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope and v1/v2 windows, while v3 omits the expiry window; operation/case relationships and exact per-run assigned operators remain distinct from baseline caller identities/access policy before resumed local work. Assigned identifiers are opaque and unauthenticated; no approval, revocation status, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
-                  migration_map)
+    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation is v2-only for new environment baselines", migration_map)
+    self.assertIn("separate explicit offline consumer checks exact bytes, hashes, private-store/file ownership and modes, no-follow bounded reads", migration_map)
+    self.assertIn("This does not provide actual owner-held artifacts/readback or implement transfer/configure", migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
 
@@ -4411,10 +4415,10 @@ class ArtifactValidationCliTest(unittest.TestCase):
     python311.chmod(0o755)
     self.config_raw = b'{"version":1,"profile":"readiness","engine":"podman"}\n'
     self.baseline = {
-        "document_type": "environment-baseline", "schema_version": 1,
+        "document_type": "environment-baseline", "schema_version": 2,
         "baseline_id": "env-2026-01", "revision": 1,
         "created_at": "2026-11-27T12:00:00Z", "supersedes": None,
-        "runtime_config": {"sha256": sha256(self.config_raw).hexdigest(), "artifact_ref": "restricted/config-v1"},
+        "runtime_config": {"sha256": sha256(self.config_raw).hexdigest(), "artifact_ref": "config-v1.json"},
         "case_inventory": {"sha256": "1" * 64, "artifact_ref": "restricted/cases-v1", "case_ids": self.CASE_IDS},
         "target": {"tailscale_node_id": "node-17", "dns_name": "keycloak.example.net",
                    "ip_address": "192.0.2.17", "os_account": "operator"},
@@ -4427,7 +4431,8 @@ class ArtifactValidationCliTest(unittest.TestCase):
                   "forwarded_header_contract_sha256": "4" * 64,
                   "owner_attestation_ref": "restricted/route"},
         "software_constraints": {"keycloak_source_ref": "source/keycloak", "rp_fixture_source_ref": "source/rp",
-                                 "realm_config_sha256": "5" * 64, "oidc_client_config_sha256": "6" * 64},
+                                 "realm_config": {"artifact_ref": "realm.json", "sha256": "5" * 64},
+                                 "oidc_client_config": {"artifact_ref": "client.json", "sha256": "6" * 64}},
         "profiles": {"readiness": {"readiness_state": "pending", "plan_ref": "plans/readiness",
                                     "plan_sha256": "7" * 64},
                       "qualification": {"readiness_state": "pending", "plan_ref": "plans/qualification",
