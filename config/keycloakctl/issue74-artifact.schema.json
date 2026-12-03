@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:decent-keycloak:issue-74:adopted-design-artifacts:v1",
+  "$id": "urn:decent-keycloak:issue-74:adopted-design-artifacts:v2",
   "title": "Issue 74 offline environment-baseline and #66 case projection",
   "description": "Owner-selected canonical field-level schema for offline #73 baseline/projection validation by #74. It defines input structure only; it does not establish approval of actual artifacts, access restriction, readiness, run intent, authorization, or execution.",
   "oneOf": [
@@ -24,6 +24,20 @@
       "type": "string",
       "minLength": 1,
       "description": "Opaque reference in the restricted owner-controlled store; never a secret value."
+    },
+    "configArtifactReference": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.json$",
+      "description": "Opaque single-component JSON filename in the restricted config store."
+    },
+    "configArtifactHashReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "artifact_ref"],
+      "properties": {
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "artifact_ref": {"$ref": "#/$defs/configArtifactReference"}
+      }
     },
     "caseId": {
       "type": "string",
@@ -189,7 +203,7 @@
           "const": "environment-baseline"
         },
         "schema_version": {
-          "const": 1
+          "const": 2
         },
         "baseline_id": {
           "$ref": "#/$defs/nonEmpty"
@@ -348,8 +362,8 @@
           "required": [
             "keycloak_source_ref",
             "rp_fixture_source_ref",
-            "realm_config_sha256",
-            "oidc_client_config_sha256"
+            "realm_config",
+            "oidc_client_config"
           ],
           "properties": {
             "keycloak_source_ref": {
@@ -358,11 +372,11 @@
             "rp_fixture_source_ref": {
               "$ref": "#/$defs/reference"
             },
-            "realm_config_sha256": {
-              "$ref": "#/$defs/sha256"
+            "realm_config": {
+              "$ref": "#/$defs/configArtifactHashReference"
             },
-            "oidc_client_config_sha256": {
-              "$ref": "#/$defs/sha256"
+            "oidc_client_config": {
+              "$ref": "#/$defs/configArtifactHashReference"
             },
             "browser_version": {
               "$ref": "#/$defs/nonEmpty"
