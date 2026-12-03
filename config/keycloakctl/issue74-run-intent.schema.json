@@ -5,10 +5,10 @@
   "description": "Closed offline candidate schema; not the unadopted #73 proposal. It does not authenticate owners or operators, prove readiness, authorize actions, or enable remote execution.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["document_type", "schema_version", "run_id", "profile", "config_sha256", "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window", "build_sha256", "test_source_sha256", "source_manifest_sha256", "source_manifest_count", "cli_helper_sha256", "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256", "test_receipt_sha256", "status", "scope"],
+  "required": ["document_type", "schema_version", "run_id", "profile", "config_sha256", "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "build_sha256", "test_source_sha256", "source_manifest_sha256", "source_manifest_count", "cli_helper_sha256", "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256", "test_receipt_sha256", "status", "scope"],
   "properties": {
     "document_type": {"const": "keycloakctl-local-run-intent"},
-    "schema_version": {"type": "integer", "enum": [1, 2]},
+    "schema_version": {"type": "integer", "enum": [1, 2, 3]},
     "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
     "config_sha256": {"$ref": "#/$defs/sha256"},
@@ -18,7 +18,7 @@
     "baseline_pointer": {"$ref": "#/$defs/baselinePointer"},
     "target": {"$ref": "#/$defs/target"},
     "operations": {"$ref": "#/$defs/operations"},
-    "planned_remote_operations": {"const": ["publish"]},
+    "planned_remote_operations": {"enum": [["publish"], ["publish", "deploy"]]},
     "case_ids": {"$ref": "#/$defs/profileCases"},
     "assigned_operators": {"$ref": "#/$defs/assignedOperators"},
     "window": {"$ref": "#/$defs/window"},
@@ -90,13 +90,23 @@
   "allOf": [
     {
       "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
-      "then": {"not": {"required": ["planned_remote_operations"]}}
+      "then": {"required": ["window"], "not": {"required": ["planned_remote_operations"]}}
     },
     {
       "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
       "then": {
+        "required": ["planned_remote_operations", "window"],
+        "properties": {"profile": {"enum": ["readiness", "qualification"]},
+                       "planned_remote_operations": {"const": ["publish"]}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+      "then": {
         "required": ["planned_remote_operations"],
-        "properties": {"profile": {"enum": ["readiness", "qualification"]}}
+        "not": {"required": ["window"]},
+        "properties": {"profile": {"enum": ["readiness", "qualification"]},
+                       "planned_remote_operations": {"const": ["publish", "deploy"]}}
       }
     },
     {

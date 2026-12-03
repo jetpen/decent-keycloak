@@ -1,0 +1,233 @@
+"""Local intent-derived deployment plan; not a remote operation or observation."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from hashlib import sha256
+from datetime import datetime, timezone
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+RUN_RE = re.compile(r"[0-9a-f]{32}\Z")
+IMAGE_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+MAX_BYTES = 65536
+FILENAME = "deploy-plan.json"
+
+
+def utc_now() -> datetime:
+  return datetime.now(timezone.utc)
+
+
+class DeployPlanRejected(ValueError):
+  """Fixed refusal for an invalid local deployment plan."""
+
+
+def _unique_members(pairs):
+  result = {}
+  for key, value in pairs:
+    if key in result:
+      raise ValueError
+    result[key] = value
+  return result
+
+
+def _parse(raw: bytes):
+  return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members,
+                    parse_constant=lambda _v: (_ for _ in ()).throw(ValueError()),
+                    parse_float=lambda _v: (_ for _ in ()).throw(ValueError()))
+
+
+def _canonical(value: dict) -> bytes:
+  return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def _json_values_equal(left, right) -> bool:
+  if type(left) is not type(right):
+    return False
+  if type(left) is dict:
+    return left.keys() == right.keys() and all(
+        _json_values_equal(left[key], right[key]) for key in left)
+  if type(left) is list:
+    return len(left) == len(right) and all(
+        _json_values_equal(a, b) for a, b in zip(left, right))
+  return left == right
+
+
+def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
+                     now: datetime | None = None) -> dict:
+  if (type(run_id) is not str or RUN_RE.fullmatch(run_id) is None
+      or type(intent_raw) is not bytes or len(intent_raw) > MAX_BYTES
+      or type(config_raw) is not bytes or len(config_raw) > 8192):
+    raise ValueError
+  from scripts import keycloakctl_cli
+  intent = _parse(intent_raw)
+  test_config = _parse(config_raw)
+  keycloakctl_cli.validate_config(test_config, intent.get("profile"))
+  scope = intent.get("planned_remote_operations") if type(intent) is dict else None
+  if (type(intent) is not dict or intent.get("run_id") != run_id
+      or type(intent.get("schema_version")) is not int or intent.get("schema_version") not in (2, 3)
+      or intent.get("profile") not in ("readiness", "qualification")
+      or intent.get("scope") != "local-only" or intent.get("status") != "verified"
+      or (scope != ["publish"] and scope != ["publish", "deploy"])
+      or (intent.get("schema_version") == 2 and (scope != ["publish"] or "window" not in intent))
+      or (intent.get("schema_version") == 3 and (scope != ["publish", "deploy"] or "window" in intent))
+      or intent.get("operations") != ["local-preflight", "local-build", "local-test"]
+      or intent.get("config_sha256") != sha256(config_raw).hexdigest()
+      or type(intent.get("target")) is not dict
+      or type(intent.get("provider_image_id")) is not str or IMAGE_RE.fullmatch(intent["provider_image_id"]) is None
+      or type(intent.get("rp_fixture_image_id")) is not str or IMAGE_RE.fullmatch(intent["rp_fixture_image_id"]) is None):
+    raise ValueError
+  target = intent["target"]
+  from scripts import keycloakctl_cli as cli
+  # The target and local plan are derived exclusively from the sealed intent;
+  # current runtime config may only corroborate its locator/user fields.
+  if type(target.get("dns_name")) is not str or type(target.get("os_account")) is not str:
+    raise ValueError
+  remote = test_config.get("remote", {})
+  if (type(remote) is not dict
+      or remote.get("target_dns_name") != target["dns_name"]
+      or remote.get("target_user") != target["os_account"]):
+    raise ValueError
+  instant = utc_now() if now is None else now
+  if instant.tzinfo is None or instant.utcoffset() is None:
+    raise ValueError
+  # V3 approval has no expiry window; active/revoked/superseded state is
+  # manually checked out of band and never inferred from this local record.
+  return intent
+
+
+def build_plan(run_id: str, intent_raw: bytes, config_raw: bytes,
+               *, now: datetime | None = None) -> dict:
+  try:
+    intent = _validate_intent(run_id, intent_raw, config_raw, now)
+    import jsonschema
+    from scripts import keycloakctl_cli
+    schema = _parse((ROOT / "config/keycloakctl/issue74-deploy-plan.schema.json").read_bytes())
+    jsonschema.Draft202012Validator.check_schema(schema)
+    plan_validator = jsonschema.Draft202012Validator(
+        schema, format_checker=keycloakctl_cli.strict_intent_format_checker(jsonschema))
+    target = intent["target"]
+    resources = [
+      {"role": "provider", "resource_id": f"decent-keycloak-provider-{run_id}",
+       "owner_run_id": run_id, "image_id": intent["provider_image_id"], "state": "not_started"},
+      {"role": "rp-fixture", "resource_id": f"decent-keycloak-rp-fixture-{run_id}",
+       "owner_run_id": run_id, "image_id": intent["rp_fixture_image_id"], "state": "not_started"},
+    ]
+    record = {"document_type": "keycloakctl-local-deploy-plan", "schema_version": 1,
+              "run_id": run_id,
+              "intent_sha256": sha256(intent_raw).hexdigest(),
+              "config_sha256": sha256(config_raw).hexdigest(), "target": target,
+              "resources": resources, "status": "local-intent-only"}
+    plan_validator = jsonschema.Draft202012Validator(
+        schema, format_checker=keycloakctl_cli.strict_intent_format_checker(jsonschema))
+    if list(plan_validator.iter_errors(record)):
+      raise ValueError
+    return record
+  except DeployPlanRejected:
+    raise
+  except Exception:
+    raise DeployPlanRejected("deploy plan refused") from None
+
+
+def _open_run_directory(run_id: str, root: Path) -> int:
+  if RUN_RE.fullmatch(run_id) is None:
+    raise ValueError
+  flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+  fd = os.open(root, flags)
+  try:
+    for part in ("target", "keycloakctl", "runs", run_id):
+      child = os.open(part, flags, dir_fd=fd)
+      os.close(fd)
+      fd = child
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+      raise ValueError
+    return fd
+  except Exception:
+    os.close(fd)
+    raise
+
+
+def _read_at(directory: int, name: str) -> bytes:
+  fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+  with os.fdopen(fd, "rb", buffering=0) as stream:
+    info = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_size > MAX_BYTES):
+      raise ValueError
+    raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+      raise ValueError
+    return raw
+
+
+def persist_plan(run_id: str, intent_raw: bytes, config_raw: bytes, *,
+                 root: Path = ROOT, now: datetime | None = None) -> dict:
+  record = build_plan(run_id, intent_raw, config_raw, now=now)
+  raw = _canonical(record)
+  directory = -1
+  temporary = f".{FILENAME}.{uuid4().hex}.tmp"
+  owned = False
+  try:
+    directory = _open_run_directory(run_id, root)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    owned = True
+    try:
+      view = memoryview(raw)
+      while view:
+        written = os.write(fd, view)
+        if written <= 0:
+          raise OSError
+        view = view[written:]
+      os.fsync(fd)
+    finally:
+      os.close(fd)
+    try:
+      os.link(temporary, FILENAME, src_dir_fd=directory, dst_dir_fd=directory,
+              follow_symlinks=False)
+    except FileExistsError:
+      # Another invocation may have won the write-once race with these exact
+      # canonical bytes. Accept only that identical record; never overwrite it.
+      if _read_at(directory, FILENAME) != raw:
+        raise
+    os.unlink(temporary, dir_fd=directory)
+    owned = False
+    os.fsync(directory)
+    if _read_at(directory, FILENAME) != raw:
+      raise ValueError
+    return _parse(raw)
+  except Exception:
+    raise DeployPlanRejected("deploy plan persistence refused") from None
+  finally:
+    if directory >= 0:
+      if owned:
+        try:
+          os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+          pass
+      os.close(directory)
+
+
+def read_plan(run_id: str, intent_raw: bytes, config_raw: bytes, *,
+              root: Path = ROOT, now: datetime | None = None) -> dict:
+  try:
+    expected_record = build_plan(run_id, intent_raw, config_raw,
+                                 now=utc_now() if now is None else now)
+    expected = _canonical(expected_record)
+    directory = _open_run_directory(run_id, root)
+    try:
+      raw = _read_at(directory, FILENAME)
+    finally:
+      os.close(directory)
+    record = _parse(raw)
+    if not _json_values_equal(record, expected_record) or _canonical(record) != raw:
+      raise ValueError
+    return record
+  except DeployPlanRejected:
+    raise
+  except Exception:
+    raise DeployPlanRejected("deploy plan readback refused") from None

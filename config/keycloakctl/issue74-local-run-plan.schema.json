@@ -2,17 +2,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:decent-keycloak:issue-74:local-run-plan:v1",
   "title": "Candidate-local Issue #74 run-plan",
-  "description": "Local input only; assigned operator identifiers and scope are opaque and unauthenticated. No operational authorization is implied.",
+  "description": "Local input only; assigned operator identifiers and scope are opaque and unauthenticated. It does not encode approval expiry windows or imply authorization.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["document_type", "schema_version", "profile", "scope", "operations", "case_ids", "assigned_operators", "window"],
+  "required": ["document_type", "schema_version", "profile", "scope", "operations", "case_ids", "assigned_operators"],
   "properties": {
     "document_type": {"const": "keycloakctl-local-run-plan"},
-    "schema_version": {"type": "integer", "enum": [1, 2]},
+    "schema_version": {"type": "integer", "enum": [1, 2, 3]},
     "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
     "scope": {"const": "local-only"},
     "operations": {"$ref": "#/$defs/operations"},
-    "planned_remote_operations": {"const": ["publish"]},
+    "planned_remote_operations": {"enum": [["publish"], ["publish", "deploy"]]},
     "case_ids": {"$ref": "#/$defs/profileCases"},
     "assigned_operators": {"$ref": "#/$defs/assignedOperators"},
     "window": {"$ref": "#/$defs/window"}
@@ -75,13 +75,23 @@
   "allOf": [
     {
       "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
-      "then": {"not": {"required": ["planned_remote_operations"]}}
+      "then": {"required": ["window"], "not": {"required": ["planned_remote_operations"]}}
     },
     {
       "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
       "then": {
+        "required": ["planned_remote_operations", "window"],
+        "properties": {"profile": {"enum": ["readiness", "qualification"]},
+                       "planned_remote_operations": {"const": ["publish"]}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+      "then": {
         "required": ["planned_remote_operations"],
-        "properties": {"profile": {"enum": ["readiness", "qualification"]}}
+        "not": {"required": ["window"]},
+        "properties": {"profile": {"enum": ["readiness", "qualification"]},
+                       "planned_remote_operations": {"const": ["publish", "deploy"]}}
       }
     },
     {

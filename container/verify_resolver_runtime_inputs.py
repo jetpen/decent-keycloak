@@ -152,7 +152,28 @@ def _valid_source_url(value: object, *, host: str, filename: str, path_prefix: s
 
 def _locked_package_hashes(lock_file: Path) -> dict[tuple[str, str], set[str]]:
   """Map each exact package pin to only the hashes listed in its own lock block."""
-  from pip._vendor.packaging.requirements import Requirement
+  requirement_pattern = re.compile(
+      r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)"
+      r"(?:\[(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)(?:,\s*[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*\])?=="
+      r"(?P<version>[A-Za-z0-9][A-Za-z0-9.!+_-]*)"
+      r"(?:\s*;\s*(?P<marker>.+))?$")
+  marker_pattern = re.compile(
+      r"^\s*(?:python_version|python_full_version|implementation_name|implementation_version|"
+      r"platform_python_implementation|platform_release|platform_system|platform_version|"
+      r"platform_machine|platform_python_version|sys_platform|os_name|extra)\s*"
+      r"(?:===|==|!=|<=|>=|<|>|in|not\s+in)\s*"
+      r"(?:'[^'\r\n]*'|\"[^\"\r\n]*\")\s*"
+      r"(?:(?:and|or)\s+(?:python_version|python_full_version|implementation_name|implementation_version|"
+      r"platform_python_implementation|platform_release|platform_system|platform_version|"
+      r"platform_machine|platform_python_version|sys_platform|os_name|extra)\s*"
+      r"(?:===|==|!=|<=|>=|<|>|in|not\s+in)\s*"
+      r"(?:'[^'\r\n]*'|\"[^\"\r\n]*\")\s*)*$", re.IGNORECASE)
+  version_pattern = re.compile(
+      r"^(?i:v)?(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*"
+      r"(?:(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?[0-9]*))?"
+      r"(?:(?:-(?:[0-9]+))|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*))?"
+      r"(?:[-_.]?dev[-_.]?[0-9]*)?"
+      r"(?:\+[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*)?$", re.IGNORECASE)
 
   result: dict[tuple[str, str], set[str]] = {}
   current_key: tuple[str, str] | None = None
@@ -177,15 +198,13 @@ def _locked_package_hashes(lock_file: Path) -> dict[tuple[str, str], set[str]]:
     finish_block()
     current_hashes = set()
     requirement_text = line.removesuffix("\\").strip()
-    try:
-      requirement = Requirement(requirement_text)
-    except Exception as error:
-      raise RuntimeError(f"package lock requirement is invalid: {lock_file.name}") from error
-    specifiers = list(requirement.specifier)
-    if requirement.url is not None or len(specifiers) != 1 or specifiers[0].operator != "==":
-      raise RuntimeError(f"package lock requirement is not an exact version pin: {lock_file.name}")
-    normalized_name = re.sub(r"[-_.]+", "-", requirement.name).lower()
-    current_key = (normalized_name, specifiers[0].version)
+    match = requirement_pattern.fullmatch(requirement_text)
+    if (match is None or version_pattern.fullmatch(match["version"]) is None
+        or (match["marker"] is not None
+            and marker_pattern.fullmatch(match["marker"]) is None)):
+      raise RuntimeError(f"package lock requirement is invalid: {lock_file.name}")
+    normalized_name = re.sub(r"[-_.]+", "-", match["name"]).lower()
+    current_key = (normalized_name, match["version"])
 
   finish_block()
   return result

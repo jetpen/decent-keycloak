@@ -53,7 +53,7 @@ PHASE_HELP = {
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
   "publish": "transfer the two exact run-intent-pinned images over Tailscale SSH and atomically create/read back write-once target manifests; no Podman tags, deployment and Registry promotion remain separate",
-  "deploy": "deferred/unavailable: remote services are not started by this candidate",
+  "deploy": "deferred/unavailable: a checked local plan is not a deployment; remote services are not started",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
   "verify": "deferred/unavailable: readiness and qualification are not verified by this candidate",
@@ -80,7 +80,9 @@ class BuildPrerequisiteError(Exception):
 
 class Parser(argparse.ArgumentParser):
   def error(self, message):
-    # argparse's normal errors include raw argument values and unknown flags.
+    # Keep deploy's mandatory config omission specific without echoing values.
+    if self.prog.endswith(" deploy") and "--config" in message:
+      self.exit(2, "error: deploy requires --config\n")
     self.exit(2, "error: invalid arguments; see --help\n")
 
 
@@ -316,25 +318,31 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
     if (type(plan) is not dict or type(config) is not dict
         or config.get("profile") != profile or plan["profile"] != profile
         or type(plan["schema_version"]) is not int
-        or plan["schema_version"] not in (1, 2)
+        or plan["schema_version"] not in (1, 2, 3)
         or plan["scope"] != "local-only"
         or plan["operations"] != ["local-preflight", "local-build", "local-test"]
         or (plan["schema_version"] == 1 and "planned_remote_operations" in plan)
         or (plan["schema_version"] == 2 and
             (profile not in LIVE_PROFILES or plan.get("planned_remote_operations") != ["publish"]))
+        or (plan["schema_version"] == 3 and
+            (profile not in LIVE_PROFILES or plan.get("planned_remote_operations") != ["publish", "deploy"]
+             or "window" in plan))
+        or (plan["schema_version"] in (1, 2) and "window" not in plan)
         or plan["case_ids"] != (expected_ids if profile == "qualification" else [])):
       raise ValueError
-    normal_start, normal_start_fraction = parse_intent_datetime(plan["window"]["starts_at"])
-    normal_end, normal_end_fraction = parse_intent_datetime(plan["window"]["ends_at"])
-    cleanup_start, cleanup_start_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["starts_at"])
-    cleanup_end, cleanup_end_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["ends_at"])
-    if (normal_start > normal_end
-        or (normal_start == normal_end and normal_start_fraction >= normal_end_fraction)
-        or cleanup_start > cleanup_end
-        or (cleanup_start == cleanup_end and cleanup_start_fraction >= cleanup_end_fraction)
-        or cleanup_start < normal_end
-        or (cleanup_start == normal_end and cleanup_start_fraction < normal_end_fraction)
-        or type(baseline) is not dict):
+    if plan["schema_version"] in (1, 2):
+      normal_start, normal_start_fraction = parse_intent_datetime(plan["window"]["starts_at"])
+      normal_end, normal_end_fraction = parse_intent_datetime(plan["window"]["ends_at"])
+      cleanup_start, cleanup_start_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["starts_at"])
+      cleanup_end, cleanup_end_fraction = parse_intent_datetime(plan["window"]["cleanup_grace"]["ends_at"])
+      if (normal_start > normal_end
+          or (normal_start == normal_end and normal_start_fraction >= normal_end_fraction)
+          or cleanup_start > cleanup_end
+          or (cleanup_start == cleanup_end and cleanup_start_fraction >= cleanup_end_fraction)
+          or cleanup_start < normal_end
+          or (cleanup_start == normal_end and cleanup_start_fraction < normal_end_fraction)):
+        raise ValueError
+    if type(baseline) is not dict:
       raise ValueError
     resolved = {
         "baseline_pointer": {"baseline_id": baseline["baseline_id"],
@@ -343,9 +351,11 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         "target": baseline["target"], "operations": plan["operations"],
         "case_ids": plan["case_ids"],
         "assigned_operators": plan["assigned_operators"],
-        "window": plan["window"], "run_plan_sha256": sha256(plan_raw).hexdigest()
+        "run_plan_sha256": sha256(plan_raw).hexdigest()
     }
-    if plan["schema_version"] == 2:
+    if plan["schema_version"] in (1, 2):
+      resolved["window"] = plan["window"]
+    if plan["schema_version"] in (2, 3):
       resolved["planned_remote_operations"] = plan["planned_remote_operations"]
     return resolved
   except Rejected:
@@ -511,8 +521,9 @@ def checked_run(args) -> tuple[dict, dict | None]:
     raise Rejected("run profile does not match")
   config = None
   if args.config is not None:
-    if getattr(args, "command", None) in ("full", "publish"):
+    if getattr(args, "command", None) in ("full", "publish", "deploy"):
       config, config_raw = load_config_source(args.config, state["profile"])
+      args.config_raw = config_raw
       config_digest = sha256(config_raw).hexdigest()
     elif getattr(args, "command", None) == "preflight":
       config, config_raw = load_config_source(args.config, state["profile"])
@@ -532,10 +543,11 @@ def checked_run(args) -> tuple[dict, dict | None]:
   return state, config
 
 
-def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str]:
-  """Validate the same-run seal and target before any publish side effect."""
+def publish_target_and_intent(state: dict, config: dict, *,
+                              operation: str = "publish") -> tuple[dict, str, str]:
+  """Validate the same-run seal and target before a scoped remote operation."""
   if state["profile"] not in LIVE_PROFILES:
-    raise Rejected("publish requires a readiness or qualification run")
+    raise Rejected(f"{operation} requires a readiness or qualification run")
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
       raw = read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600)
@@ -547,7 +559,9 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
       raise ValueError
     bindings = {field: intent[field] for field in (
         "baseline_sha256", "projection_sha256", "run_plan_sha256", "baseline_pointer",
-        "target", "operations", "case_ids", "assigned_operators", "window")}
+        "target", "operations", "case_ids", "assigned_operators")}
+    if "window" in intent:
+      bindings["window"] = intent["window"]
     if "planned_remote_operations" in intent:
       bindings["planned_remote_operations"] = intent["planned_remote_operations"]
     validate_persisted_full_intent(state, bindings)
@@ -562,8 +576,8 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
     if (marker != marker_expected
         or intent["run_id"] != state["run_id"]
         or intent["status"] != "verified" or intent["scope"] != "local-only"
-        or intent.get("schema_version") != 2
-        or intent.get("planned_remote_operations") != ["publish"]
+        or intent.get("schema_version") not in (2, 3)
+        or operation not in intent.get("planned_remote_operations", [])
         or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", username) is None
         or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host) is None):
       raise ValueError
@@ -577,6 +591,44 @@ def publish_target_and_intent(state: dict, config: dict) -> tuple[dict, str, str
     raise
   except (OSError, ValueError, KeyError, TypeError, RecursionError):
     raise Rejected("run-intent readback conflict") from None
+
+
+def validate_plan_config_binding(intent: dict, config: dict) -> None:
+  target = intent["target"]
+  remote = config.get("remote", {})
+  if type(target) is not dict or type(remote) is not dict:
+    raise Rejected("run configuration does not match deploy intent")
+  if (remote.get("target_dns_name") != target.get("dns_name")
+      or remote.get("target_user") != target.get("os_account")):
+    raise Rejected("run configuration does not match deploy intent")
+
+
+def execute_deploy_plan(state: dict, config: dict | None, args) -> dict:
+  if config is None:
+    raise Rejected("deploy requires --config")
+  from scripts import issue74_deploy_plan
+  intent, _target, intent_sha256 = publish_target_and_intent(
+      state, config, operation="deploy")
+  validate_plan_config_binding(intent, config)
+  if intent.get("schema_version") != 3 or intent.get("planned_remote_operations") != ["publish", "deploy"]:
+    raise Rejected("deploy requires a schema-v3 run-intent with deploy in its planned scope")
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      intent_raw = read_regular("run-intent.json", dir_fd=directory,
+                                expected_mode=0o600)
+    if intent_raw != canonical_json(intent):
+      raise Rejected("run-intent readback conflict")
+    if sha256(intent_raw).hexdigest() != intent_sha256:
+      raise Rejected("run-intent readback conflict")
+    record = issue74_deploy_plan.persist_plan(state["run_id"], intent_raw,
+                                             args.config_raw, root=ROOT)
+    readback = issue74_deploy_plan.read_plan(state["run_id"], intent_raw,
+                                             args.config_raw, root=ROOT)
+    if record != readback:
+      raise Rejected("deploy plan readback conflict")
+    return readback
+  except issue74_deploy_plan.DeployPlanRejected:
+    raise Rejected("deploy plan refused") from None
 
 
 PUBLISH_REMOTE_HELPER = """import json, os, re, secrets, stat, subprocess, sys
@@ -861,6 +913,11 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
   elif phase == "publish":
     if profile not in LIVE_PROFILES:
       raise Rejected("publish requires a readiness or qualification run")
+  elif phase == "deploy":
+    if profile not in LIVE_PROFILES:
+      raise Rejected("deploy requires a readiness or qualification run")
+    if config is None:
+      raise Rejected("deploy requires --config")
   elif phase == "preflight":
     # Preflight is read-only, so it may be repeated at any lifecycle point.
     pass
@@ -884,6 +941,11 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
 
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
   guard_phase(phase, state, config)
+  if phase == "deploy":
+    if args is None:
+      raise Rejected("deploy requires --config")
+    execute_deploy_plan(state, config, args)
+    raise Unavailable("deploy execution withheld; no authenticated remote observer or resource adapter exists")
   if phase == "preflight":
     if state["profile"] in LOCAL_PROFILES:
       perform_local_preflight(config, state["profile"])
@@ -1132,14 +1194,15 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
                                      bytes(buffers["stderr"]))
 
 
-def local_command(executable: str, arguments: list[str], *, max_output_bytes: int = 65536) -> str:
+def local_command(executable: str, arguments: list[str], *, max_output_bytes: int = 65536,
+                  timeout: float = 15) -> str:
   """Run a bounded, read-only local probe; never expose its output to users."""
   path = shutil.which(executable)
   if path is None:
     raise Rejected("preflight local tool check failed")
   try:
     result = run_bounded_subprocess(
-        [path, *arguments], timeout=15, stdout_limit=max_output_bytes,
+        [path, *arguments], timeout=timeout, stdout_limit=max_output_bytes,
         stderr_limit=MAX_REMOTE_OUTPUT_BYTES)
   except (OSError, subprocess.TimeoutExpired, OutputLimitExceeded):
     raise Rejected("preflight local tool check failed") from None
@@ -1307,7 +1370,7 @@ def perform_local_preflight(config: dict | None, profile: str) -> None:
         or info["host"]["security"].get("rootless") is not True):
       raise Rejected("preflight local tool check failed")
     inventory = local_command(engine, ["images", "--no-trunc", "--format", "json"],
-                              max_output_bytes=2 * 1024 * 1024)
+                              max_output_bytes=2 * 1024 * 1024, timeout=60)
     if not validate_inventory(inventory, docker=False):
       raise Rejected("preflight local tool check failed")
 
@@ -1835,12 +1898,17 @@ those remote probes.
 
 Remote-mutating/resuming commands are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-Only `publish` is implemented here, and only for sealed provider/RP fixture
-images; other remote phases remain unavailable. Before any remote-mutating
-invocation, an
+The documented future owner process removes approval-expiry windows; run-plan
+schema v3 binds no `window`, while v1/v2 remain historical formats. The CLI
+has no active owner-status reader. `publish` is fake-tested only. `deploy` writes
+and reads back a v3 run-intent-bound local plan for exact provider/RP resources, then exits unavailable: no containers
+start, no Tailscale command runs, and the plan is not evidence of deployment.
+Teardown still has no authenticated observer or remote adapter. Before any
+remote-mutating invocation, an
 operator must verify current active owner approval out of band for the exact
-artifact hashes, target, operations/cases, and windows, and supply
-`--approval-ref REF` plus `--approval-sha256 HASH` (64 hexadecimal characters)
+artifact hashes, target, operations/cases, and any owner-defined validity
+conditions. The owner-directed design has removed intent-bound expiry windows.
+Supply `--approval-ref REF` plus `--approval-sha256 HASH` (64 hexadecimal characters)
 and `--allow-live`. The reference and hash are opaque audit references only:
 they are not authentication or scope verification; no approval is inferred
 from their values. The pair is not persisted or echoed. `--allow-live` is an
@@ -1857,7 +1925,8 @@ No remote or live operation is authorized by this CLI help.
                   formatter_class=argparse.RawDescriptionHelpFormatter)
   commands = parser.add_subparsers(dest="command", required=True)
   authorization_help = (" Remote operations, including readiness/qualification preflight probes, require active owner approval "
-                        "verified out of band for exact artifact hashes, target, operations/cases, and windows, then supply "
+                        "verified out of band for exact artifact hashes, target, operations/cases, and any owner-defined validity "
+                        "conditions; owner-directed design has removed intent-bound expiry windows. Supply "
                         "--approval-ref REF, --approval-sha256 HASH, and --allow-live. References are audit-only, "
                         "not authentication; values are not persisted or echoed.")
   descriptions = {"setup": "prepare or reopen a local run", "validate-config": "validate non-secret JSON offline",
@@ -1870,7 +1939,7 @@ No remote or live operation is authorized by this CLI help.
       "; a separate existing publication gate requiring --allow-publish, not environment owner approval")
   for name, description in descriptions.items():
     command = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
-    if name not in ("acceptance", "validate-artifacts"):
+    if name not in ("acceptance", "validate-artifacts", "deploy"):
       command.add_argument("--config", required=name in ("validate-config", "full"), metavar="FILE",
                            help="non-secret JSON file, relative to the caller if not absolute")
     if name == "validate-artifacts":
@@ -1885,6 +1954,14 @@ No remote or live operation is authorized by this CLI help.
                            help="exact adopted-design case-projection bytes")
       command.add_argument("--run-plan", required=True, metavar="FILE",
                            help="candidate-local schema-backed run scope input")
+    if name == "deploy":
+      command.add_argument("--config", required=True, metavar="FILE",
+                           help="same exact non-secret runtime config used to seal the run")
+      command.add_argument("--allow-live", action="store_true", help="required on each deploy invocation")
+      command.add_argument("--approval-ref", metavar="REF",
+                           help="opaque out-of-band approval reference; audit only, not authentication")
+      command.add_argument("--approval-sha256", metavar="HASH",
+                           help="SHA-256 of the referenced approval; audit only, not authentication")
     if name == "preflight":
       command.add_argument("--baseline", metavar="FILE",
                            help="exact adopted-design environment-baseline bytes; required for remote preflight")
@@ -1903,7 +1980,7 @@ No remote or live operation is authorized by this CLI help.
       selection.add_argument("--run-id")
     elif name not in ("validate-config", "validate-artifacts", "acceptance"):
       command.add_argument("--run-id", required=name not in ("setup", "promote"))
-    if name in LIVE_PHASES or name in ("verify", "preflight"):
+    if (name in LIVE_PHASES or name in ("verify", "preflight")) and name != "deploy":
       command.add_argument("--allow-live", action="store_true", help="required on each live invocation")
       command.add_argument("--approval-ref", metavar="REF",
                            help="opaque out-of-band approval reference; audit only, not authentication")
@@ -2320,18 +2397,30 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
           raise ValueError
         return
       intent = parse_json(intent_raw)
+      intent_schema_version = (3 if intent.get("schema_version") == 3 else
+                               2 if intent.get("schema_version") == 2 else 1)
       expected_keys = {"document_type", "schema_version", "run_id", "profile", "config_sha256", "baseline_sha256",
                        "projection_sha256", "build_sha256", "test_source_sha256",
                        "source_manifest_sha256", "source_manifest_count", "cli_helper_sha256",
                        "provider_image_id", "rp_fixture_image_id", "build_receipt_sha256",
-                       "test_receipt_sha256", "status", "scope", "run_plan_sha256",
-                       "baseline_pointer", "target", "operations", "case_ids", "assigned_operators", "window"}
-      intent_schema_version = 2 if "planned_remote_operations" in artifact_hashes else 1
-      if intent_schema_version == 2:
-        expected_keys.add("planned_remote_operations")
+                       "test_receipt_sha256", "status", "scope"}
+      if intent_schema_version == 1:
+        if artifact_hashes.get("run_plan_sha256"):
+          # The first full-seal schema gains a run plan but predates v2 scope.
+          expected_keys.update({"run_plan_sha256", "baseline_pointer", "target", "operations",
+                                "case_ids", "assigned_operators", "window"})
+      elif intent_schema_version == 2:
+        expected_keys.update({"run_plan_sha256", "baseline_pointer", "target", "operations",
+                              "case_ids", "assigned_operators", "window", "planned_remote_operations"})
+      elif intent_schema_version == 3:
+        expected_keys.update({"run_plan_sha256", "baseline_pointer", "target", "operations",
+                              "case_ids", "assigned_operators", "planned_remote_operations"})
       validate_run_intent_document(intent)
       if (type(intent) is not dict or intent.keys() != expected_keys
-          or "run_plan_sha256" not in artifact_hashes
+          or (intent_schema_version in (2, 3) and "run_plan_sha256" not in artifact_hashes)
+          or (intent_schema_version in (2, 3) and
+              artifact_hashes.get("planned_remote_operations") != (
+                  ["publish"] if intent_schema_version == 2 else ["publish", "deploy"]))
           or intent["document_type"] != "keycloakctl-local-run-intent"
           or type(intent["schema_version"]) is not int or intent["schema_version"] != intent_schema_version
           or intent["run_id"] != state["run_id"] or intent["profile"] != state["profile"]
@@ -2339,9 +2428,15 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
           or intent["baseline_sha256"] != artifact_hashes["baseline_sha256"]
           or intent["projection_sha256"] != artifact_hashes["projection_sha256"]
           or any(intent[field] != artifact_hashes[field] for field in
-                 ("run_plan_sha256", "baseline_pointer", "target", "operations",
-                  "case_ids", "assigned_operators", "window", "planned_remote_operations")
-                  if field in artifact_hashes)
+                 ("run_plan_sha256", "baseline_pointer", "operations",
+                  "case_ids", "assigned_operators", "planned_remote_operations")
+                  if field in artifact_hashes and field in intent)
+          or (intent_schema_version in (1, 2) and "window" in artifact_hashes
+              and intent.get("window") != artifact_hashes["window"])
+          or ("target" in artifact_hashes and any(
+              intent["target"].get(field) != artifact_hashes["target"].get(field)
+              for field in ("tailscale_node_id", "dns_name", "os_account")
+              if field in artifact_hashes["target"]))
           or any(type(intent[field]) is not str
                  or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
                  for field in ("build_sha256", "test_source_sha256", "cli_helper_sha256",
@@ -2353,6 +2448,13 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
           or intent["source_manifest_sha256"] != sha256(source_raw).hexdigest()
           or type(intent["source_manifest_count"]) is not int
           or intent["source_manifest_count"] != len(source["files"])):
+        raise ValueError
+      if type(intent.get("baseline_pointer")) is not dict or type(intent["baseline_pointer"].get("revision")) is not int:
+        raise ValueError
+      if (type(intent["source_manifest_count"]) is not int
+          or type(intent["baseline_pointer"]) is not dict
+          or type(intent["baseline_pointer"].get("revision")) is not int
+          or type(intent["schema_version"]) is not int):
         raise ValueError
       if canonical_json(intent) != intent_raw:
         raise ValueError
@@ -2369,7 +2471,7 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
         raise ValueError
   except Rejected:
     raise Rejected("run-intent readback conflict") from None
-  except (OSError, ValueError, TypeError, RecursionError):
+  except Exception:
     raise Rejected("run-intent readback conflict") from None
 
 
@@ -2937,7 +3039,8 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
   source_sha256 = sha256(source_manifest_raw).hexdigest()
   intent = {
       "document_type": "keycloakctl-local-run-intent",
-      "schema_version": 2 if "planned_remote_operations" in plan else 1,
+      "schema_version": (3 if plan.get("planned_remote_operations") == ["publish", "deploy"]
+                         else 2 if "planned_remote_operations" in plan else 1),
       "run_id": state["run_id"],
       "profile": state["profile"],
       "config_sha256": state["config_sha256"],
@@ -3012,7 +3115,16 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
 
 def main(argv: list[str] | None = None) -> int:
   parser = make_parser()
-  args = parser.parse_args(argv)
+  try:
+    args = parser.parse_args(argv)
+  except SystemExit:
+    if argv and argv[0] == "deploy" and "--config" not in argv:
+      print("error: deploy requires --config", file=sys.stderr)
+      return 2
+    raise
+  if args.command == "deploy" and not getattr(args, "config", None):
+    print("error: deploy requires --config", file=sys.stderr)
+    return 2
   try:
     if args.command == "image-fingerprints":
       return run_image_fingerprints(args.target, args.field)
@@ -3064,8 +3176,6 @@ def main(argv: list[str] | None = None) -> int:
         input_plan = validate_run_plan_bytes(run_plan_raw, state["profile"],
                                              baseline_raw, projection_raw, config_raw)
         artifacts = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
-        # Recheck config digest after validation; validate_artifact_bytes is pure
-        # but the input file may otherwise be replaced before subsequent work.
         if sha256(config_raw).hexdigest() != state["config_sha256"]:
           raise Rejected("run configuration readback conflict")
         artifact_hashes = {**artifacts, **input_plan}
@@ -3100,21 +3210,28 @@ def main(argv: list[str] | None = None) -> int:
       raise Unavailable("promote unavailable in the offline foundation")
     else:
       phase = f"verify {args.scope}" if args.command == "verify" else args.command
-      initial_state = None
+      if phase == "deploy" and not getattr(args, "config", None):
+        raise Rejected("deploy requires --config")
+      if phase == "deploy" and not getattr(args, "allow_live", False):
+        raise Rejected("deploy requires --allow-live on this invocation")
+      if phase == "deploy" and getattr(args, "allow_live", False):
+        reference = getattr(args, "approval_ref", None)
+        digest = getattr(args, "approval_sha256", None)
+        if (not reference or re.fullmatch(r"[0-9a-fA-F]{64}", digest or "") is None):
+          raise Rejected("deploy requires an approval reference and 64-character SHA-256")
       if phase != "preflight":
         authorize(phase, args)
+      initial_state = None
       if phase == "preflight":
-        # The run manifest is local metadata needed to distinguish local from
-        # remote preflight. For remote profiles, authorize before config/artifact
-        # parsing and before any local-tool or remote adapter is invoked.
         initial_state = read_run(args.run_id)
         if initial_state["profile"] in LIVE_PROFILES:
           authorize("preflight", args)
           if not getattr(args, "baseline", None) or not getattr(args, "projection", None):
             raise Rejected("preflight requires --baseline and --projection")
       state, config = checked_run(args)
-      if (initial_state is not None
-          and state["profile"] != initial_state["profile"]):
+      if phase == "deploy" and (config is None or getattr(args, "config_raw", None) is None):
+        raise Rejected("deploy requires --config")
+      if initial_state is not None and state["profile"] != initial_state["profile"]:
         raise Rejected("run readback conflict")
       if phase == "build":
         guard_phase(phase, state, config)
@@ -3125,6 +3242,10 @@ def main(argv: list[str] | None = None) -> int:
       elif phase == "publish":
         guard_phase(phase, state, config)
         perform_publish(args, state, config)
+      elif phase == "deploy":
+        guard_phase(phase, state, config)
+        execute_deploy_plan(state, config, args)
+        raise Unavailable("deploy execution withheld; no authenticated remote observer or resource adapter exists")
       else:
         attempt_phase(phase, state, config, args)
     return 0

@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:decent-keycloak:issue-74:local-deploy-plan:v1",
+  "title": "Issue #74 local deploy preparation record",
+  "description": "Local intent-derived plan only. It is not proof of deployment, owner authentication, actual ownership, observer truth, readiness, or authorization; no approval window or owner status is asserted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "document_type",
+    "schema_version",
+    "run_id",
+    "intent_sha256",
+    "config_sha256",
+    "target",
+    "resources",
+    "status"
+  ],
+  "properties": {
+    "document_type": {
+      "const": "keycloakctl-local-deploy-plan"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "intent_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "config_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "target": {
+      "$ref": "#/$defs/target"
+    },
+    "resources": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/providerResource"
+        },
+        {
+          "$ref": "#/$defs/rpResource"
+        }
+      ],
+      "items": false
+    },
+    "status": {
+      "const": "local-intent-only"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "imageId": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tailscale_node_id",
+        "dns_name",
+        "os_account"
+      ],
+      "properties": {
+        "tailscale_node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dns_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+        },
+        "os_account": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,31}$"
+        },
+        "ip_address": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "ipv4"
+            },
+            {
+              "type": "string",
+              "format": "ipv6"
+            }
+          ]
+        }
+      }
+    },
+    "providerResource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "resource_id",
+        "owner_run_id",
+        "image_id",
+        "state"
+      ],
+      "properties": {
+        "role": {
+          "const": "provider"
+        },
+        "resource_id": {
+          "type": "string",
+          "pattern": "^decent-keycloak-provider-[0-9a-f]{32}$"
+        },
+        "owner_run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "image_id": {
+          "$ref": "#/$defs/imageId"
+        },
+        "state": {
+          "const": "not_started"
+        }
+      }
+    },
+    "rpResource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "resource_id",
+        "owner_run_id",
+        "image_id",
+        "state"
+      ],
+      "properties": {
+        "role": {
+          "const": "rp-fixture"
+        },
+        "resource_id": {
+          "type": "string",
+          "pattern": "^decent-keycloak-rp-fixture-[0-9a-f]{32}$"
+        },
+        "owner_run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "image_id": {
+          "$ref": "#/$defs/imageId"
+        },
+        "state": {
+          "const": "not_started"
+        }
+      }
+    }
+  }
+}

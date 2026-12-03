@@ -177,8 +177,8 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertEqual(10, len(criteria))
     criterion_nine = next(line for line in criteria if line.startswith("| 9."))
     self.assertIn("observed-record producer", criterion_nine)
-    self.assertIn("Public deploy and teardown remain unavailable", criterion_nine)
-    self.assertIn("does not run a deployment", criterion_nine)
+    self.assertIn("public command fails closed with unavailable status", criterion_nine)
+    self.assertIn("does not claim deployment", criterion_nine)
     self.assertIn("\n| 7. Separately authorized readiness run | None; no readiness or authorization claim. | Open |", migration_map)
     self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)
 
