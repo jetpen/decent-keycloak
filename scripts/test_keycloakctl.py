@@ -155,7 +155,8 @@ class FullLocalOnlyTest(unittest.TestCase):
     schema_dir = root / "config/keycloakctl"
     schema_dir.mkdir(parents=True, exist_ok=True)
     for name in ("issue74-artifact.schema.json", "issue74-run-intent.schema.json",
-                 "issue74-local-run-plan.schema.json", "config.schema.json"):
+                 "issue74-local-run-plan.schema.json", "issue74-deploy-plan.schema.json",
+                 "config.schema.json"):
       source = ROOT / "config/keycloakctl" / name
       if source.exists():
         shutil.copy2(source, schema_dir / name)
@@ -364,6 +365,30 @@ class FullLocalOnlyTest(unittest.TestCase):
           sealed_marker = root / ".keycloakctl/run-ids" / f"{run_id}.full-sealed"
           self.assertTrue(sealed_marker.is_file())
           self.assertEqual(0o600, sealed_marker.stat().st_mode & 0o777)
+
+  def test_v3_run_plan_can_bind_deploy_without_widening_v2(self):
+    with tempfile.TemporaryDirectory(prefix="full-deploy-plan-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _config, config_raw, baseline, projection = self._full_artifact_fixture(
+            root, profile="readiness")
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["schema_version"] = 3
+        plan.pop("window", None)
+        plan["planned_remote_operations"] = ["publish", "deploy"]
+        plan_raw = keycloakctl_cli.canonical_json(plan)
+        plan_path.write_bytes(plan_raw)
+        resolved = keycloakctl_cli.validate_run_plan_bytes(
+            plan_raw, "readiness", baseline.read_bytes(), projection.read_bytes(), config_raw)
+        self.assertEqual(["publish", "deploy"], resolved["planned_remote_operations"])
+
+        plan["schema_version"] = 2
+        plan["planned_remote_operations"] = ["publish", "deploy"]
+        with self.assertRaises(keycloakctl_cli.Rejected):
+          keycloakctl_cli.validate_run_plan_bytes(
+              keycloakctl_cli.canonical_json(plan), "readiness", baseline.read_bytes(),
+              projection.read_bytes(), config_raw)
 
   def test_public_full_new_run_requires_artifacts_before_creating_run_state(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-required-artifacts-") as temporary:
@@ -1214,11 +1239,14 @@ class FullLocalOnlyTest(unittest.TestCase):
     versioned_plan = json.loads(json.dumps(plan_value))
     versioned_plan["schema_version"] = 2
     versioned_plan["planned_remote_operations"] = ["publish"]
-    self.assertEqual([], list(plan_schema_validator.iter_errors(versioned_plan)))
+    v3_plan = json.loads(json.dumps(plan_value))
+    v3_plan["schema_version"] = 3
+    v3_plan.pop("window")
+    v3_plan["planned_remote_operations"] = ["publish", "deploy"]
+    self.assertEqual([], list(plan_schema_validator.iter_errors(v3_plan)))
     for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
-                                   (["publish", "deploy"], "qualification"),
                                    (["publish"], "dev")):
-      candidate = json.loads(json.dumps(versioned_plan))
+      candidate = json.loads(json.dumps(v3_plan))
       candidate["planned_remote_operations"] = bad_scope
       candidate["profile"] = bad_profile
       with self.subTest(versioned_plan=candidate):
@@ -1227,9 +1255,14 @@ class FullLocalOnlyTest(unittest.TestCase):
     versioned_intent["schema_version"] = 2
     versioned_intent["planned_remote_operations"] = ["publish"]
     self.assertEqual([], list(validator.iter_errors(versioned_intent)))
+    versioned_intent_v3 = json.loads(json.dumps(minimal))
+    versioned_intent_v3["schema_version"] = 3
+    versioned_intent_v3.pop("window")
+    versioned_intent_v3["planned_remote_operations"] = ["publish", "deploy"]
+    self.assertEqual([], list(validator.iter_errors(versioned_intent_v3)))
     for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
-                                   (["publish"], "ci")):
-      candidate = json.loads(json.dumps(versioned_intent))
+                                   (["publish", "deploy"], "qualification"), (["publish"], "ci")):
+      candidate = json.loads(json.dumps(versioned_intent_v3))
       candidate["planned_remote_operations"] = bad_scope
       candidate["profile"] = bad_profile
       with self.subTest(versioned_intent=candidate):
@@ -1520,7 +1553,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual("verified", receipt["status"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(build)).hexdigest(), receipt["build_sha256"])
         self.assertEqual(test["test_source_sha256"], receipt["test_source_sha256"])
-        self.assertEqual(13, receipt["source_manifest_count"])
+        self.assertEqual(14, receipt["source_manifest_count"])
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           source_raw = keycloakctl_cli.read_regular("source-manifest.json", dir_fd=run_directory)
           source = keycloakctl_cli.parse_json(source_raw)
@@ -1533,6 +1566,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                           "config/keycloakctl/issue74-artifact.schema.json",
                           "config/keycloakctl/issue74-run-intent.schema.json",
                           "config/keycloakctl/issue74-local-run-plan.schema.json",
+                          "config/keycloakctl/issue74-deploy-plan.schema.json",
                           "target/keycloakctl-local-run-plan.json"}, set(files))
         self.assertEqual("0644", files["tracked-source.txt"]["mode"])
         self.assertEqual(sha256(b"dirty tracked source\n").hexdigest(), files["tracked-source.txt"]["sha256"])
@@ -1917,8 +1951,8 @@ class KeycloakctlTest(unittest.TestCase):
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(24, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(24, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(25, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(25, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2248,9 +2282,15 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
-    self.assertIn("This bounded increment adds a distinct strict v1 `keycloakctl-observed-deployment` artifact", migration_map)
+    self.assertIn("| 9. Exact resource teardown/readback |", migration_map)
+    self.assertIn("public command fails closed with unavailable status", migration_map)
     self.assertIn("Existing #91 local-only records remain unchanged and are not reinterpreted as observed evidence.", migration_map)
-    self.assertIn("Public deploy and teardown remain unavailable; all live removal/readback gates remain open.", migration_map)
+    self.assertIn("local-intent-only plan", migration_map)
+    self.assertIn("does not start containers or call Tailscale", migration_map)
+    criterion_nine = next(line for line in migration_map.splitlines() if line.startswith("| 9."))
+    self.assertIn("public command fails closed with unavailable status", criterion_nine)
+    self.assertIn("remote observer", criterion_nine)
+
     self.assertIn(
         "The isolated locked suite on the earlier pre-publish snapshot ran `PYTHONDONTWRITEBYTECODE=1 uv run --isolated --no-project "
         "--with-requirements requirements/issue8-oidc.lock --python 3.11.13 python -m unittest "
@@ -2295,7 +2335,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
     self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
-    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. Existing local tests cover closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope/windows, the operation/case relationship, and exact per-run assigned operators separately from baseline caller identities/access policy before resumed local work. The assigned identifiers are opaque and unauthenticated; no approval, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
+    self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation remains input-only under the owner-selected shared canonical #73/#74 field contract at `config/keycloakctl/issue74-artifact.schema.json`. Existing local tests cover closed persisted local run-intent and run-plan validation, binding same-run local/source/config/target/operator/scope and v1/v2 windows, while v3 omits the expiry window; operation/case relationships and exact per-run assigned operators remain distinct from baseline caller identities/access policy before resumed local work. Assigned identifiers are opaque and unauthenticated; no approval, revocation status, readiness, operational authorization, or remote execution is established. #73 criterion 2 remains partial: actual restricted artifacts, owner review/readback, and case-definition/content readback remain open. | Partial (bounded validation/binding subclaims only) |",
                   migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
@@ -2330,7 +2370,8 @@ with patch.object(cli, 'ROOT', root), \
     top_text = " ".join(top.stdout.split())
     for text in ("Profiles: `dev` and `ci` are local profiles", "readiness", "qualification", "full --new-run",
                  "full --run-id RUN_ID", "verify current active owner approval out of band",
-                 "exact artifact hashes, target, operations/cases, and windows",
+                 "exact artifact hashes, target, operations/cases, and any owner-defined validity conditions",
+                 "owner-directed design has removed intent-bound expiry windows",
                  "--approval-ref REF", "--approval-sha256 HASH", "--allow-live",
                  "audit references only", "not authentication or scope verification",
                  "remote preflight adapter", "stop before publish",
@@ -2366,9 +2407,11 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Profile plans available in the phase model (not all phases are implemented):", result.stdout)
     self.assertIn("readiness: setup -> preflight", result.stdout)
     self.assertIn("qualification: setup -> preflight", result.stdout)
-    for command in ("deploy", "configure", "integration-test", "verify", "teardown"):
+    for command in ("configure", "integration-test", "verify", "teardown"):
       with self.subTest(command=command):
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
+      self.assertIn("deploy              deferred/unavailable: a checked local plan is not a", result.stdout)
+      self.assertIn("deployment; remote services are not started", result.stdout)
     self.assertIn("publish             transfer the two exact run-intent-pinned images", result.stdout)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
@@ -2406,9 +2449,9 @@ with patch.object(cli, 'ROOT', root), \
         "if __name__ == '__main__': raise SystemExit(0)",
         "")), encoding="utf-8")
 
-  def cli(self, *args):
+  def cli(self, *args, timeout=10):
     return subprocess.run([str(self.repo / "keycloakctl"), *args], cwd=self.cwd,
-                          env=self.env, capture_output=True, text=True, timeout=10)
+                          env=self.env, capture_output=True, text=True, timeout=timeout)
 
   def config_file(self, data):
     path = self.cwd / "config.json"
@@ -3278,12 +3321,14 @@ print("git version " + os.environ.get("FAKE_GIT", "2.47.1"))
       path.chmod(0o700)
     if engine == "podman":
       content = '''#!/usr/bin/env python3.11
-import json, os, sys
+import json, os, sys, time
 args = sys.argv[1:]
 open(os.environ["LOCAL_PREFLIGHT_LOG"], "a").write("podman " + " ".join(args) + "\\n")
 if args == ["--version"]: print("podman version " + os.environ.get("FAKE_ENGINE", "5.4.0"))
 elif args == ["info", "--format", "json"]: print(os.environ.get("FAKE_INFO", json.dumps({"host":{"security":{"rootless":os.environ.get("FAKE_ROOTLESS", "true") == "true"}}})))
-elif args == ["images", "--no-trunc", "--format", "json"]: print(os.environ.get("FAKE_PODMAN_INVENTORY", "[]"))
+elif args == ["images", "--no-trunc", "--format", "json"]:
+  if os.environ.get("FAKE_INVENTORY_DELAY"): time.sleep(float(os.environ["FAKE_INVENTORY_DELAY"]))
+  print(os.environ.get("FAKE_PODMAN_INVENTORY", "[]"))
 else: raise SystemExit(91)
 '''
     else:
@@ -3372,6 +3417,22 @@ else: raise SystemExit(91)
                          (result.returncode, result.stdout, result.stderr))
         self.assertEqual(before, self.storage_snapshot())
         self.assertFalse(any(call == "tailscale" for call in log.read_text().splitlines()))
+
+  def test_local_preflight_accepts_slow_but_bounded_podman_inventory(self):
+    log = self.install_local_preflight_tools("podman")
+    self.env["FAKE_INVENTORY_DELAY"] = "15.25"
+    path = self.config_file({"version": 1, "profile": "dev", "engine": "podman"})
+    run_id = self.setup_run("--profile", "dev", "--config", path)
+    before = self.storage_snapshot()
+
+    result = self.cli("preflight", "--run-id", run_id, "--config", path, timeout=30)
+
+    self.assertEqual((0, "preflight passed\n", ""),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertEqual(before, self.storage_snapshot())
+    calls = log.read_text(encoding="utf-8").splitlines()
+    self.assertIn("podman images --no-trunc --format json", calls)
+    self.assertFalse(any(call == "tailscale" for call in calls))
 
   def test_local_preflight_rejects_malformed_image_inventory_rows(self):
     cases = (("docker", {"FAKE_INVENTORY": "{}"}),
@@ -4080,7 +4141,8 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
 
   def test_live_approval_reference_and_digest_are_required_as_a_non_echoed_pair(self):
     run_id = self.setup_run("--profile", "readiness")
-    prefix = ("deploy", "--run-id", run_id, "--allow-live")
+    config_path = self.config_file(self.live_config())
+    prefix = ("deploy", "--run-id", run_id, "--config", config_path, "--allow-live")
     self.rejection(2, "deploy requires an approval reference and 64-character SHA-256",
                    *prefix, "--approval-ref", "marker-ref")
     self.rejection(2, "deploy requires an approval reference and 64-character SHA-256",
@@ -4089,7 +4151,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                    *prefix, "--approval-ref", "marker-ref", "--approval-sha256", "bad")
     result = self.cli(*prefix, "--approval-ref", "marker-ref", "--approval-sha256", "e" * 64)
     self.assertEqual(2, result.returncode)
-    self.assertIn("invalid phase order", result.stderr)
+    self.assertIn("run configuration readback conflict", result.stderr)
     self.assertNotIn("marker-ref", result.stdout + result.stderr)
     self.assertNotIn("e" * 64, result.stdout + result.stderr)
 
@@ -4111,12 +4173,19 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                          ("verify readiness", ready), ("verify qualification", qual)):
       with self.subTest(command=command):
         args = (*command.split(), *run)
+        if command == "deploy":
+          args = (*args, "--config", self.config_file(config))
         denied = f"{command} requires --allow-live on this invocation"
         self.rejection(2, f"{command} requires --allow-live on this invocation", *args)
+        if command == "deploy":
+          # Configured deploy checks the invocation gate before run state and helpers.
+          self.rejection(2, "deploy requires --allow-live on this invocation", *args)
+          continue
         self.rejection(2, f"{command} requires an approval reference and 64-character SHA-256",
                        *args, "--allow-live")
         authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
                       else "publish requires --config" if command == "publish"
+                      else "deploy requires --config" if command == "deploy"
                       else "invalid phase order; next phase is preflight")
         self.rejection(2, authorized, *args, "--allow-live", "--approval-ref", "audit-ref",
                        "--approval-sha256", "a" * 64)
@@ -4253,7 +4322,8 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     state_path = self.run_directory(run_id) / "manifest.json"
     original = state_path.read_bytes()
     for command in ("deploy", "teardown"):
-      result = self.cli(command, "--run-id", run_id)
+      deploy_config = (("--config", self.config_file(config)) if command == "deploy" else ())
+      result = self.cli(command, "--run-id", run_id, *deploy_config)
       self.assertEqual((2, "", f"error: {command} requires --allow-live on this invocation\n"),
                        (result.returncode, result.stdout, result.stderr))
       self.assertEqual(original, state_path.read_bytes())

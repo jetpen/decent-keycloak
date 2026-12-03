@@ -111,6 +111,102 @@ class SelfContainedResolverRuntimeTest(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, 'binary dependency source URL is invalid'):
         verifier.verify_binary_dependency_provenance(work, runtime_lock_path, verify_files=False)
 
+  def test_lock_hash_parser_accepts_valid_pep508_markers_and_extras(self):
+    import importlib.util
+
+    verifier_path = ROOT / 'container/verify_resolver_runtime_inputs.py'
+    spec = importlib.util.spec_from_file_location('resolver_lock_parser_pep508_valid', verifier_path)
+    self.assertIsNotNone(spec)
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    with tempfile.TemporaryDirectory() as temporary:
+      lock = Path(temporary) / 'requirements.lock'
+      lock.write_text(
+          'Demo_Pkg[a, valid-extra]==1.2.3 ; sys_platform == "win32" \\\n'
+          '    --hash=sha256:' + 'a' * 64 + '\n'
+          'Other==2.0 ; implementation_version >= "3.11" and extra != "test" \\\n'
+          '    --hash=sha256:' + 'b' * 64 + '\n',
+          encoding='utf-8')
+      self.assertEqual({
+          ('demo-pkg', '1.2.3'): {'a' * 64},
+          ('other', '2.0'): {'b' * 64},
+      }, verifier._locked_package_hashes(lock))
+
+  def test_lock_hash_parser_rejects_malformed_extras(self):
+    import importlib.util
+
+    verifier_path = ROOT / 'container/verify_resolver_runtime_inputs.py'
+    spec = importlib.util.spec_from_file_location('resolver_lock_parser_pep508_invalid', verifier_path)
+    self.assertIsNotNone(spec)
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    with tempfile.TemporaryDirectory() as temporary:
+      lock = Path(temporary) / 'requirements.lock'
+      for requirement in ('Demo[a,,b]==1.0', 'Demo[,b]==1.0', 'Demo[a,]==1.0'):
+        with self.subTest(requirement=requirement):
+          lock.write_text(requirement + ' \\\n    --hash=sha256:' + 'a' * 64 + '\n', encoding='utf-8')
+          with self.assertRaisesRegex(RuntimeError, 'package lock requirement is invalid'):
+            verifier._locked_package_hashes(lock)
+
+  def test_lock_hash_parser_rejects_malformed_versions_and_markers(self):
+    import importlib.util
+
+    verifier_path = ROOT / 'container/verify_resolver_runtime_inputs.py'
+    spec = importlib.util.spec_from_file_location('resolver_lock_parser_strict_syntax', verifier_path)
+    self.assertIsNotNone(spec)
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    invalid_requirements = (
+        'Demo==1.0.. \\\n    --hash=sha256:' + 'a' * 64 + '\\n',
+        'Demo==1.0 ; python_version >>> "3.11" \\\n    --hash=sha256:' + 'a' * 64 + '\\n',
+    )
+    with tempfile.TemporaryDirectory() as temporary:
+      lock = Path(temporary) / 'requirements.lock'
+      for requirement in invalid_requirements:
+        with self.subTest(requirement=requirement):
+          lock.write_text(requirement, encoding='utf-8')
+          with self.assertRaisesRegex(RuntimeError, 'package lock requirement is invalid'):
+            verifier._locked_package_hashes(lock)
+
+  def test_lock_hash_parser_does_not_depend_on_pip(self):
+    import builtins
+    import importlib.util
+    from unittest.mock import patch
+
+    verifier_path = ROOT / 'container/verify_resolver_runtime_inputs.py'
+    spec = importlib.util.spec_from_file_location('resolver_lock_parser_without_pip', verifier_path)
+    self.assertIsNotNone(spec)
+    assert spec is not None and spec.loader is not None
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+
+    with tempfile.TemporaryDirectory() as temporary:
+      lock = Path(temporary) / 'requirements.lock'
+      lock.write_text(
+          'Demo_Pkg==1.2.3 ; python_version >= "3.11" \\\n'
+          '    --hash=sha256:' + 'a' * 64 + '\n'
+          'other.package==4.5.post1 \\\n'
+          '    --hash=sha256:' + 'b' * 64 + '\n',
+          encoding='utf-8')
+      original_import = builtins.__import__
+
+      def reject_pip(name, *args, **kwargs):
+        if name == 'pip' or name.startswith('pip.'):
+          raise AssertionError('lock parsing must not import pip')
+        return original_import(name, *args, **kwargs)
+
+      with patch('builtins.__import__', side_effect=reject_pip):
+        self.assertEqual({
+            ('demo-pkg', '1.2.3'): {'a' * 64},
+            ('other-package', '4.5.post1'): {'b' * 64},
+        }, verifier._locked_package_hashes(lock))
+
   def test_binary_dependency_verifier_rejects_hash_from_another_package_lock(self):
     import importlib.util
     import shutil
