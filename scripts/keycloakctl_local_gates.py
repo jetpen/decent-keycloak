@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Keep this inventory synchronized with scripts.lifecycle.PYTHON_TESTS.
+# This inventory is the canonical suite for keycloakctl and lifecycle compatibility.
 PYTHON_TESTS = (
   "scripts.test_wallet_login_result",
   "scripts.test_issue8_oidc",
@@ -209,6 +209,27 @@ def extract_verified_wheelhouse(archive_path: Path, destination: Path) -> int:
     return 2
 
 
+def verify_provider_registration(*, root: Path = ROOT) -> int:
+  jar = root / "target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar"
+  if not jar.is_file():
+    print("provider JAR is missing", file=sys.stderr)
+    return 2
+  import zipfile
+  descriptor = "META-INF/services/org.keycloak.authentication.AuthenticatorFactory"
+  expected = "org.decentwallet.keycloak.wallet.WalletChallengeAuthenticatorFactory"
+  try:
+    with zipfile.ZipFile(jar) as archive:
+      lines = archive.read(descriptor).decode("utf-8").splitlines()
+  except (KeyError, OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
+    print(f"provider service registration is invalid: {type(error).__name__}", file=sys.stderr)
+    return 2
+  if expected not in lines:
+    print("provider factory is not registered in the production JAR", file=sys.stderr)
+    return 1
+  print("provider service registration verified")
+  return 0
+
+
 def verify_diff_check(*, root: Path = ROOT,
                       environ: dict[str, str] | None = None) -> int:
   """Check PR base, tracked staged/unstaged files, and nonignored untracked files."""
@@ -279,6 +300,7 @@ def _parse_surefire_snapshot(encoded: str) -> dict[Path, tuple[int, int, int]]:
 
 def main(argv: list[str] | None = None) -> int:
   actions = {
+    "verify-provider": lambda: verify_provider_registration(),
     "verify-surefire": lambda before=None: verify_surefire_reports(before),
     "python-tests": lambda: run_python_tests(),
     "python-compile": lambda: compile_sources(),
@@ -298,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
   elif len(arguments) == 1 and arguments[0] in actions:
     return actions[arguments[0]]()
   print("usage: python -m scripts.keycloakctl_local_gates "
-        "{verify-surefire [--before-json JSON]|python-tests|python-compile|diff-check}",
+        "{verify-provider|verify-surefire [--before-json JSON]|python-tests|python-compile|diff-check}",
         file=sys.stderr)
   return 2
 

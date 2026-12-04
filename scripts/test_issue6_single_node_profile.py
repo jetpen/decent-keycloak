@@ -779,9 +779,9 @@ class Issue6SingleNodeProfileTest(unittest.TestCase):
 
   def test_ci_and_documented_lifecycle_include_profile_module(self):
     root = Path(probe.__file__).parents[1]
-    lifecycle = (root / 'scripts/lifecycle.py').read_text()
+    local_gates = (root / 'scripts/keycloakctl_local_gates.py').read_text()
     readme = (root / 'README.md').read_text()
-    self.assertIn('scripts.test_issue6_single_node_profile', lifecycle)
+    self.assertIn('scripts.test_issue6_single_node_profile', local_gates)
     self.assertIn('./keycloakctl acceptance --profile offline', readme)
 
 

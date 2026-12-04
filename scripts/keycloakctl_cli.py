@@ -2083,74 +2083,7 @@ def verify_diff_check() -> int:
 
 
 def verify_provider_registration() -> int:
-  jar = ROOT / "target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar"
-  if not jar.is_file():
-    print("provider JAR is missing", file=sys.stderr)
-    return 2
-  descriptor = "META-INF/services/org.keycloak.authentication.AuthenticatorFactory"
-  expected = "org.decentwallet.keycloak.wallet.WalletChallengeAuthenticatorFactory"
-  try:
-    with zipfile.ZipFile(jar) as archive:
-      lines = archive.read(descriptor).decode("utf-8").splitlines()
-  except (KeyError, OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
-    print(f"provider service registration is invalid: {type(error).__name__}", file=sys.stderr)
-    return 2
-  if expected not in lines:
-    print("provider factory is not registered in the production JAR", file=sys.stderr)
-    return 1
-  print("provider service registration verified")
-  return 0
-
-
-def verify_diff_check() -> int:
-  """Check the PR commit range and every local tracked/untracked change."""
-  commands = []
-  pull_request_base = os.environ.get("PR_BASE_SHA")
-  if pull_request_base:
-    commands.append(["git", "diff", "--check", f"{pull_request_base}...HEAD"])
-  commands.append(["git", "diff", "--check", "HEAD"])
-  for command in commands:
-    try:
-      checked = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", check=False)
-    except (OSError, UnicodeError):
-      print("git whitespace check could not run", file=sys.stderr)
-      return 2
-    if checked.stdout:
-      print(checked.stdout, end="", flush=True)
-    if checked.stderr:
-      print(checked.stderr, end="", file=sys.stderr, flush=True)
-    if checked.returncode:
-      return checked.returncode
-
-  try:
-    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                               cwd=ROOT, capture_output=True, check=False)
-  except OSError:
-    print("untracked-file whitespace check could not run", file=sys.stderr)
-    return 2
-  if untracked.returncode:
-    if untracked.stderr:
-      print(os.fsdecode(untracked.stderr), end="", file=sys.stderr, flush=True)
-    return untracked.returncode
-  paths_output = untracked.stdout
-  if isinstance(paths_output, str):
-    paths_output = os.fsencode(paths_output)
-  for raw_path in sorted(filter(None, paths_output.split(bytes((0,))))):
-    command = ["git", "diff", "--no-index", "--check", "--", "/dev/null", os.fsdecode(raw_path)]
-    try:
-      checked = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", check=False)
-    except (OSError, UnicodeError):
-      print("untracked-file whitespace check could not run", file=sys.stderr)
-      return 2
-    if checked.stdout:
-      print(checked.stdout, end="", flush=True)
-    if checked.stderr:
-      print(checked.stderr, end="", file=sys.stderr, flush=True)
-    if checked.returncode not in (0, 1):
-      return checked.returncode
-  return 0
+  return keycloakctl_local_gates.verify_provider_registration(root=ROOT)
 
 
 def write_acceptance_receipt(receipt: dict) -> Path:
