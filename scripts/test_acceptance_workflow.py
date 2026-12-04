@@ -101,9 +101,10 @@ class AcceptanceWorkflowTest(unittest.TestCase):
   def test_acceptance_workflow_uses_the_shared_offline_profile(self):
     workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
     lifecycle = (ROOT / "scripts/lifecycle.py").read_text()
+    local_gates = (ROOT / "scripts/keycloakctl_local_gates.py").read_text()
 
     self.assertIn("run: ./keycloakctl acceptance --profile offline", workflow)
-    self.assertIn('"scripts.test_lifecycle"', lifecycle)
+    self.assertIn("scripts.test_lifecycle", local_gates)
     self.assertIn("python-tests", lifecycle)
     self.assertIn("python-compile", lifecycle)
 

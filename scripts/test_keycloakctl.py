@@ -2427,6 +2427,87 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", root):
       self.assertEqual(2, keycloakctl_cli.verify_surefire_reports({}))
 
+  def test_acceptance_diff_check_delegates_to_keycloakctl_gate_owner(self):
+    with patch.object(keycloakctl_local_gates, "verify_diff_check", return_value=17) as owner:
+      self.assertEqual(17, keycloakctl_cli.verify_diff_check())
+    owner.assert_called_once_with(root=keycloakctl_cli.ROOT)
+
+  def test_local_gate_owner_preserves_surefire_and_provider_contracts(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      reports = root / "target/surefire-reports"
+      reports.mkdir(parents=True)
+      report = reports / "TEST-gate.xml"
+      report.write_text('<testsuite tests="2" failures="0" errors="0" skipped="0"/>')
+      self.assertEqual(0, keycloakctl_local_gates.verify_surefire_reports(root=root))
+      report.write_text('<testsuite tests="2" failures="1" errors="0" skipped="0"/>')
+      self.assertEqual(1, keycloakctl_local_gates.verify_surefire_reports(root=root))
+      report.write_text("not XML")
+      self.assertEqual(2, keycloakctl_local_gates.verify_surefire_reports(root=root))
+      report.write_text('<not-a-suite/>')
+      self.assertEqual(2, keycloakctl_local_gates.verify_surefire_reports(root=root))
+
+      self.assertEqual(2, keycloakctl_local_gates.verify_provider_registration(root=root))
+      jar = root / "target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar"
+      jar.parent.mkdir(parents=True, exist_ok=True)
+      jar.write_text("not a jar")
+      self.assertEqual(2, keycloakctl_local_gates.verify_provider_registration(root=root))
+      with zipfile.ZipFile(jar, "w") as archive:
+        archive.writestr("META-INF/services/org.keycloak.authentication.AuthenticatorFactory", "wrong.Factory\n")
+      self.assertEqual(1, keycloakctl_local_gates.verify_provider_registration(root=root))
+      with zipfile.ZipFile(jar, "w") as archive:
+        archive.writestr("META-INF/services/org.keycloak.authentication.AuthenticatorFactory",
+            "org.decentwallet.keycloak.wallet.WalletChallengeAuthenticatorFactory\n")
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        self.assertEqual(0, keycloakctl_cli.verify_provider_registration())
+
+  def test_local_compile_gate_keeps_success_and_failure_exit_contracts(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      (root / "scripts").mkdir()
+      (root / "container").mkdir()
+      source = root / "scripts/gate.py"
+      source.write_text("value = 1\n")
+      self.assertEqual(0, keycloakctl_local_gates.compile_sources(root=root))
+      source.write_text("def broken(:\\n")
+      self.assertNotEqual(0, keycloakctl_local_gates.compile_sources(root=root))
+
+  def test_lifecycle_local_plan_routes_gates_to_keycloakctl_module(self):
+    local_gate = [sys.executable, "-m", "scripts.keycloakctl_local_gates"]
+    stages = dict(lifecycle.core_test_stages())
+    self.assertEqual(local_gate + ["verify-surefire"], stages["surefire"])
+    self.assertEqual(local_gate + ["python-tests"], stages["python-tests"])
+    self.assertEqual(local_gate + ["python-compile"], stages["python-compile"])
+    commands = {step["name"]: step["command"] for step in lifecycle.plan("offline")["steps"]
+                if "command" in step}
+    self.assertEqual(local_gate + ["verify-provider"], commands["provider-service-registration"])
+    self.assertEqual(local_gate + ["diff-check"], commands["diff-check"])
+    for profile in ("ci", "offline"):
+      profile_commands = {step["name"]: step["command"] for step in lifecycle.plan(profile)["steps"]
+                          if "command" in step}
+      self.assertEqual(commands, profile_commands)
+      planned = subprocess.run(
+          [sys.executable, str(ROOT / "scripts/lifecycle.py"), "run", profile, "--plan", "--json"],
+          cwd=ROOT, text=True, capture_output=True, check=False)
+      self.assertEqual(0, planned.returncode, planned.stderr)
+      public_commands = {step["name"]: step["command"] for step in json.loads(planned.stdout)["steps"]
+                         if "command" in step}
+      self.assertEqual(commands, public_commands)
+
+  def test_lifecycle_local_compatibility_gate_commands_delegate_to_keycloakctl(self):
+    checks = (
+        ("verify_surefire", "verify_surefire_reports", 7),
+        ("run_python_tests", "run_python_tests", 8),
+        ("compile_sources", "compile_sources", 9),
+        ("verify_provider", "verify_provider_registration", 10),
+        ("diff_check", "verify_diff_check", 11),
+    )
+    for compatibility_name, owner_name, status in checks:
+      with self.subTest(gate=compatibility_name), \
+          patch.object(keycloakctl_local_gates, owner_name, return_value=status) as owner:
+        self.assertEqual(status, getattr(lifecycle, compatibility_name)())
+      owner.assert_called_once_with(root=lifecycle.ROOT)
+
   def test_acceptance_verifies_provider_registration_after_surefire(self):
     root = self.cwd / "provider-acceptance-root"
     reports = root / "target/surefire-reports"
@@ -2500,8 +2581,8 @@ class KeycloakctlTest(unittest.TestCase):
       created.append(Path(temporary.name))
       return temporary
 
-    with (patch.object(lifecycle, "run", return_value=1),
-          patch.object(lifecycle.tempfile, "TemporaryDirectory", side_effect=track_temporary_directory)):
+    with (patch.object(keycloakctl_local_gates, "run", return_value=1),
+          patch.object(keycloakctl_local_gates.tempfile, "TemporaryDirectory", side_effect=track_temporary_directory)):
       result = lifecycle.run_python_tests()
 
     self.assertEqual(1, result)

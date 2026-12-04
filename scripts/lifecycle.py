@@ -21,43 +21,17 @@ import uuid
 import xml.etree.ElementTree as ET
 
 try:
-  from scripts import remote_test_host, keycloakctl_source
+  from scripts import remote_test_host, keycloakctl_source, keycloakctl_local_gates
 except ModuleNotFoundError:
   import remote_test_host
   import keycloakctl_source
+  import keycloakctl_local_gates
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE_TEST_HOST = os.environ.get("REMOTE_TEST_HOST", "ben-x260.tailca8b51.ts.net").strip()
 REMOTE_TEST_USER = os.environ.get("REMOTE_TEST_USER", "ben").strip()
 REMOTE_TEST_TARGET = f"{REMOTE_TEST_USER}@{REMOTE_TEST_HOST}"
-PYTHON_TESTS = (
-  "scripts.test_wallet_login_result",
-  "scripts.test_issue8_oidc",
-  "scripts.test_wallet_login_transport_e2e",
-  "scripts.test_owner_rotation_probe",
-  "scripts.test_signup_intent_probe",
-  "scripts.test_self_contained_resolver_runtime",
-  "scripts.test_owner_rotation_envelope",
-  "scripts.test_live_gate_order",
-  "scripts.test_registry_acceptance_matrix",
-  "scripts.test_issue7_user_readback_profile",
-  "scripts.test_issue7_store_recovery_profile",
-  "scripts.test_acceptance_ledger",
-  "scripts.test_acceptance_workflow",
-  "scripts.test_keycloakctl",
-  "scripts.test_issue74_deployment_record",
-  "scripts.test_issue74_observed_deployment",
-  "scripts.test_issue74_deploy_plan",
-  "scripts.test_keycloakctl_publish",
-  "scripts.test_keycloakctl_evidence",
-  "scripts.test_issue74_restricted_artifacts",
-  "scripts.test_oidc_rp_fixture",
-  "scripts.test_issue6_single_node_profile",
-  "scripts.test_lifecycle",
-  "scripts.test_image_lifecycle",
-  "scripts.test_issue61_native_roles",
-  "scripts.test_remote_test_host",
-)
+PYTHON_TESTS = keycloakctl_local_gates.PYTHON_TESTS
 PROFILES = {
   "offline": {
     "description": "Preflight, unit/acceptance suites, pinned resolver image build, smoke, evidence and teardown.",
@@ -310,23 +284,18 @@ PYTHON_TEST_MODULES = tuple(name.rsplit(".", 1)[-1] for name in PYTHON_TESTS)
 
 
 def python_suite_command() -> list[str]:
-  return [sys.executable, "scripts/lifecycle.py", "python-tests"]
+  return [sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-tests"]
 
 
 def compile_sources_command() -> list[str]:
-  return [
-    sys.executable,
-    "-c",
-    "from pathlib import Path; import py_compile; "
-    "[py_compile.compile(str(path), doraise=True) for folder in ('scripts', 'container') "
-    "for path in Path(folder).glob('*.py')]",
-  ]
+  return [sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-compile"]
 
 
 def core_test_stages() -> list[tuple[str, list[str] | None]]:
+  local_gate = [sys.executable, "-m", "scripts.keycloakctl_local_gates"]
   return [
     ("java-tests", ["mvn", "--batch-mode", "--no-transfer-progress", "clean", "package"]),
-    ("surefire", [sys.executable, "scripts/lifecycle.py", "verify-surefire"]),
+    ("surefire", [*local_gate, "verify-surefire"]),
     ("python-tests", python_suite_command()),
     ("python-compile", compile_sources_command()),
   ]
@@ -345,10 +314,10 @@ def plan(profile: str, *, retain_image: bool = False) -> dict:
   steps.extend([
     {"name": "resolver-sources", "action": "materialize and verify pinned Identity/Registry commits in a run-owned temporary directory"},
     {"name": "resolver-dependencies", "action": "download and hash-verify locked PyPI/UBI artifacts in a run-owned temporary directory"},
-    {"name": "provider-service-registration", "command": [sys.executable, "scripts/lifecycle.py", "verify-provider"]},
+    {"name": "provider-service-registration", "command": [sys.executable, "-m", "scripts.keycloakctl_local_gates", "verify-provider"]},
     {"name": "provider-image", "action": "build runtime image with named resolver contexts, no-cache, and network-isolated RUN steps"},
     {"name": "image-smoke", "action": "run pinned Keycloak/JVM version smoke against the immutable built image"},
-    {"name": "diff-check", "command": [sys.executable, "scripts/lifecycle.py", "diff-check"]},
+    {"name": "diff-check", "command": [sys.executable, "-m", "scripts.keycloakctl_local_gates", "diff-check"]},
   ])
   if profile == "wallet-login-qualification":
     steps.append({"name": "wallet-login-qualification-matrix", "command": [sys.executable, "scripts/wallet_login_live_e2e.py"],
@@ -388,29 +357,7 @@ def capture_command(command: list[str], *, cwd: Path = ROOT,
 
 
 def diff_check() -> int:
-  pull_request_base = os.environ.get("PR_BASE_SHA")
-  if pull_request_base:
-    return run(["git", "diff", "--check", f"{pull_request_base}...HEAD"])
-
-  result = run(["git", "diff", "--check", "HEAD"])
-  if result:
-    return result
-  untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"],
-                             cwd=ROOT, capture_output=True, check=False)
-  if untracked.returncode:
-    return untracked.returncode
-  for raw_path in sorted(filter(None, untracked.stdout.split(bytes((0,))))):
-    path = os.fsdecode(raw_path)
-    command = ["git", "diff", "--no-index", "--check", "--", "/dev/null", path]
-    print("+ " + shlex.join(command), flush=True)
-    checked = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=False)
-    if checked.stdout:
-      print(checked.stdout, end="", flush=True)
-    if checked.stderr:
-      print(checked.stderr, end="", file=sys.stderr, flush=True)
-    if checked.returncode not in (0, 1):
-      return checked.returncode
-  return 0
+  return keycloakctl_local_gates.verify_diff_check(root=ROOT)
 
 
 def check_tool(name: str, command: list[str], expected: str) -> bool:
@@ -540,46 +487,11 @@ def remote_test_host_preflight(run_id: str | None = None) -> tuple[int, Mapping[
 
 
 def verify_surefire() -> int:
-  reports = sorted((ROOT / "target/surefire-reports").glob("TEST-*.xml"))
-  if not reports:
-    print("Surefire produced no XML reports", file=sys.stderr)
-    return 2
-  suites = []
-  try:
-    for report in reports:
-      root = ET.parse(report).getroot()
-      suites.extend([root] if root.tag == "testsuite" else root.findall(".//testsuite"))
-  except (ET.ParseError, OSError) as error:
-    print(f"invalid Surefire report: {type(error).__name__}", file=sys.stderr)
-    return 2
-  if not suites:
-    print("Surefire reports contain no testsuite records", file=sys.stderr)
-    return 2
-  totals = {key: sum(int(suite.attrib.get(key, "0")) for suite in suites)
-            for key in ("tests", "failures", "errors", "skipped")}
-  print("Surefire totals: " + ", ".join(f"{key}={value}" for key, value in totals.items()))
-  return 0 if totals["tests"] > 0 and all(totals[key] == 0 for key in ("failures", "errors", "skipped")) else 1
+  return keycloakctl_local_gates.verify_surefire_reports(root=ROOT)
 
 
 def verify_provider() -> int:
-  jar = ROOT / "target/decent-keycloak-wallet-authenticator-spike-0.1.0-SNAPSHOT.jar"
-  if not jar.is_file():
-    print("provider JAR is missing", file=sys.stderr)
-    return 2
-  import zipfile
-  descriptor = "META-INF/services/org.keycloak.authentication.AuthenticatorFactory"
-  expected = "org.decentwallet.keycloak.wallet.WalletChallengeAuthenticatorFactory"
-  try:
-    with zipfile.ZipFile(jar) as archive:
-      lines = archive.read(descriptor).decode("utf-8").splitlines()
-  except (KeyError, OSError, UnicodeDecodeError, zipfile.BadZipFile) as error:
-    print(f"provider service registration is invalid: {type(error).__name__}", file=sys.stderr)
-    return 2
-  if expected not in lines:
-    print("provider factory is not registered in the production JAR", file=sys.stderr)
-    return 1
-  print("provider service registration verified")
-  return 0
+  return keycloakctl_local_gates.verify_provider_registration(root=ROOT)
 
 
 def digest_file(path: Path) -> str:
@@ -620,105 +532,15 @@ def write_receipt(receipt_path: Path, receipt: dict) -> None:
 
 
 def extract_verified_wheelhouse(archive_path: Path, destination: Path) -> int:
-  """Extract only flat wheel files from the already hash-verified resolver bundle."""
-  if destination.exists() or destination.is_symlink():
-    return 2
-  try:
-    destination.mkdir(mode=0o700)
-    with tarfile.open(archive_path, "r:gz") as archive:
-      members = archive.getmembers()
-      names: set[str] = set()
-      if not members:
-        raise ValueError("empty wheelhouse")
-      for member in members:
-        name = member.name
-        if (not member.isfile() or PurePosixPath(name).name != name
-            or not name.endswith((".whl", ".tar.gz")) or name in names):
-          raise ValueError("invalid wheelhouse member")
-        names.add(name)
-        source = archive.extractfile(member)
-        if source is None:
-          raise ValueError("wheelhouse member is unavailable")
-        target = destination / name
-        with source, target.open("xb") as output:
-          shutil.copyfileobj(source, output)
-    return 0
-  except (OSError, tarfile.TarError, ValueError):
-    shutil.rmtree(destination, ignore_errors=True)
-    return 2
+  return keycloakctl_local_gates.extract_verified_wheelhouse(archive_path, destination)
 
 
 def run_python_tests() -> int:
-  with tempfile.TemporaryDirectory(prefix="decent-keycloak-tests-") as temporary:
-    run_dir = Path(temporary)
-    install_dir = run_dir / "site-packages"
-    oidc_install_dir = run_dir / "oidc-site-packages"
-    sources = run_dir / "resolver-sources"
-    dependencies = run_dir / "resolver-dependencies"
-    resolver_wheelhouse = run_dir / "resolver-wheelhouse"
-    oidc_wheelhouse = run_dir / "oidc-wheelhouse"
-    env = dict(os.environ)
-    env["PIP_CACHE_DIR"] = str(run_dir / "pip-cache")
-    commands = (
-      [sys.executable, "container/build_resolver_runtime.py", "--materialize-sources",
-       "--sources-directory", str(sources)],
-      [sys.executable, "container/build_resolver_runtime.py", "--materialize-binary-dependencies",
-       "--binary-dependencies-directory", str(dependencies)],
-      [sys.executable, "container/verify_resolver_runtime_inputs.py", "--sources", str(sources),
-       "--dependencies", str(dependencies)],
-      [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", "--no-cache-dir",
-       "--require-hashes", "--only-binary=:all:", "--index-url", "https://pypi.org/simple",
-       "--dest", str(oidc_wheelhouse), "-r", "requirements/issue8-oidc.lock"],
-    )
-    for command in commands:
-      result = run(command, env=env)
-      if result:
-        return result
-    if extract_verified_wheelhouse(dependencies / "resolver-wheelhouse.tar.gz", resolver_wheelhouse):
-      print("failed to extract verified resolver wheelhouse", file=sys.stderr)
-      return 2
-    installs = (
-      [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
-       "--no-index", "--find-links", str(resolver_wheelhouse), "--require-hashes",
-       "--target", str(install_dir), "-r", "container/resolver-requirements.lock.txt"],
-      [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
-       "--no-index", "--find-links", str(oidc_wheelhouse), "--require-hashes",
-       "--target", str(oidc_install_dir), "-r", "requirements/issue8-oidc.lock"],
-    )
-    for command in installs:
-      result = run(command, env=env)
-      if result:
-        return result
-    registry_file = sources / "registry/src/decent_registry/dht/libp2p_dht.py"
-    result = run([
-      sys.executable, "container/patch_resolver_runtime.py", "--site-packages",
-      str(install_dir), "--registry-file", str(registry_file),
-    ])
-    if result:
-      return result
-    env = dict(os.environ)
-    source_paths = [str(oidc_install_dir), str(install_dir), str(sources / "identity/src"), str(sources / "registry/src")]
-    env["PYTHONPATH"] = os.pathsep.join(source_paths + [env.get("PYTHONPATH", "")])
-    suite = [sys.executable, "-m", "unittest", *PYTHON_TESTS, "-q"]
-    try:
-      result = subprocess.run(suite, cwd=ROOT, env=env, capture_output=True, text=True,
-                              check=False, timeout=900)
-    except (OSError, subprocess.TimeoutExpired):
-      print("canonical Python suite failed or timed out", file=sys.stderr)
-      return 124
-    if result.stdout:
-      print(result.stdout, end="")
-    if result.stderr:
-      print(result.stderr, end="", file=sys.stderr)
-    summary = re.search(r"\bRan (\d+) tests? in ", result.stdout + result.stderr)
-    if result.returncode == 0 and (not summary or int(summary.group(1)) == 0):
-      print("canonical Python suite reported no executed tests", file=sys.stderr)
-      return 2
-    return result.returncode
+  return keycloakctl_local_gates.run_python_tests(root=ROOT)
 
 
 def compile_sources() -> int:
-  return run(compile_sources_command())
+  return keycloakctl_local_gates.compile_sources(root=ROOT)
 
 
 def _record_step(receipt: dict, path: Path, name: str, status: str, *, detail: str | None = None) -> None:

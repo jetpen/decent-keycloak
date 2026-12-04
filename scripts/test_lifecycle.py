@@ -145,10 +145,10 @@ class LifecycleCliTest(unittest.TestCase):
       raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
 
     with (
-        mock.patch.object(lifecycle, "run", return_value=0),
-        mock.patch.object(lifecycle, "extract_verified_wheelhouse", return_value=0),
-        mock.patch.object(lifecycle.tempfile, "TemporaryDirectory", side_effect=track_temporary_directory),
-        mock.patch.object(lifecycle.subprocess, "run", side_effect=timeout_suite),
+        mock.patch.object(keycloakctl_local_gates, "run", return_value=0),
+        mock.patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0),
+        mock.patch.object(keycloakctl_local_gates.tempfile, "TemporaryDirectory", side_effect=track_temporary_directory),
+        mock.patch.object(keycloakctl_local_gates.subprocess, "run", side_effect=timeout_suite),
     ):
       try:
         result = lifecycle.run_python_tests()
@@ -901,6 +901,32 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertIn("--allow-live", result.stderr)
 
   def test_plan_is_json_and_uses_the_canonical_python_suite(self):
+    stages = dict(lifecycle.core_test_stages())
+    module_prefix = [sys.executable, "-m", "scripts.keycloakctl_local_gates"]
+    self.assertEqual(module_prefix + ["verify-surefire"], stages["surefire"])
+    self.assertEqual(module_prefix + ["python-tests"], stages["python-tests"])
+    self.assertEqual(module_prefix + ["python-compile"], stages["python-compile"])
+    plan_steps = {step["name"]: step["command"] for step in lifecycle.plan("offline")["steps"]
+                  if "command" in step}
+    self.assertEqual(module_prefix + ["verify-provider"], plan_steps["provider-service-registration"])
+    self.assertEqual(module_prefix + ["diff-check"], plan_steps["diff-check"])
+    self.assertTrue(all("scripts/lifecycle.py" not in command for command in stages.values()
+                        if command is not None))
+
+  def test_lifecycle_compatibility_gate_functions_delegate_to_keycloakctl(self):
+    checks = (
+        ("verify_surefire", "verify_surefire_reports", 7),
+        ("run_python_tests", "run_python_tests", 8),
+        ("compile_sources", "compile_sources", 9),
+        ("verify_provider", "verify_provider_registration", 10),
+        ("diff_check", "verify_diff_check", 11),
+    )
+    for compatibility_name, owner_name, status in checks:
+      with self.subTest(gate=compatibility_name), \
+          mock.patch.object(keycloakctl_local_gates, owner_name, return_value=status) as owner:
+        self.assertEqual(status, getattr(lifecycle, compatibility_name)())
+      owner.assert_called_once_with(root=lifecycle.ROOT)
+
     result = self.run_cli("run", "offline", "--plan", "--json")
 
     self.assertEqual(0, result.returncode, result.stderr)
