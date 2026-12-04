@@ -2765,6 +2765,14 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("`./keycloakctl images cleanup|pin|unpin|extend`", migration_map)
     self.assertIn("same `keycloakctl acceptance --profile offline` profile", migration_map)
     self.assertNotIn("no keycloakctl-owned build receipt", migration_map)
+    criterion_two = next(line for line in migration_map.splitlines() if line.startswith("| 2."))
+    self.assertIn("scripts/keycloakctl_local_gates.py", criterion_two)
+    self.assertIn("legacy lifecycle plans/compatibility wrappers route those stages", criterion_two)
+    for remaining in ("Preflight", "full local profile orchestration", "wallet-login qualification",
+                      "remote-test-host", "characterization tests still import/read"):
+      self.assertIn(remaining, criterion_two)
+    self.assertIn("Partial (local gate ownership migrated;", criterion_two)
+    self.assertNotIn("self-dispatched stages (`python-tests`, Surefire, preflight", criterion_two)
     for relative in (
         "README.md",
         "CONTRIBUTING.md",
@@ -2833,10 +2841,13 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("The first canonical `./keycloakctl acceptance --profile offline` run on the v6 candidate failed at `python-tests`", migration_map)
     self.assertIn("This single-origin candidate's canonical offline receipt `target/keycloakctl/acceptance/69569580deba40cdbccccd4cb03e179f.json` records source revision `0c3d1779cdf006381d1d9318bd13b67b8b2870ef`, dirty-tree fingerprint `c3360f49ee466c0d3eceb253ad25a6b4022b9c0137e5106980207d5210335bbd`, all stages through provider/RP fixture image builds passed, and `image-smoke` failed; cleanup was `not_run`. The receipt does not qualify the current worktree snapshot.", migration_map)
     self.assertIn("The failure root cause is unknown; do not infer it from the phase label.", migration_map)
-    self.assertIn("The candidate's focused unit suites pass, but are not a replacement for canonical acceptance.", migration_map)
+    self.assertIn("The first full 805-test Python suite run at code commit `cb2e8b76af32b7a517f56dc22f18bc1200786223` had one error and one failure because two source-coupled tests still expected the canonical inventory in `scripts/lifecycle.py`", migration_map)
+    self.assertIn("commit `b42d610d0c6239a3c24ebbf84a2680672e31559d` updates those assertions to `scripts/keycloakctl_local_gates.py`", migration_map)
+    self.assertIn("Rerunning `PYTHONDONTWRITEBYTECODE=1 TMPDIR=/home/ben/.hermes/cache/scratch python3.11 -m scripts.keycloakctl_local_gates python-tests` at that exact HEAD ran 805 tests in 168.023s and passed.", migration_map)
+    self.assertIn("This verifies the canonical Python gate only; no full `./keycloakctl acceptance --profile offline` run or durable offline acceptance receipt exists for this source snapshot.", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json`", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`", migration_map)
-    self.assertIn("| Partial (local acceptance is candidate-bound; hosted PR acceptance and broader Issue #74 criteria remain separate open gates) |", migration_map)
+    self.assertIn("| Partial (canonical Python-gate evidence only; full local acceptance, hosted PR acceptance, and broader Issue #74 criteria remain separate open gates) |", migration_map)
     self.assertNotIn("current candidate is unqualified", migration_map)
     self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
     self.assertIn("Both shims now use `sys.executable`.", migration_map)
