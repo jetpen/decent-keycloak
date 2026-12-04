@@ -5,22 +5,127 @@
   "description": "Local input only; assigned operator identifiers and scope are opaque and unauthenticated. It does not encode approval expiry windows or imply authorization.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["document_type", "schema_version", "profile", "scope", "operations", "case_ids", "assigned_operators"],
+  "required": [
+    "document_type",
+    "schema_version",
+    "profile",
+    "scope",
+    "operations",
+    "case_ids",
+    "assigned_operators"
+  ],
   "properties": {
-    "document_type": {"const": "keycloakctl-local-run-plan"},
-    "schema_version": {"type": "integer", "enum": [1, 2, 3]},
-    "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
-    "scope": {"const": "local-only"},
-    "operations": {"$ref": "#/$defs/operations"},
-    "planned_remote_operations": {"enum": [["publish"], ["publish", "deploy"]]},
-    "case_ids": {"$ref": "#/$defs/profileCases"},
-    "assigned_operators": {"$ref": "#/$defs/assignedOperators"},
-    "window": {"$ref": "#/$defs/window"}
+    "document_type": {
+      "const": "keycloakctl-local-run-plan"
+    },
+    "schema_version": {
+      "type": "integer",
+      "enum": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "profile": {
+      "enum": [
+        "dev",
+        "ci",
+        "readiness",
+        "qualification"
+      ]
+    },
+    "scope": {
+      "const": "local-only"
+    },
+    "operations": {
+      "$ref": "#/$defs/operations"
+    },
+    "planned_remote_operations": {
+      "enum": [
+        [
+          "publish"
+        ],
+        [
+          "publish",
+          "deploy"
+        ]
+      ]
+    },
+    "remote_operations": {
+      "enum": [
+        [],
+        [
+          "preflight",
+          "publish",
+          "deploy",
+          "configure",
+          "verify-readiness"
+        ],
+        [
+          "preflight",
+          "publish",
+          "deploy",
+          "configure",
+          "integration-test",
+          "verify-qualification"
+        ]
+      ],
+      "description": "schema-v4: exact profile-scoped normal-operation allowlist; teardown is separately cleanup-scoped"
+    },
+    "case_ids": {
+      "$ref": "#/$defs/profileCases"
+    },
+    "assigned_operators": {
+      "$ref": "#/$defs/assignedOperators"
+    },
+    "window": {
+      "$ref": "#/$defs/window"
+    },
+    "cleanup_operations": {
+      "enum": [
+        [
+          "teardown"
+        ]
+      ],
+      "description": "schema-v4: separate cleanup-only scope; not owner approval or resource readback"
+    }
   },
   "$defs": {
     "requiredCaseIds": {
       "type": "array",
-      "prefixItems": [{"const": "LOGIN-01"}, {"const": "TLS-01"}, {"const": "TLS-02"}, {"const": "NEG-01"}, {"const": "NEG-02"}, {"const": "NEG-03"}, {"const": "NEG-04"}, {"const": "NEG-05"}, {"const": "NEG-06"}, {"const": "NEG-07"}],
+      "prefixItems": [
+        {
+          "const": "LOGIN-01"
+        },
+        {
+          "const": "TLS-01"
+        },
+        {
+          "const": "TLS-02"
+        },
+        {
+          "const": "NEG-01"
+        },
+        {
+          "const": "NEG-02"
+        },
+        {
+          "const": "NEG-03"
+        },
+        {
+          "const": "NEG-04"
+        },
+        {
+          "const": "NEG-05"
+        },
+        {
+          "const": "NEG-06"
+        },
+        {
+          "const": "NEG-07"
+        }
+      ],
       "items": false,
       "minItems": 10,
       "maxItems": 10,
@@ -28,21 +133,38 @@
     },
     "profileCases": {
       "oneOf": [
-        {"$ref": "#/$defs/requiredCaseIds"},
-        {"type": "array", "maxItems": 0}
+        {
+          "$ref": "#/$defs/requiredCaseIds"
+        },
+        {
+          "type": "array",
+          "maxItems": 0
+        }
       ]
     },
-    "operations": {"const": ["local-preflight", "local-build", "local-test"]},
+    "operations": {
+      "const": [
+        "local-preflight",
+        "local-build",
+        "local-test"
+      ]
+    },
     "assignedOperators": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["principals", "scope_ref"],
+      "required": [
+        "principals",
+        "scope_ref"
+      ],
       "properties": {
         "principals": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {"type": "string", "minLength": 1},
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
           "description": "Opaque per-run assigned operator identifiers; not authenticated."
         },
         "scope_ref": {
@@ -56,17 +178,40 @@
       "type": "object",
       "description": "This schema declares canonical UTC date-time syntax and the date-time format. Draft 2020-12 format is an annotation unless consumers enable a format checker; consumers must enforce calendar validity. keycloakctl full enables its strict checker and enforces chronological interval relationships.",
       "additionalProperties": false,
-      "required": ["starts_at", "ends_at", "cleanup_grace"],
+      "required": [
+        "starts_at",
+        "ends_at",
+        "cleanup_grace"
+      ],
       "properties": {
-        "starts_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
-        "ends_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
+        "starts_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])",
+          "format": "date-time"
+        },
+        "ends_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])",
+          "format": "date-time"
+        },
         "cleanup_grace": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["starts_at", "ends_at"],
+          "required": [
+            "starts_at",
+            "ends_at"
+          ],
           "properties": {
-            "starts_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"},
-            "ends_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])", "format": "date-time"}
+            "starts_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])",
+              "format": "date-time"
+            },
+            "ends_at": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?Z(?![\\s\\S])",
+              "format": "date-time"
+            }
           }
         }
       }
@@ -74,33 +219,326 @@
   },
   "allOf": [
     {
-      "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
-      "then": {"required": ["window"], "not": {"required": ["planned_remote_operations"]}}
-    },
-    {
-      "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
       "then": {
-        "required": ["planned_remote_operations", "window"],
-        "properties": {"profile": {"enum": ["readiness", "qualification"]},
-                       "planned_remote_operations": {"const": ["publish"]}}
+        "required": [
+          "window"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "planned_remote_operations"
+              ]
+            },
+            {
+              "required": [
+                "remote_operations"
+              ]
+            }
+          ]
+        }
       }
     },
     {
-      "if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 2
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
       "then": {
-        "required": ["planned_remote_operations"],
-        "not": {"required": ["window"]},
-        "properties": {"profile": {"enum": ["readiness", "qualification"]},
-                       "planned_remote_operations": {"const": ["publish", "deploy"]}}
+        "required": [
+          "planned_remote_operations",
+          "window"
+        ],
+        "not": {
+          "required": [
+            "remote_operations"
+          ]
+        },
+        "properties": {
+          "profile": {
+            "enum": [
+              "readiness",
+              "qualification"
+            ]
+          },
+          "planned_remote_operations": {
+            "const": [
+              "publish"
+            ]
+          }
+        }
       }
     },
     {
-      "if": {"properties": {"profile": {"enum": ["dev", "ci", "readiness"]}}, "required": ["profile"]},
-      "then": {"properties": {"case_ids": {"const": []}}}
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 3
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "required": [
+          "planned_remote_operations"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "window"
+              ]
+            },
+            {
+              "required": [
+                "remote_operations"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "profile": {
+            "enum": [
+              "readiness",
+              "qualification"
+            ]
+          },
+          "planned_remote_operations": {
+            "const": [
+              "publish",
+              "deploy"
+            ]
+          }
+        }
+      }
     },
     {
-      "if": {"properties": {"profile": {"const": "qualification"}}, "required": ["profile"]},
-      "then": {"properties": {"case_ids": {"$ref": "#/$defs/requiredCaseIds"}}}
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 4
+          }
+        },
+        "required": [
+          "schema_version"
+        ]
+      },
+      "then": {
+        "required": [
+          "remote_operations",
+          "cleanup_operations"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "window"
+              ]
+            },
+            {
+              "required": [
+                "planned_remote_operations"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "profile": {
+            "enum": [
+              "readiness",
+              "qualification"
+            ]
+          },
+          "remote_operations": {
+            "enum": [
+              [],
+              [
+                "preflight",
+                "publish",
+                "deploy",
+                "configure",
+                "verify-readiness"
+              ],
+              [
+                "preflight",
+                "publish",
+                "deploy",
+                "configure",
+                "integration-test",
+                "verify-qualification"
+              ]
+            ]
+          },
+          "cleanup_operations": {
+            "const": [
+              "teardown"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 4
+          },
+          "profile": {
+            "const": "readiness"
+          }
+        },
+        "required": [
+          "schema_version",
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "remote_operations": {
+            "enum": [
+              [],
+              [
+                "preflight",
+                "publish",
+                "deploy",
+                "configure",
+                "verify-readiness"
+              ]
+            ]
+          },
+          "cleanup_operations": {
+            "const": [
+              "teardown"
+            ]
+          },
+          "profile": {
+            "const": "readiness"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "enum": [
+              "dev",
+              "ci"
+            ]
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "remote_operations"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "enum": [
+              "dev",
+              "ci",
+              "readiness"
+            ]
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "case_ids": {
+            "const": []
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "const": "qualification"
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "case_ids": {
+            "$ref": "#/$defs/requiredCaseIds"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 4
+          },
+          "profile": {
+            "const": "qualification"
+          }
+        },
+        "required": [
+          "schema_version",
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "remote_operations": {
+            "enum": [
+              [],
+              [
+                "preflight",
+                "publish",
+                "deploy",
+                "configure",
+                "integration-test",
+                "verify-qualification"
+              ]
+            ]
+          },
+          "cleanup_operations": {
+            "const": [
+              "teardown"
+            ]
+          },
+          "profile": {
+            "const": "qualification"
+          }
+        }
+      }
     }
   ]
 }

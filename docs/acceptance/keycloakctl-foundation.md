@@ -200,7 +200,7 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 ## Historical remote-phase design reference (superseded by the adopted #73 run-intent contract)
 
-The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A bounded `publish` command now transfers exact pinned image IDs and writes/readbacks atomic write-once target manifests; this is fake-tested only, not a live transfer. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred.
+The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A prior implementation transfer-tested with fakes and wrote/read back atomic write-once target manifests, but publish is now deferred before any transfer or manifest creation because no authenticated owner-status reader exists. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred.
 
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
@@ -248,12 +248,8 @@ The historical sequence for qualification includes preparation through `configur
 
 Live-profile `preflight`, `publish`, `deploy`, `configure`, live
 `integration-test`, `verify readiness|qualification`, and `teardown` require
-`--allow-live` on that invocation. `full` has no live phase.
-`publish` has a bounded write-once manifest implementation but its real transfer
-has not been exercised; separate external owner approval is still mandatory.
-`promote` instead requires `--allow-publish`. Neither flag is persisted or
-substitutes for separately scoped human approval. Readiness, deploy, configure,
-qualification, teardown and promotion remain unavailable through this CLI.
+`--allow-live` on that invocation. `full` locally validates inputs, runs local preflight/build/test, seals the local intent, and stops; it does not invoke the standalone remote read-only preflight probe. The standalone `preflight` command for readiness/qualification may perform those probes only with its own per-invocation checks. `full` has no live phase.
+`publish` is deferred/unavailable before any transfer or remote manifest creation: the CLI lacks an authenticated active owner-status reader, and opaque approval references plus `--allow-live` do not authenticate current approval. A prior fake-tested implementation and its transfer logic are historical only. External owner approval remains mandatory for any future live phase.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,

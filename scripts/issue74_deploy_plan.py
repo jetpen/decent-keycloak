@@ -66,14 +66,27 @@ def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
   intent = _parse(intent_raw)
   test_config = _parse(config_raw)
   keycloakctl_cli.validate_config(test_config, intent.get("profile"))
-  scope = intent.get("planned_remote_operations") if type(intent) is dict else None
+  scope = (intent.get("planned_remote_operations") if type(intent) is dict
+           and intent.get("schema_version") in (2, 3) else
+           intent.get("remote_operations") if type(intent) is dict else None)
+  version = intent.get("schema_version") if type(intent) is dict else None
+  profile = intent.get("profile") if type(intent) is dict else None
+  expected_v4_scope = (list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE[profile])
+                       if profile in keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE else None)
+  cleanup_only_v4_scope = (version == 4 and scope == []
+                            and intent.get("cleanup_operations") == ["teardown"])
+  expected_scope = expected_v4_scope if version == 4 else (["publish"] if version == 2 else ["publish", "deploy"])
   if (type(intent) is not dict or intent.get("run_id") != run_id
-      or type(intent.get("schema_version")) is not int or intent.get("schema_version") not in (2, 3)
+      or type(version) is not int or version not in (2, 3, 4)
       or intent.get("profile") not in ("readiness", "qualification")
       or intent.get("scope") != "local-only" or intent.get("status") != "verified"
-      or (scope != ["publish"] and scope != ["publish", "deploy"])
-      or (intent.get("schema_version") == 2 and (scope != ["publish"] or "window" not in intent))
-      or (intent.get("schema_version") == 3 and (scope != ["publish", "deploy"] or "window" in intent))
+      or (version in (2, 3) and (scope != expected_scope
+                                 or "remote_operations" in intent))
+      or (version == 4 and ((scope != expected_v4_scope and not cleanup_only_v4_scope)
+                            or intent.get("cleanup_operations") != ["teardown"]
+                            or "window" in intent or "planned_remote_operations" in intent))
+      or (version == 2 and "window" not in intent)
+      or (version in (3, 4) and "window" in intent)
       or intent.get("operations") != ["local-preflight", "local-build", "local-test"]
       or intent.get("config_sha256") != sha256(config_raw).hexdigest()
       or type(intent.get("target")) is not dict
@@ -94,7 +107,7 @@ def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
   instant = utc_now() if now is None else now
   if instant.tzinfo is None or instant.utcoffset() is None:
     raise ValueError
-  # V3 approval has no expiry window; active/revoked/superseded state is
+  # V3/v4 approval has no expiry window; active/revoked/superseded state is
   # manually checked out of band and never inferred from this local record.
   return intent
 

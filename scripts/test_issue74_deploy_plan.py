@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scripts import issue74_deploy_plan as deploy_plan
+from scripts import keycloakctl_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "a" * 32
@@ -98,22 +99,61 @@ class DeployPlanTest(unittest.TestCase):
     with self.assertRaises(deploy_plan.DeployPlanRejected):
       deploy_plan.build_plan("b" * 32, self.intent, CONFIG)
 
-  def test_v1_v2_publish_and_deploy_full_flows_keep_their_historical_window_bindings(self):
-    from scripts import keycloakctl_cli as cli
-    for version, scope in ((1, None), (2, ["publish"])):
-      with self.subTest(version=version):
-        document = intent_document()
-        document["schema_version"] = version
-        if scope is None:
-          document.pop("planned_remote_operations", None)
-        else:
-          document["planned_remote_operations"] = scope
-        document["window"] = {"starts_at": "2026-12-01T00:00:00Z", "ends_at": "2026-12-01T01:00:00Z",
-            "cleanup_grace": {"starts_at": "2026-12-01T01:00:00Z", "ends_at": "2026-12-01T01:15:00Z"}}
-        raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
-        cli.validate_run_intent_document(document)
-        self.assertIn(b'"window"', raw)
-        self.assertNotEqual(b"", raw)
+  def test_v4_deploy_plan_persists_and_reads_back_cleanup_only_intent_scope(self):
+    document = intent_document()
+    document["schema_version"] = 4
+    document.pop("planned_remote_operations")
+    document.pop("window", None)
+    document["remote_operations"] = []
+    document["cleanup_operations"] = ["teardown"]
+    keycloakctl_cli.validate_run_intent_document(document)
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    intent_path = self.run_directory / "run-intent.json"
+    intent_path.write_bytes(raw)
+    intent_path.chmod(0o600)
+    sealed_intent_raw = intent_path.read_bytes()
+    self.assertEqual(raw, sealed_intent_raw)
+
+    now = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)
+    with patch.object(deploy_plan, "utc_now", return_value=now):
+      plan = deploy_plan.persist_plan(RUN, sealed_intent_raw, CONFIG, root=self.root)
+      readback = deploy_plan.read_plan(RUN, sealed_intent_raw, CONFIG, root=self.root)
+
+    self.assertEqual(plan, readback)
+    self.assertEqual("local-intent-only", readback["status"])
+    self.assertEqual(TARGET, readback["target"])
+    self.assertEqual("sha256:" + "1" * 64, readback["resources"][0]["image_id"])
+
+  def test_v4_deploy_plan_accepts_full_run_allowlist_and_rejects_scope_mutations(self):
+    allowed = ["preflight", "publish", "deploy", "configure", "verify-readiness", "teardown"]
+    document = intent_document()
+    document["schema_version"] = 4
+    document.pop("planned_remote_operations")
+    document.pop("window", None)
+    document["remote_operations"] = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+    document["cleanup_operations"] = ["teardown"]
+    allowed = document["remote_operations"]
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    self.assertEqual(TARGET, deploy_plan._validate_intent(RUN, raw, CONFIG)["target"])
+    for mutation in (
+        lambda value: value.update(remote_operations=["publish", "deploy", "configure"]),
+        lambda value: value.update(remote_operations=["verify-readiness", "configure", "deploy", "publish"]),
+        lambda value: value.update(remote_operations=["publish", "deploy", "configure", "verify-readiness", "teardown"]),
+    ):
+      candidate = copy.deepcopy(document)
+      mutation(candidate)
+      candidate_raw = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode("ascii")
+      with self.subTest(candidate=candidate), self.assertRaises(deploy_plan.DeployPlanRejected):
+        deploy_plan.build_plan(RUN, candidate_raw, CONFIG)
+    qualification = copy.deepcopy(document)
+    qualification["profile"] = "qualification"
+    qualification["case_ids"] = ["LOGIN-01", "TLS-01", "TLS-02", *(f"NEG-{number:02d}" for number in range(1, 8))]
+    qualification["remote_operations"] = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"])
+    qualification["cleanup_operations"] = ["teardown"]
+    qualification_config = CONFIG.replace(b"readiness", b"qualification")
+    qualification["config_sha256"] = sha256(qualification_config).hexdigest()
+    qualification_raw = json.dumps(qualification, sort_keys=True, separators=(",", ":")).encode("ascii")
+    self.assertEqual(TARGET, deploy_plan._validate_intent(RUN, qualification_raw, qualification_config)["target"])
 
   def test_plan_rejects_wrong_scope_changed_config_wrong_target_or_wrong_image(self):
     mutations = (
