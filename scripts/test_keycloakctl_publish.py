@@ -141,7 +141,7 @@ class PublishDispatchTest(unittest.TestCase):
   def test_deploy_requires_per_invocation_authorization_before_state_or_helpers(self):
     from scripts import issue74_deploy_plan
     before = self._state_files()
-    for extra in ((), ("--allow-live",),
+    for extra in ((),
                   ("--allow-live", "--approval-ref", "audit-only"),
                   ("--allow-live", "--approval-sha256", "a" * 64),
                   ("--allow-live", "--approval-ref", "audit-only", "--approval-sha256", "bad")):
@@ -164,9 +164,9 @@ class PublishDispatchTest(unittest.TestCase):
           patch.object(cli, "perform_preflight", side_effect=AssertionError("deploy reached preflight")),
           redirect_stdout(io.StringIO()) as output, redirect_stderr(self.stderr)):
       result = cli.main(["deploy", "--run-id", self.run_id, "--config", str(self.config_path),
-          "--allow-live", "--approval-ref", "audit-only", "--approval-sha256", "a" * 64])
+          "--allow-live"])
     self.assertEqual(3, result, self.stderr.getvalue())
-    self.assertIn("deploy execution withheld", self.stderr.getvalue())
+    self.assertIn("remote resource adapter is not implemented", self.stderr.getvalue())
     self.assertNotIn("audit-only", output.getvalue() + self.stderr.getvalue())
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
     record = json.loads((run_dir / issue74_deploy_plan.FILENAME).read_bytes())
@@ -208,7 +208,7 @@ class PublishDispatchTest(unittest.TestCase):
       result = self._deploy("--allow-live", "--approval-ref", "audit-only",
           "--approval-sha256", "a" * 64)
     self.assertEqual(3, result)
-    self.assertIn("deploy execution withheld", self.stderr.getvalue())
+    self.assertIn("remote resource adapter is not implemented", self.stderr.getvalue())
     record = json.loads((run_dir / issue74_deploy_plan.FILENAME).read_bytes())
     self.assertEqual("local-intent-only", record["status"])
     self.assertEqual(2, len(record["resources"]))
@@ -284,11 +284,10 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual(2, intent["schema_version"])
     self.assertEqual(["publish"], intent["planned_remote_operations"])
 
-  def test_missing_or_malformed_authorization_has_zero_calls_and_no_publish_state(self):
+  def test_missing_authorization_or_malformed_legacy_metadata_fails_closed(self):
     before = self._state_files()
     invalid_args = (
         (),
-        ("--allow-live",),
         ("--allow-live", "--approval-ref", "audit-only"),
         ("--allow-live", "--approval-sha256", "a" * 64),
         ("--allow-live", "--approval-ref", "audit-only", "--approval-sha256", "bad"),
@@ -671,21 +670,20 @@ class PublishDispatchTest(unittest.TestCase):
         "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
-    self.assertIn("deferred/unavailable", contributing)
-    self.assertIn("no authenticated active-approval status reader", contributing)
-    self.assertIn("no transfer or manifest write", contributing)
+    self.assertIn("remote verbs remain unavailable because their adapters and verified readbacks are incomplete", contributing)
+    self.assertIn("--allow-live` is the operator's explicit per-invocation authorization", contributing)
+    self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
 
-  def test_publish_without_authenticated_owner_status_reader_fails_before_transfer(self):
+  def test_publish_flag_alone_reaches_unimplemented_transfer_boundary(self):
     calls = []
     with (patch.object(cli, "transfer_publish_image", create=True,
                        side_effect=lambda *args, **kwargs: calls.append(args)),
           redirect_stdout(io.StringIO()) as output,
           redirect_stderr(self.stderr)):
-      result = self._publish("--allow-live", "--approval-ref", "audit-only",
-                             "--approval-sha256", "a" * 64)
+      result = self._publish("--allow-live")
     self.assertEqual(3, result)
-    self.assertIn("no authenticated owner-status reader", self.stderr.getvalue())
+    self.assertIn("remote transfer adapter is not implemented", self.stderr.getvalue())
     self.assertEqual([], calls)
     self.assertEqual("", output.getvalue())
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id

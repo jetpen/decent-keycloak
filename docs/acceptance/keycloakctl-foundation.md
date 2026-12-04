@@ -112,7 +112,8 @@ must match, in addition to the exact-byte SHA-256 bindings. The standalone
 schemas validate the fields' individual syntax; the CLI enforces equality.
 Neither comparison nor validation rewrites inputs or prior records. A changed
 bound config requires a new reviewed baseline revision, and changed bound
-config or source requires a new run-intent and separate current approval.
+config or source requires a new run-intent. Each remote invocation separately
+requires `--allow-live` authorization to initiate its bound action.
 
 Read-only `preflight` is repeatable for local and live profiles. For local
 `dev`/`ci` runs, it requires Python 3.11.13, Java 21, Maven, and Git, then validates
@@ -170,9 +171,11 @@ and management listeners (including health/metrics) private; do not expose a
 catch-all `/keycloak` backend or broaden routes to get a check to pass.
 
 Before loading live-profile preflight config or invoking any probe, the CLI
-requires `--allow-live` and the approval reference/hash on that invocation. The
-operator must separately verify active owner approval for those exact inputs
-and scope. After local artifact checks, the current adapter checks local
+requires `--allow-live` on that invocation. Supplying it is explicit
+authorization to initiate the bound remote operation, including read-only
+preflight; it may start `tailscale ssh` and trigger Tailscale authentication.
+Tailscale authentication establishes transport identity and target access, not
+additional approval. After local artifact checks, the current adapter checks local
 `tailscale version` and `podman --version`, and uses read-only `tailscale ssh`
 for `tailscale status --json` and `podman info --format json`. It binds the
 observed node ID, DNS name, and IP to the checked target and requires rootless
@@ -189,8 +192,9 @@ For `dev`, `ci`, `readiness`, and `qualification`, `full` validates the
 run-plan, performs local preflight, build, and test, seals the local run-intent,
 and stops before `publish` or any other remote mutation. The readiness and
 qualification profile names select input scope only; neither executes live
-readiness or qualification work. A sealed intent is not owner approval. The new
-run-plan and intent schemas declare canonical UTC date-time syntax and
+readiness or qualification work. The sealed intent constrains operation scope;
+the per-invocation `--allow-live` flag separately authorizes initiation and is
+not persisted. The new run-plan and intent schemas declare canonical UTC date-time syntax and
 `date-time` format, but Draft 2020-12 treats format as annotation by default; use
 a format checker to reject invalid calendar dates. This CLI does so, and checks
 chronology at runtime with exact fractional precision.
@@ -200,7 +204,7 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 ## Historical remote-phase design reference (superseded by the adopted #73 run-intent contract)
 
-The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A prior implementation transfer-tested with fakes and wrote/read back atomic write-once target manifests, but publish is now deferred before any transfer or manifest creation because no authenticated owner-status reader exists. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred.
+The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred because their execution adapters and verified readbacks are incomplete; absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract.
 
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
@@ -248,8 +252,21 @@ The historical sequence for qualification includes preparation through `configur
 
 Live-profile `preflight`, `publish`, `deploy`, `configure`, live
 `integration-test`, `verify readiness|qualification`, and `teardown` require
-`--allow-live` on that invocation. `full` locally validates inputs, runs local preflight/build/test, seals the local intent, and stops; it does not invoke the standalone remote read-only preflight probe. The standalone `preflight` command for readiness/qualification may perform those probes only with its own per-invocation checks. `full` has no live phase.
-`publish` is deferred/unavailable before any transfer or remote manifest creation: the CLI lacks an authenticated active owner-status reader, and opaque approval references plus `--allow-live` do not authenticate current approval. A prior fake-tested implementation and its transfer logic are historical only. External owner approval remains mandatory for any future live phase.
+`--allow-live` on that invocation. The flag is explicit authorization to
+initiate the bound remote operation and may trigger Tailscale authentication;
+Tailscale identity verification is transport authentication, not a separate
+approval gate. Optional legacy approval-reference/hash flags are not required
+and do not authorize actions. `full` locally validates inputs, runs local
+preflight/build/test, seals the local intent, and stops; it does not invoke the
+standalone remote read-only preflight probe. The standalone `preflight`
+command for readiness/qualification may perform those probes only with its own
+per-invocation `--allow-live`. `full` has no live phase.
+`publish` remains unavailable because the remote transfer adapter is not
+implemented; no transfer or remote manifest is created. Deploy only writes and
+reads back a local plan; it does not start containers or call Tailscale. Remote
+configure, integration testing, readiness/qualification verification, and
+teardown remain unavailable until their concrete adapters and exact readbacks
+are implemented. No remote operation has been executed by this offline slice.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,
