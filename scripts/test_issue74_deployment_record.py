@@ -179,7 +179,10 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertIn("observed-record producer", criterion_nine)
     self.assertIn("public command fails closed with unavailable status", criterion_nine)
     self.assertIn("does not claim deployment", criterion_nine)
-    self.assertIn("\n| 7. Separately authorized readiness run | None; no readiness or authorization claim. | Open |", migration_map)
+    self.assertIn("The CLI neither requires nor checks an external approval or revocation/supersession status;", migration_map)
+    self.assertIn("with any remote probe requiring `--allow-live` on that invocation", migration_map)
+    self.assertNotIn("Revocation/supersession remains an out-of-band check", migration_map)
+    self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | None; no readiness run or remote action has been performed. | Open |", migration_map)
     self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)
 
 

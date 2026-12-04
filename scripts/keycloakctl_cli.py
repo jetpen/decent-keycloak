@@ -57,7 +57,7 @@ PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
-  "publish": "deferred/unavailable: transfer requires an authenticated active owner-status reader; no transfer or remote manifest is created",
+  "publish": "deferred/unavailable: remote image transfer is not implemented; no transfer or remote manifest is created",
   "deploy": "deferred/unavailable: a checked local plan is not a deployment; remote services are not started",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
@@ -890,11 +890,11 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
 
 
 def perform_publish(args, state: dict, config: dict | None) -> None:
-  """Fail closed until the current owner-approval status can be verified."""
+  """Fail closed because remote image transfer is not implemented yet."""
   if config is None:
     raise Rejected("publish requires --config")
   publish_target_and_intent(state, config)
-  raise Unavailable("publish execution withheld; no authenticated owner-status reader exists")
+  raise Unavailable("publish execution unavailable; remote transfer adapter is not implemented")
 
 
 def new_run(args) -> tuple[dict, dict]:
@@ -914,10 +914,13 @@ def authorize(phase: str, args) -> None:
   if phase in LIVE_PHASES or phase == "preflight":
     if not args.allow_live:
       raise Rejected(f"{phase} requires --allow-live on this invocation")
+    # Optional legacy audit fields are not approval and do not grant scope.
     reference = getattr(args, "approval_ref", None)
     digest = getattr(args, "approval_sha256", None)
-    if (reference is None) != (digest is None) or not reference or re.fullmatch(r"[0-9a-fA-F]{64}", digest or "") is None:
-      raise Rejected(f"{phase} requires an approval reference and 64-character SHA-256")
+    if ((reference is not None or digest is not None)
+        and ((reference is None) != (digest is None) or not reference
+             or re.fullmatch(r"[0-9a-fA-F]{64}", digest or "") is None)):
+      raise Rejected(f"{phase} has invalid optional legacy audit metadata")
   if phase == "promote" and not args.allow_publish:
     raise Rejected("promote requires --allow-publish on this invocation")
 
@@ -986,7 +989,7 @@ def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> No
     if args is None:
       raise Rejected("deploy requires --config")
     execute_deploy_plan(state, config, args)
-    raise Unavailable("deploy execution withheld; no authenticated remote observer or resource adapter exists")
+    raise Unavailable("deploy execution unavailable; remote resource adapter is not implemented")
   if phase == "preflight":
     if state["profile"] in LOCAL_PROFILES:
       perform_local_preflight(config, state["profile"])
@@ -1939,35 +1942,46 @@ those remote probes.
 
 Remote-mutating/resuming commands are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-The documented future owner process removes approval-expiry windows; schema v4 uses distinct normal-operation and cleanup-only teardown scopes, v3 binds no `window`, and v1/v2 remain historical formats. The CLI has no active owner-status reader. `publish` is deferred/unavailable until active approval can be checked before each image transfer; no transfer or publish manifest is produced. `deploy` writes
+Schema v4 uses distinct normal-operation and cleanup-only teardown scopes, v3
+binds no `window`, and v1/v2 remain historical formats. `--allow-live` on the
+current invocation is sufficient authorization to initiate its one run-intent-
+bound operation. This may start Tailscale SSH and trigger Tailscale
+authentication; that authentication establishes transport identity, not an
+additional approval. No external approval record, reference/hash, or status
+reader is required. Optional `--approval-ref`/`--approval-sha256` legacy
+metadata is not required and does not authorize an action. `publish` is deferred
+because remote transfer is not implemented; no transfer or publish manifest is
+produced. `deploy` writes
 and reads back a v3/v4 run-intent-bound local plan for exact provider/RP resources, then exits unavailable: no containers
 start, no Tailscale command runs, and the plan is not evidence of deployment.
-Teardown still has no authenticated observer or remote adapter. Before any
-remote-mutating invocation, an
-operator must verify current active owner approval out of band for the exact
-artifact hashes, target, operations/cases, and any owner-defined validity
-conditions. The owner-directed design has removed intent-bound expiry windows.
-Supply `--approval-ref REF` plus `--approval-sha256 HASH` (64 hexadecimal characters)
-and `--allow-live`. The reference and hash are opaque audit references only:
-they are not authentication or scope verification; no approval is inferred
-from their values. The pair is not persisted or echoed. `--allow-live` is an
-additional per-invocation gate, not owner approval.
+Teardown still has no exact-resource observer or remote adapter. Every remote
+invocation is separately authorized by its own `--allow-live`; authorization is
+not persisted. Commands fail before mutation unless the authenticated target
+matches the sealed run-intent.
 `promote --allow-publish` is a separate existing registry publication gate,
-not environment approval.
+unrelated to remote Keycloak actions.
 
 The offline acceptance profile runs provider and RP fixture image builds/smokes,
 retains local images, and records cleanup as not run.
-Issue #74 remains incomplete.
-No remote or live operation is authorized by this CLI help.
+Issue #74 remains incomplete. Each remote action is authorized only when its
+invocation supplies `--allow-live`; no remote adapters are currently available.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
                   formatter_class=argparse.RawDescriptionHelpFormatter)
   commands = parser.add_subparsers(dest="command", required=True)
-  authorization_help = (" Remote operations, including readiness/qualification preflight probes, require active owner approval "
-                        "verified out of band for exact artifact hashes, target, operations/cases, and any owner-defined validity "
-                        "conditions; owner-directed design has removed intent-bound expiry windows. Supply "
-                        "--approval-ref REF, --approval-sha256 HASH, and --allow-live. References are audit-only, "
-                        "not authentication; values are not persisted or echoed.")
+  authorization_help = (" --allow-live on this invocation is sufficient authorization to initiate its one "
+                        "run-intent-bound remote operation. It may start Tailscale SSH and prompt for "
+                        "Tailscale authentication, which verifies transport identity rather than approval. "
+                        "Optional legacy --approval-ref/--approval-sha256 metadata is not required and does "
+                        "not authorize an action.")
+  def add_live_authorization_arguments(command):
+    command.add_argument("--allow-live", action="store_true",
+                         help="authorize initiating this bound remote operation")
+    command.add_argument("--approval-ref", metavar="REF",
+                         help="optional legacy audit metadata; not required or authorization")
+    command.add_argument("--approval-sha256", metavar="HASH",
+                         help="optional legacy audit metadata; not required or authorization")
+
   descriptions = {"setup": "prepare or reopen a local run", "validate-config": "validate non-secret JSON offline",
                   "validate-artifacts": "validate adopted-design baseline/projection artifacts offline",
                   "acceptance": "run local acceptance stages and write a durable receipt",
@@ -1996,11 +2010,7 @@ No remote or live operation is authorized by this CLI help.
     if name == "deploy":
       command.add_argument("--config", required=True, metavar="FILE",
                            help="same exact non-secret runtime config used to seal the run")
-      command.add_argument("--allow-live", action="store_true", help="required on each deploy invocation")
-      command.add_argument("--approval-ref", metavar="REF",
-                           help="opaque out-of-band approval reference; audit only, not authentication")
-      command.add_argument("--approval-sha256", metavar="HASH",
-                           help="SHA-256 of the referenced approval; audit only, not authentication")
+      add_live_authorization_arguments(command)
     if name == "preflight":
       command.add_argument("--baseline", metavar="FILE",
                            help="exact adopted-design environment-baseline bytes; required for remote preflight")
@@ -2020,11 +2030,7 @@ No remote or live operation is authorized by this CLI help.
     elif name not in ("validate-config", "validate-artifacts", "acceptance"):
       command.add_argument("--run-id", required=name not in ("setup", "promote"))
     if (name in LIVE_PHASES or name in ("verify", "preflight")) and name != "deploy":
-      command.add_argument("--allow-live", action="store_true", help="required on each live invocation")
-      command.add_argument("--approval-ref", metavar="REF",
-                           help="opaque out-of-band approval reference; audit only, not authentication")
-      command.add_argument("--approval-sha256", metavar="HASH",
-                           help="SHA-256 of the referenced approval; audit only, not authentication")
+      add_live_authorization_arguments(command)
     if name == "verify":
       command.add_argument("scope", choices=LIVE_PROFILES)
     if name == "promote":
@@ -3263,11 +3269,6 @@ def main(argv: list[str] | None = None) -> int:
         raise Rejected("deploy requires --config")
       if phase == "deploy" and not getattr(args, "allow_live", False):
         raise Rejected("deploy requires --allow-live on this invocation")
-      if phase == "deploy" and getattr(args, "allow_live", False):
-        reference = getattr(args, "approval_ref", None)
-        digest = getattr(args, "approval_sha256", None)
-        if (not reference or re.fullmatch(r"[0-9a-fA-F]{64}", digest or "") is None):
-          raise Rejected("deploy requires an approval reference and 64-character SHA-256")
       if phase != "preflight":
         authorize(phase, args)
       initial_state = None
@@ -3300,7 +3301,7 @@ def main(argv: list[str] | None = None) -> int:
       elif phase == "deploy":
         guard_phase(phase, state, config)
         execute_deploy_plan(state, config, args)
-        raise Unavailable("deploy execution withheld; no authenticated remote observer or resource adapter exists")
+        raise Unavailable("deploy execution unavailable; remote resource adapter is not implemented")
       else:
         attempt_phase(phase, state, config, args)
     return 0

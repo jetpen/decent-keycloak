@@ -430,7 +430,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                 "deploy", "--run-id", run_id, "--config", str(config_path), "--allow-live",
                 "--approval-ref", "offline-audit-reference", "--approval-sha256", "a" * 64])
           self.assertEqual(3, deploy_result)
-          self.assertIn("deploy execution withheld", deploy_errors.getvalue())
+          self.assertIn("remote resource adapter is not implemented", deploy_errors.getvalue())
           self.assertEqual("", deploy_output.getvalue())
           publish.assert_not_called()
           preflight.assert_not_called()
@@ -2781,13 +2781,12 @@ with patch.object(cli, 'ROOT', root), \
     self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
     self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
 
-  def test_issue74_foundation_marks_publish_deferred_without_authenticated_status_reader(self):
+  def test_issue74_foundation_uses_allow_live_contract_and_reports_missing_adapters(self):
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
     history = foundation.split("## Historical remote-phase design reference", 1)[1]
-    self.assertIn("publish is now deferred before any transfer or manifest creation because no authenticated owner-status reader exists", history)
-    self.assertIn("A prior implementation transfer-tested with fakes", history)
-    self.assertNotIn("This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A bounded `publish` command now transfers", history)
-    self.assertIn("`publish` is deferred/unavailable before any transfer or remote manifest creation", history)
+    self.assertIn("absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract", history)
+    self.assertIn("publish` remains unavailable because the remote transfer adapter is not", foundation)
+    self.assertNotIn("External owner approval remains mandatory for any future live phase", foundation)
 
   def test_issue74_current_route_contract_does_not_claim_backend_verification(self):
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
@@ -2810,13 +2809,11 @@ with patch.object(cli, 'ROOT', root), \
         self.assertIn(verb, top.stdout)
     top_text = " ".join(top.stdout.split())
     for text in ("Profiles: `dev` and `ci` are local profiles", "readiness", "qualification", "full --new-run",
-                 "full --run-id RUN_ID", "verify current active owner approval out of band",
-                 "exact artifact hashes, target, operations/cases, and any owner-defined validity conditions",
-                 "owner-directed design has removed intent-bound expiry windows",
-                 "--approval-ref REF", "--approval-sha256 HASH", "--allow-live",
-                 "audit references only", "not authentication or scope verification",
-                 "remote preflight adapter", "stop before publish",
-                 "separate existing registry publication gate"):
+                 "full --run-id RUN_ID", "--allow-live on this invocation is sufficient authorization",
+                 "run-intent-bound remote operation", "Tailscale authentication",
+                 "Optional legacy --approval-ref/--approval-sha256 metadata",
+                 "not required and does not authorize an action", "remote preflight adapter",
+                 "stop before publish", "separate existing registry publication gate"):
       with self.subTest(text=text):
         self.assertIn(text, top_text)
 
@@ -2826,9 +2823,8 @@ with patch.object(cli, 'ROOT', root), \
       help_text = " ".join(result.stdout.split())
       with self.subTest(command=command):
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("approval-ref REF", help_text)
-        self.assertIn("approval-sha256 HASH", help_text)
-        self.assertIn("not authentication", help_text)
+        self.assertIn("optional legacy audit metadata", help_text)
+        self.assertIn("not required or authorization", help_text)
     full = self.cli("full", "--help")
     full_text = " ".join(full.stdout.split())
     self.assertEqual(0, full.returncode, full.stderr)
@@ -2853,8 +2849,8 @@ with patch.object(cli, 'ROOT', root), \
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
       self.assertIn("deploy              deferred/unavailable: a checked local plan is not a", result.stdout)
       self.assertIn("deployment; remote services are not started", result.stdout)
-    self.assertIn("publish             deferred/unavailable: transfer requires an", result.stdout)
-    self.assertIn("authenticated active owner-status reader", result.stdout)
+    self.assertIn("publish             deferred/unavailable: remote image transfer is not", result.stdout)
+    self.assertIn("no transfer or remote manifest is created", result.stdout)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):
@@ -4359,7 +4355,6 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.install_preflight_adapters()
     for flags, expected in (
         ((), "preflight requires --allow-live on this invocation"),
-        (("--allow-live",), "preflight requires an approval reference and 64-character SHA-256"),
     ):
       result = self.cli("preflight", "--run-id", run_id, "--config", path, *flags)
       self.assertEqual((2, "", f"error: {expected}\n"),
@@ -4374,8 +4369,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.install_preflight_adapters()
     artifacts = self.preflight_artifact_args(config, path)
     command = ("preflight", "--run-id", run_id, "--config", path,
-               "--allow-live", "--approval-ref", "fixture-ref",
-               "--approval-sha256", "a" * 64, *artifacts)
+               "--allow-live", *artifacts)
     first = self.cli(*command)
     self.assertEqual(0, first.returncode, first.stderr)
     self.assertIn("preflight partial checks passed", first.stdout)
@@ -4598,17 +4592,17 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertFalse((self.repo / "target").exists())
     self.assertFalse((self.repo / ".keycloakctl").exists())
 
-  def test_live_approval_reference_and_digest_are_required_as_a_non_echoed_pair(self):
+  def test_allow_live_alone_authorizes_initiation_without_echoing_legacy_metadata(self):
     run_id = self.setup_run("--profile", "readiness")
     config_path = self.config_file(self.live_config())
     prefix = ("deploy", "--run-id", run_id, "--config", config_path, "--allow-live")
-    self.rejection(2, "deploy requires an approval reference and 64-character SHA-256",
+    self.rejection(2, "deploy has invalid optional legacy audit metadata",
                    *prefix, "--approval-ref", "marker-ref")
-    self.rejection(2, "deploy requires an approval reference and 64-character SHA-256",
+    self.rejection(2, "deploy has invalid optional legacy audit metadata",
                    *prefix, "--approval-sha256", "a" * 64)
-    self.rejection(2, "deploy requires an approval reference and 64-character SHA-256",
+    self.rejection(2, "deploy has invalid optional legacy audit metadata",
                    *prefix, "--approval-ref", "marker-ref", "--approval-sha256", "bad")
-    result = self.cli(*prefix, "--approval-ref", "marker-ref", "--approval-sha256", "e" * 64)
+    result = self.cli(*prefix)
     self.assertEqual(2, result.returncode)
     self.assertIn("run configuration readback conflict", result.stderr)
     self.assertNotIn("marker-ref", result.stdout + result.stderr)
@@ -4640,14 +4634,11 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
           # Configured deploy checks the invocation gate before run state and helpers.
           self.rejection(2, "deploy requires --allow-live on this invocation", *args)
           continue
-        self.rejection(2, f"{command} requires an approval reference and 64-character SHA-256",
-                       *args, "--allow-live")
         authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
                       else "publish requires --config" if command == "publish"
                       else "deploy requires --config" if command == "deploy"
                       else "run-intent readback conflict")
-        self.rejection(2, authorized, *args, "--allow-live", "--approval-ref", "audit-ref",
-                       "--approval-sha256", "a" * 64)
+        self.rejection(2, authorized, *args, "--allow-live")
         self.rejection(2, f"{command} requires --allow-live on this invocation", *args)
 
     self.rejection(2, "run-intent readback conflict", "verify", "readiness", *qual,
