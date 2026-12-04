@@ -239,9 +239,35 @@ class FullLocalOnlyTest(unittest.TestCase):
         root = Path(temporary)
         with patch.object(keycloakctl_cli, "ROOT", root):
           config, config_raw, baseline, projection = self._full_artifact_fixture(root, profile=profile)
+          baseline_document = json.loads(baseline.read_bytes())
+          config["remote"] = {"target_dns_name": baseline_document["target"]["dns_name"],
+                               "target_user": baseline_document["target"]["os_account"]}
+          config_raw = keycloakctl_cli.canonical_json(config)
+          baseline_path = baseline
+          projection_path = projection
           config_path = root / "runtime.json"
           config_path.write_bytes(config_raw)
+          baseline_value = json.loads(baseline_path.read_bytes())
+          baseline_value["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
+          baseline_path.write_text(json.dumps(baseline_value, sort_keys=True) + "\n", encoding="utf-8")
+          plan_path = root / "target/keycloakctl-local-run-plan.json"
+          plan = json.loads(plan_path.read_bytes())
+          plan["schema_version"] = 4
+          plan.pop("window")
+          expected_remote_operations = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE[profile])
+          plan["remote_operations"] = expected_remote_operations
+          plan["cleanup_operations"] = ["teardown"]
+          cleanup_only_full_plan = dict(plan, remote_operations=[])
+          cleanup_only_full_plan_raw = keycloakctl_cli.canonical_json(cleanup_only_full_plan)
+          self.assertEqual([], keycloakctl_cli.validate_run_plan_bytes(
+              cleanup_only_full_plan_raw, profile, baseline_path.read_bytes(),
+              projection_path.read_bytes(), config_raw)["remote_operations"])
+          plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+          run_plan_raw = plan_path.read_bytes()
           (root / ".gitignore").write_text("target/\\n", encoding="utf-8")
+          state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+          run_id = state["run_id"]
+          run_dir = root / "target/keycloakctl/runs" / run_id
           subprocess.run(["git", "init", "-q", str(root)], check=True)
           subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
           subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
@@ -277,14 +303,21 @@ class FullLocalOnlyTest(unittest.TestCase):
                 patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=lambda *_: events.append("local-preflight")),
                 patch.object(keycloakctl_cli, "perform_build", side_effect=fake_build),
                 patch.object(keycloakctl_cli, "perform_test", side_effect=fake_test),
-                patch.object(keycloakctl_cli, "perform_preflight", side_effect=AssertionError("remote preflight reached")),
+                patch.object(keycloakctl_cli, "perform_preflight", side_effect=AssertionError("remote preflight reached")) as remote_preflight,
+                patch.object(keycloakctl_cli, "perform_publish", side_effect=AssertionError("publish dispatch reached")) as publish,
+                patch.object(keycloakctl_cli, "execute_deploy_plan", side_effect=AssertionError("deploy dispatch reached")) as deploy,
+                patch.object(keycloakctl_cli, "attempt_phase", side_effect=AssertionError("remote phase dispatch reached")) as remote_phase,
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
             result = keycloakctl_cli.main(["full", "--profile", profile, "--new-run", "--config", str(config_path),
                 "--baseline", str(baseline), "--projection", str(projection), "--run-plan",
                 str(root / "target/keycloakctl-local-run-plan.json")])
           self.assertEqual(0, result, errors.getvalue())
           self.assertEqual(["local-preflight", "build", "test"], events)
-          self.assertIn("no remote operations performed", output.getvalue())
+          remote_preflight.assert_not_called()
+          publish.assert_not_called()
+          deploy.assert_not_called()
+          remote_phase.assert_not_called()
+          self.assertEqual("full verified; local run-intent sealed; no remote operations performed", output.getvalue().splitlines()[-1])
           run_id = output.getvalue().splitlines()[0]
           run_dir = root / "target/keycloakctl/runs" / run_id
           intent_raw = (run_dir / "run-intent.json").read_bytes()
@@ -296,7 +329,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertEqual({"document_type", "schema_version", "run_id", "profile",
                             "config_sha256", "baseline_sha256", "projection_sha256",
                             "run_plan_sha256", "baseline_pointer", "target", "operations",
-                            "case_ids", "assigned_operators", "window", "build_sha256",
+                            "case_ids", "assigned_operators", "remote_operations", "cleanup_operations", "build_sha256",
                             "test_source_sha256", "source_manifest_sha256",
                             "source_manifest_count", "cli_helper_sha256", "provider_image_id",
                             "rp_fixture_image_id", "build_receipt_sha256", "test_receipt_sha256",
@@ -304,7 +337,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertEqual("local-only", intent["scope"])
           self.assertEqual("verified", intent["status"])
           self.assertEqual("keycloakctl-local-run-intent", intent["document_type"])
-          self.assertEqual(1, intent["schema_version"])
+          self.assertEqual(4, intent["schema_version"])
           self.assertEqual({"baseline_id": baseline_document["baseline_id"],
                             "revision": baseline_document["revision"],
                             "sha256": sha256(baseline.read_bytes()).hexdigest()},
@@ -317,7 +350,10 @@ class FullLocalOnlyTest(unittest.TestCase):
                               intent["assigned_operators"]["scope_ref"])
           self.assertEqual(plan["operations"], intent["operations"])
           self.assertEqual(plan["case_ids"], intent["case_ids"])
-          self.assertEqual(plan["window"], intent["window"])
+          self.assertEqual(expected_remote_operations, intent["remote_operations"])
+          self.assertEqual(plan["remote_operations"], intent["remote_operations"])
+          self.assertEqual(["teardown"], intent["cleanup_operations"])
+          self.assertNotIn("window", intent)
           expected_case_ids = list(ArtifactValidationCliTest.CASE_IDS) if profile == "qualification" else []
           self.assertEqual(expected_case_ids, intent["case_ids"])
           self.assertEqual(sha256(run_plan_raw).hexdigest(), intent["run_plan_sha256"])
@@ -357,7 +393,9 @@ class FullLocalOnlyTest(unittest.TestCase):
                "run_plan_sha256": intent["run_plan_sha256"],
                "baseline_pointer": intent["baseline_pointer"], "target": intent["target"],
                "operations": intent["operations"], "case_ids": intent["case_ids"],
-               "assigned_operators": intent["assigned_operators"], "window": intent["window"]},
+               "assigned_operators": intent["assigned_operators"],
+               "remote_operations": intent["remote_operations"],
+               "cleanup_operations": intent["cleanup_operations"]},
               source_includes=tuple(keycloakctl_cli.selected_path_snapshot(type("Args", (), {
                   "baseline": str(baseline), "projection": str(projection),
                   "run_plan": str(root / "target/keycloakctl-local-run-plan.json"),
@@ -368,6 +406,279 @@ class FullLocalOnlyTest(unittest.TestCase):
           sealed_marker = root / ".keycloakctl/run-ids" / f"{run_id}.full-sealed"
           self.assertTrue(sealed_marker.is_file())
           self.assertEqual(0o600, sealed_marker.stat().st_mode & 0o777)
+
+          with (patch.object(keycloakctl_cli, "attempt_phase") as preflight_dispatch,
+                redirect_stdout(io.StringIO()) as preflight_output,
+                redirect_stderr(io.StringIO()) as preflight_errors):
+            preflight_result = keycloakctl_cli.main([
+                "preflight", "--run-id", run_id, "--config", str(config_path),
+                "--baseline", str(baseline), "--projection", str(projection),
+                "--allow-live", "--approval-ref", "opaque-audit-reference",
+                "--approval-sha256", "a" * 64])
+          self.assertEqual(0, preflight_result, preflight_errors.getvalue())
+          self.assertEqual("", preflight_output.getvalue())
+          preflight_dispatch.assert_called_once()
+          self.assertEqual("preflight", preflight_dispatch.call_args.args[0])
+
+          with (patch.object(keycloakctl_cli, "perform_publish",
+                             side_effect=AssertionError("publish transport dispatched by local deploy")) as publish,
+                patch.object(keycloakctl_cli, "perform_preflight",
+                             side_effect=AssertionError("remote preflight dispatched by local deploy")) as preflight,
+                redirect_stdout(io.StringIO()) as deploy_output,
+                redirect_stderr(io.StringIO()) as deploy_errors):
+            deploy_result = keycloakctl_cli.main([
+                "deploy", "--run-id", run_id, "--config", str(config_path), "--allow-live",
+                "--approval-ref", "offline-audit-reference", "--approval-sha256", "a" * 64])
+          self.assertEqual(3, deploy_result)
+          self.assertIn("deploy execution withheld", deploy_errors.getvalue())
+          self.assertEqual("", deploy_output.getvalue())
+          publish.assert_not_called()
+          preflight.assert_not_called()
+          deploy_plan_path = run_dir / "deploy-plan.json"
+          self.assertTrue(deploy_plan_path.is_file())
+          persisted_deploy_plan = json.loads(deploy_plan_path.read_bytes())
+          self.assertEqual("local-intent-only", persisted_deploy_plan["status"])
+          self.assertEqual(sha256(intent_raw).hexdigest(), persisted_deploy_plan["intent_sha256"])
+
+          unsupported_args = (["integration-test", "--run-id", run_id, "--allow-live",
+                               "--approval-ref", "offline-audit-reference",
+                               "--approval-sha256", "a" * 64] if profile == "readiness" else
+                              ["verify", "readiness", "--run-id", run_id, "--allow-live",
+                               "--approval-ref", "offline-audit-reference",
+                               "--approval-sha256", "a" * 64])
+          deploy_plan_before_unsupported = deploy_plan_path.read_bytes()
+          with (patch.object(keycloakctl_cli, "attempt_phase",
+                             side_effect=AssertionError("unsupported operation dispatched")) as dispatch,
+                redirect_stdout(io.StringIO()) as unsupported_output,
+                redirect_stderr(io.StringIO()) as unsupported_errors):
+            unsupported_result = keycloakctl_cli.main(unsupported_args)
+          self.assertEqual(2, unsupported_result)
+          self.assertIn("run-intent readback conflict", unsupported_errors.getvalue())
+          self.assertEqual("", unsupported_output.getvalue())
+          dispatch.assert_not_called()
+          self.assertEqual(deploy_plan_before_unsupported, deploy_plan_path.read_bytes())
+
+          tampered_intent = dict(intent, remote_operations=expected_remote_operations[:-1])
+          tampered_raw = keycloakctl_cli.canonical_json(tampered_intent)
+          intent_path = run_dir / "run-intent.json"
+          intent_path.write_bytes(tampered_raw)
+          intent_path.chmod(0o600)
+          tampered_marker = keycloakctl_cli.canonical_json({
+              "version": 1, "run_id": run_id,
+              "intent_sha256": sha256(tampered_raw).hexdigest(),
+              "source_manifest_sha256": sha256(source_raw).hexdigest()})
+          (run_dir / "full-seal-marker.json").write_bytes(tampered_marker)
+          (root / ".keycloakctl/run-ids" / f"{run_id}.full-sealed").write_bytes(tampered_marker)
+          with (patch.object(keycloakctl_cli, "perform_local_preflight",
+                             side_effect=AssertionError("preflight reached before v4 resume rejection")) as preflight,
+                patch.object(keycloakctl_cli, "perform_build",
+                             side_effect=AssertionError("build reached before v4 resume rejection")) as build_phase,
+                patch.object(keycloakctl_cli, "perform_test",
+                             side_effect=AssertionError("test reached before v4 resume rejection")) as test_phase,
+                redirect_stdout(io.StringIO()) as resume_output,
+                redirect_stderr(io.StringIO()) as resume_errors):
+            resumed = self._run_full_with_artifacts(
+                keycloakctl_cli.read_run(run_id), config_path, baseline, projection)
+          self.assertEqual(2, resumed)
+          self.assertEqual("", resume_output.getvalue())
+          self.assertIn("run-intent readback conflict", resume_errors.getvalue())
+          preflight.assert_not_called()
+          build_phase.assert_not_called()
+          test_phase.assert_not_called()
+          self.assertEqual(tampered_raw, intent_path.read_bytes())
+
+  def test_full_keeps_live_read_only_preflight_outside_local_seal_workflow(self):
+    with tempfile.TemporaryDirectory(prefix="full-live-gates-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        config, config_raw, baseline, projection = self._full_artifact_fixture(root, profile="readiness")
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        run_id = keycloakctl_cli.create_run(config, config_raw=config_raw)["run_id"]
+        with (patch.object(keycloakctl_cli, "perform_local_preflight"),
+              patch.object(keycloakctl_cli, "perform_build", side_effect=AssertionError("build not expected")),
+              patch.object(keycloakctl_cli, "perform_test", side_effect=AssertionError("test not expected")),
+              patch.object(keycloakctl_cli, "perform_preflight", side_effect=AssertionError("remote preflight reached")) as remote_preflight,
+              patch.object(keycloakctl_cli, "perform_publish", side_effect=AssertionError("publish reached")) as publish,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = keycloakctl_cli.main(["full", "--profile", "readiness", "--run-id", run_id,
+              "--config", str(config_path), "--baseline", str(baseline),
+              "--projection", str(projection), "--run-plan", str(root / "target/keycloakctl-local-run-plan.json")])
+        self.assertEqual(2, result)
+        remote_preflight.assert_not_called()
+        publish.assert_not_called()
+        self.assertEqual("", output.getvalue())
+        self.assertTrue(errors.getvalue())
+
+  def test_remote_preflight_rejects_sealed_intent_without_preflight_scope(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-preflight-scope-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        config, config_raw, baseline, projection = self._full_artifact_fixture(
+            root, profile="readiness")
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["schema_version"] = 4
+        plan.pop("window")
+        plan["remote_operations"] = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+        plan["cleanup_operations"] = ["teardown"]
+        plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+        manifest = keycloakctl_cli.canonical_json({"version": 1, "files": []})
+        intent = {"document_type": "keycloakctl-local-run-intent", "schema_version": 4,
+                  "run_id": state["run_id"], "profile": "readiness",
+                  "config_sha256": state["config_sha256"],
+                  "baseline_sha256": sha256(baseline.read_bytes()).hexdigest(),
+                  "projection_sha256": sha256(projection.read_bytes()).hexdigest(),
+                  "run_plan_sha256": sha256(plan_path.read_bytes()).hexdigest(),
+                  "baseline_pointer": {"baseline_id": "base-1", "revision": 1,
+                                       "sha256": sha256(baseline.read_bytes()).hexdigest()},
+                  "target": {"tailscale_node_id": "node-17", "dns_name": "keycloak.example.net",
+                             "os_account": "operator"},
+                  "operations": ["local-preflight", "local-build", "local-test"],
+                  "case_ids": [], "assigned_operators": plan["assigned_operators"],
+                  "remote_operations": [operation for operation in plan["remote_operations"]
+                                        if operation != "preflight"],
+                  "cleanup_operations": ["teardown"],
+                  "build_sha256": "d" * 64, "test_source_sha256": "e" * 64,
+                  "source_manifest_sha256": sha256(manifest).hexdigest(), "source_manifest_count": 0,
+                  "cli_helper_sha256": "f" * 64, "provider_image_id": "sha256:" + "1" * 64,
+                  "rp_fixture_image_id": "sha256:" + "2" * 64,
+                  "build_receipt_sha256": "1" * 64, "test_receipt_sha256": "2" * 64,
+                  "status": "verified", "scope": "local-only"}
+        intent_raw = keycloakctl_cli.canonical_json(intent)
+        with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as directory:
+          keycloakctl_cli.write_exclusive(directory, "source-manifest.json", manifest)
+          keycloakctl_cli.write_exclusive(directory, "run-intent.json", intent_raw)
+        marker = keycloakctl_cli.canonical_json({"version": 1, "run_id": state["run_id"],
+            "intent_sha256": sha256(intent_raw).hexdigest(),
+            "source_manifest_sha256": sha256(manifest).hexdigest()})
+        with keycloakctl_cli.open_directory(keycloakctl_cli.RESERVATIONS) as reservations:
+          keycloakctl_cli.write_exclusive(reservations, f"{state['run_id']}.full-sealed", marker)
+        with patch.object(keycloakctl_cli, "perform_preflight",
+                          side_effect=AssertionError("probe reached after scope refusal")) as probe:
+          result = keycloakctl_cli.main(["preflight", "--run-id", state["run_id"],
+              "--config", str(config_path), "--baseline", str(baseline),
+              "--projection", str(projection), "--allow-live", "--approval-ref", "fixture-ref",
+              "--approval-sha256", "a" * 64])
+        self.assertEqual(2, result)
+        probe.assert_not_called()
+        self.assertFalse((root / "tailscale.jsonl").exists())
+        self.assertFalse((root / "tool.jsonl").exists())
+        self.assertEqual(intent_raw, (root / "target/keycloakctl/runs" / state["run_id"] / "run-intent.json").read_bytes())
+
+        downgraded = dict(intent, schema_version=99)
+        downgraded_raw = keycloakctl_cli.canonical_json(downgraded)
+        intent_path = root / "target/keycloakctl/runs" / state["run_id"] / "run-intent.json"
+        intent_path.write_bytes(downgraded_raw)
+        intent_path.chmod(0o600)
+        with (redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors,
+              patch.object(keycloakctl_cli, "perform_preflight",
+                           side_effect=AssertionError("probe reached after intent downgrade")) as downgraded_probe):
+          downgraded_result = keycloakctl_cli.main([
+              "preflight", "--run-id", state["run_id"], "--config", str(config_path),
+              "--baseline", str(baseline), "--projection", str(projection),
+              "--allow-live", "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64])
+        self.assertEqual(2, downgraded_result)
+        self.assertEqual("", output.getvalue())
+        self.assertIn("run-intent readback conflict", errors.getvalue())
+        downgraded_probe.assert_not_called()
+        self.assertEqual(downgraded_raw, intent_path.read_bytes())
+
+  def test_v4_resume_rejects_tampered_operation_allowlist_before_local_helpers(self):
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-v4-resume-tamper-") as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        _config, config_raw, baseline, projection = self._full_artifact_fixture(
+            root, profile="readiness")
+        config_path = root / "runtime.json"
+        config_path.write_bytes(config_raw)
+        plan_path = root / "target/keycloakctl-local-run-plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        plan["schema_version"] = 4
+        plan.pop("window")
+        plan["remote_operations"] = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+        plan["cleanup_operations"] = ["teardown"]
+        plan_path.write_bytes(keycloakctl_cli.canonical_json(plan))
+        state = keycloakctl_cli.create_run(_config, config_raw=config_raw)
+        manifest = keycloakctl_cli.canonical_json({"version": 1, "files": []})
+        with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as directory:
+          keycloakctl_cli.write_exclusive(directory, "source-manifest.json", manifest)
+          intent = {"document_type": "keycloakctl-local-run-intent", "schema_version": 4,
+                    "run_id": state["run_id"], "profile": "readiness",
+                    "config_sha256": state["config_sha256"],
+                    "baseline_sha256": sha256(baseline.read_bytes()).hexdigest(),
+                    "projection_sha256": sha256(projection.read_bytes()).hexdigest(),
+                    "run_plan_sha256": sha256(plan_path.read_bytes()).hexdigest(),
+                    "baseline_pointer": {"baseline_id": "base-1", "revision": 1,
+                                         "sha256": sha256(baseline.read_bytes()).hexdigest()},
+                    "target": {"tailscale_node_id": "node-17", "dns_name": "keycloak.example.net",
+                               "os_account": "operator"},
+                    "operations": ["local-preflight", "local-build", "local-test"],
+                    "case_ids": [], "assigned_operators": plan["assigned_operators"],
+                    "remote_operations": list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"]),
+                    "cleanup_operations": ["teardown"],
+                    "build_sha256": "d" * 64, "test_source_sha256": "e" * 64,
+                    "source_manifest_sha256": sha256(manifest).hexdigest(), "source_manifest_count": 0,
+                    "cli_helper_sha256": "f" * 64, "provider_image_id": "sha256:" + "1" * 64,
+                    "rp_fixture_image_id": "sha256:" + "2" * 64,
+                    "build_receipt_sha256": "1" * 64, "test_receipt_sha256": "2" * 64,
+                    "status": "verified", "scope": "local-only"}
+          keycloakctl_cli.write_exclusive(directory, "run-intent.json", keycloakctl_cli.canonical_json(intent))
+          keycloakctl_cli.write_exclusive(directory, "full-seal-marker.json", keycloakctl_cli.canonical_json({
+              "version": 1, "run_id": state["run_id"],
+              "intent_sha256": sha256(keycloakctl_cli.canonical_json(intent)).hexdigest(),
+              "source_manifest_sha256": sha256(manifest).hexdigest()}))
+        with keycloakctl_cli.open_directory(keycloakctl_cli.RESERVATIONS) as reservations:
+          keycloakctl_cli.write_exclusive(reservations, f"{state['run_id']}.full-sealed",
+              keycloakctl_cli.canonical_json({"version": 1, "run_id": state["run_id"],
+                  "intent_sha256": sha256(keycloakctl_cli.canonical_json(intent)).hexdigest(),
+                  "source_manifest_sha256": sha256(manifest).hexdigest()}))
+        intent_path = root / "target/keycloakctl/runs" / state["run_id"] / "run-intent.json"
+        original = intent_path.read_bytes()
+        tampered = dict(intent, remote_operations=[
+            operation for operation in intent["remote_operations"] if operation != "preflight"])
+        tampered_raw = keycloakctl_cli.canonical_json(tampered)
+        intent_path.write_bytes(tampered_raw)
+        intent_path.chmod(0o600)
+        tampered_marker = keycloakctl_cli.canonical_json({
+            "version": 1, "run_id": state["run_id"],
+            "intent_sha256": sha256(tampered_raw).hexdigest(),
+            "source_manifest_sha256": sha256(manifest).hexdigest()})
+        (root / "target/keycloakctl/runs" / state["run_id"] / "full-seal-marker.json").write_bytes(tampered_marker)
+        (root / ".keycloakctl/run-ids" / f"{state['run_id']}.full-sealed").write_bytes(tampered_marker)
+        with (patch.object(keycloakctl_cli, "perform_preflight",
+                           side_effect=AssertionError("probe reached after scope refusal")) as remote_probe,
+              redirect_stdout(io.StringIO()) as preflight_output,
+              redirect_stderr(io.StringIO()) as preflight_errors):
+          preflight_result = keycloakctl_cli.main([
+              "preflight", "--run-id", state["run_id"], "--config", str(config_path),
+              "--baseline", str(baseline), "--projection", str(projection),
+              "--allow-live", "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64])
+        self.assertEqual(2, preflight_result)
+        self.assertEqual("", preflight_output.getvalue())
+        self.assertIn("run-intent readback conflict", preflight_errors.getvalue())
+        remote_probe.assert_not_called()
+        self.assertEqual(tampered_raw, intent_path.read_bytes())
+        self.assertEqual(tampered_marker, (root / ".keycloakctl/run-ids" / f"{state['run_id']}.full-sealed").read_bytes())
+        with (patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=AssertionError("preflight reached")) as preflight,
+              patch.object(keycloakctl_cli, "perform_build", side_effect=AssertionError("build reached")) as build_phase,
+              patch.object(keycloakctl_cli, "perform_test", side_effect=AssertionError("test reached")) as test_phase,
+              redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+          result = self._run_full_with_artifacts(state, config_path, baseline, projection)
+        self.assertEqual(2, result)
+        self.assertEqual("", output.getvalue())
+        self.assertIn("run-intent readback conflict", errors.getvalue())
+        preflight.assert_not_called()
+        build_phase.assert_not_called()
+        test_phase.assert_not_called()
+        self.assertEqual(tampered_raw, intent_path.read_bytes())
+        self.assertNotEqual(original, tampered_raw)
 
   def test_v3_run_plan_can_bind_deploy_without_widening_v2(self):
     with tempfile.TemporaryDirectory(prefix="full-deploy-plan-") as temporary:
@@ -392,6 +703,49 @@ class FullLocalOnlyTest(unittest.TestCase):
           keycloakctl_cli.validate_run_plan_bytes(
               keycloakctl_cli.canonical_json(plan), "readiness", baseline.read_bytes(),
               projection.read_bytes(), config_raw)
+
+  def test_v4_run_plan_requires_exact_ordered_profile_operation_allowlist(self):
+    allowed = {
+        "readiness": list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"]),
+        "qualification": list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"]),
+    }
+    for profile, operations in allowed.items():
+      with self.subTest(profile=profile), tempfile.TemporaryDirectory(prefix="full-v4-plan-") as temporary:
+        root = Path(temporary)
+        with patch.object(keycloakctl_cli, "ROOT", root):
+          _config, config_raw, baseline, projection = self._full_artifact_fixture(
+              root, profile=profile)
+          plan_path = root / "target/keycloakctl-local-run-plan.json"
+          plan = json.loads(plan_path.read_bytes())
+          plan["schema_version"] = 4
+          plan.pop("window")
+          plan["remote_operations"] = operations
+          plan["cleanup_operations"] = ["teardown"]
+          raw = keycloakctl_cli.canonical_json(plan)
+          resolved = keycloakctl_cli.validate_run_plan_bytes(
+              raw, profile, baseline.read_bytes(), projection.read_bytes(), config_raw)
+          self.assertEqual(operations, resolved["remote_operations"])
+          self.assertEqual(["teardown"], resolved["cleanup_operations"])
+          cleanup_only_plan = dict(plan, remote_operations=[])
+          cleanup_only_raw = keycloakctl_cli.canonical_json(cleanup_only_plan)
+          cleanup_only_resolved = keycloakctl_cli.validate_run_plan_bytes(
+              cleanup_only_raw, profile, baseline.read_bytes(), projection.read_bytes(), config_raw)
+          self.assertEqual([], cleanup_only_resolved["remote_operations"])
+          self.assertEqual(["teardown"], cleanup_only_resolved["cleanup_operations"])
+          for bad_operations in (operations[:-1], list(reversed(operations)),
+                                 operations + ["teardown"], ["publish", "deploy"]):
+            candidate = dict(plan, remote_operations=bad_operations)
+            with self.subTest(bad_operations=bad_operations):
+              with self.assertRaisesRegex(keycloakctl_cli.Rejected, "invalid local run plan"):
+                keycloakctl_cli.validate_run_plan_bytes(
+                    keycloakctl_cli.canonical_json(candidate), profile,
+                    baseline.read_bytes(), projection.read_bytes(), config_raw)
+          other_profile = "qualification" if profile == "readiness" else "readiness"
+          mismatched = dict(plan, profile=other_profile)
+          with self.assertRaisesRegex(keycloakctl_cli.Rejected, "invalid local run plan"):
+            keycloakctl_cli.validate_run_plan_bytes(
+                keycloakctl_cli.canonical_json(mismatched), profile,
+                baseline.read_bytes(), projection.read_bytes(), config_raw)
 
   def test_public_full_new_run_requires_artifacts_before_creating_run_state(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-required-artifacts-") as temporary:
@@ -1167,11 +1521,16 @@ class FullLocalOnlyTest(unittest.TestCase):
     jsonschema.Draft202012Validator.check_schema(plan_schema)
     self.assertEqual("https://json-schema.org/draft/2020-12/schema", schema["$schema"])
     self.assertIs(schema["additionalProperties"], False)
-    self.assertIn("format", schema["$defs"]["window"]["properties"]["starts_at"])
-    self.assertIn("format", schema["$defs"]["window"]["properties"]["ends_at"])
-    self.assertIn("cleanup_grace", schema["$defs"]["window"]["properties"])
-    self.assertIn("format", schema["$defs"]["window"]["properties"]["cleanup_grace"]["properties"]["starts_at"])
-    self.assertIn("format", schema["$defs"]["window"]["properties"]["cleanup_grace"]["properties"]["ends_at"])
+    self.assertIn("remote_operations", schema["properties"])
+    self.assertIn("schema-v4:", schema["properties"]["remote_operations"]["description"])
+    self.assertIn("separately cleanup-scoped", schema["properties"]["remote_operations"]["description"])
+    self.assertIn("cleanup_operations", schema["properties"])
+    self.assertIn("remote_operations", plan_schema["properties"])
+    self.assertIn("cleanup_operations", plan_schema["properties"])
+    self.assertTrue(all("window" not in clause.get("then", {}).get("required", [])
+                        for clause in schema["allOf"] if clause.get("if", {}).get("properties", {}).get("schema_version", {}).get("const") == 4))
+    self.assertTrue(all("window" not in clause.get("then", {}).get("required", [])
+                        for clause in plan_schema["allOf"] if clause.get("if", {}).get("properties", {}).get("schema_version", {}).get("const") == 4))
     checker = keycloakctl_cli.strict_intent_format_checker(jsonschema)
     self.assertIn("date-time", checker.checkers)
     self.assertIn("uri", checker.checkers)
@@ -1227,6 +1586,35 @@ class FullLocalOnlyTest(unittest.TestCase):
     self.assertTrue(list(validator.iter_errors(intent_dev_with_all_cases)))
 
     from datetime import datetime, timezone
+    readiness_operations = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+    qualification_operations = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"])
+    readiness_intent_v4 = json.loads(json.dumps(minimal))
+    readiness_intent_v4["schema_version"] = 4
+    readiness_intent_v4.pop("window")
+    readiness_intent_v4["remote_operations"] = readiness_operations
+    readiness_intent_v4["cleanup_operations"] = ["teardown"]
+    self.assertEqual([], list(validator.iter_errors(readiness_intent_v4)))
+    cleanup_only_intent_v4 = json.loads(json.dumps(readiness_intent_v4))
+    cleanup_only_intent_v4["remote_operations"] = []
+    self.assertEqual([], list(validator.iter_errors(cleanup_only_intent_v4)))
+    keycloakctl_cli.validate_run_intent_document(cleanup_only_intent_v4)
+    qualification_intent_v4 = json.loads(json.dumps(readiness_intent_v4))
+    qualification_intent_v4["profile"] = "qualification"
+    qualification_intent_v4["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS)
+    qualification_intent_v4["remote_operations"] = qualification_operations
+    self.assertEqual([], list(validator.iter_errors(qualification_intent_v4)))
+    for candidate in (
+        dict(readiness_intent_v4, remote_operations=list(reversed(readiness_operations))),
+        dict(readiness_intent_v4, remote_operations=readiness_operations + ["teardown"]),
+        dict(readiness_intent_v4, remote_operations=qualification_operations),
+        dict(qualification_intent_v4, remote_operations=readiness_operations),
+        dict(readiness_intent_v4, window=minimal["window"]),
+        dict(readiness_intent_v4, planned_remote_operations=["publish"]),
+        dict(readiness_intent_v4, cleanup_operations=["publish"]),
+        dict(readiness_intent_v4, profile="dev"),
+    ):
+      with self.subTest(v4_intent=candidate):
+        self.assertTrue(list(validator.iter_errors(candidate)))
     fixed_time = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     plan_schema_validator = jsonschema.Draft202012Validator(
         plan_schema, format_checker=keycloakctl_cli.strict_intent_format_checker(jsonschema))
@@ -1247,6 +1635,33 @@ class FullLocalOnlyTest(unittest.TestCase):
     v3_plan.pop("window")
     v3_plan["planned_remote_operations"] = ["publish", "deploy"]
     self.assertEqual([], list(plan_schema_validator.iter_errors(v3_plan)))
+    v4_plan = json.loads(json.dumps(plan_value))
+    v4_plan["schema_version"] = 4
+    v4_plan.pop("window")
+    readiness_operations = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+    qualification_operations = list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"])
+    readiness_v4 = dict(v4_plan, remote_operations=readiness_operations,
+                         cleanup_operations=["teardown"])
+    self.assertEqual([], list(plan_schema_validator.iter_errors(readiness_v4)))
+    for candidate in (dict(v4_plan, remote_operations=[]),
+                      dict(v4_plan, remote_operations=["publish"]),
+                      dict(v4_plan, remote_operations=list(reversed(readiness_operations))),
+                      dict(v4_plan, remote_operations=readiness_operations + ["teardown"]),
+                      dict(v4_plan, remote_operations=qualification_operations),
+                      dict(v4_plan, window=plan_value["window"]),
+                      dict(v4_plan, planned_remote_operations=["publish"]),
+                      dict(v4_plan, cleanup_operations=["publish"]),
+                      dict(v4_plan, profile="dev")):
+      self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
+    v4_qualification = dict(v4_plan, profile="qualification",
+                            case_ids=list(ArtifactValidationCliTest.CASE_IDS),
+                            remote_operations=qualification_operations,
+                            cleanup_operations=["teardown"])
+    self.assertEqual([], list(plan_schema_validator.iter_errors(v4_qualification)))
+    for candidate in (dict(v4_qualification, case_ids=[]),
+                      dict(v4_qualification, remote_operations=readiness_operations),
+                      dict(v4_qualification, remote_operations=qualification_operations + ["unknown"])):
+      self.assertTrue(list(plan_schema_validator.iter_errors(candidate)))
     for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
                                    (["publish"], "dev")):
       candidate = json.loads(json.dumps(v3_plan))
@@ -1258,17 +1673,27 @@ class FullLocalOnlyTest(unittest.TestCase):
     versioned_intent["schema_version"] = 2
     versioned_intent["planned_remote_operations"] = ["publish"]
     self.assertEqual([], list(validator.iter_errors(versioned_intent)))
-    versioned_intent_v3 = json.loads(json.dumps(minimal))
-    versioned_intent_v3["schema_version"] = 3
-    versioned_intent_v3.pop("window")
-    versioned_intent_v3["planned_remote_operations"] = ["publish", "deploy"]
-    self.assertEqual([], list(validator.iter_errors(versioned_intent_v3)))
-    for bad_scope, bad_profile in (([], "readiness"), (["deploy"], "readiness"),
-                                   (["publish", "deploy"], "qualification"), (["publish"], "ci")):
-      candidate = json.loads(json.dumps(versioned_intent_v3))
-      candidate["planned_remote_operations"] = bad_scope
-      candidate["profile"] = bad_profile
-      with self.subTest(versioned_intent=candidate):
+    versioned_intent_v4 = json.loads(json.dumps(minimal))
+    versioned_intent_v4["schema_version"] = 4
+    versioned_intent_v4.pop("window")
+    versioned_intent_v4["remote_operations"] = readiness_operations
+    versioned_intent_v4["cleanup_operations"] = ["teardown"]
+    self.assertEqual([], list(validator.iter_errors(versioned_intent_v4)))
+    qualification_intent_v4 = json.loads(json.dumps(versioned_intent_v4))
+    qualification_intent_v4["profile"] = "qualification"
+    qualification_intent_v4["case_ids"] = list(ArtifactValidationCliTest.CASE_IDS)
+    qualification_intent_v4["remote_operations"] = qualification_operations
+    self.assertEqual([], list(validator.iter_errors(qualification_intent_v4)))
+    for candidate in (
+        dict(versioned_intent_v4, remote_operations=list(reversed(readiness_operations))),
+        dict(versioned_intent_v4, remote_operations=readiness_operations + ["teardown"]),
+        dict(versioned_intent_v4, remote_operations=qualification_operations),
+        dict(qualification_intent_v4, remote_operations=readiness_operations),
+        dict(versioned_intent_v4, window=minimal["window"]),
+        dict(versioned_intent_v4, planned_remote_operations=["publish"]),
+        dict(versioned_intent_v4, profile="dev"),
+    ):
+      with self.subTest(versioned_intent_v4=candidate):
         self.assertTrue(list(validator.iter_errors(candidate)))
     window_paths = (
         ("starts_at",), ("ends_at",), ("cleanup_grace", "starts_at"),
@@ -2282,7 +2707,8 @@ with patch.object(cli, 'ROOT', root), \
         encoding="utf-8")
     self.assertIn("`requirements/issue8-oidc.lock`", migration_map)
     self.assertIn("`.github/workflows/acceptance.yml`", migration_map)
-    self.assertIn("Python 3.11.13", migration_map + (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8"))
+    self.assertIn("Public `publish` dispatch fails closed before transport. Fake adapter tests cover the private transfer/manifest helper contract only; they are not public-command execution evidence or live transfer evidence.", migration_map)
+    self.assertIn("Public `publish` dispatch refuses before the transport helper; fake transport/helper tests are not evidence of an available public publish flow or a real transfer.", migration_map)
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
     self.assertIn("| 9. Exact resource teardown/readback |", migration_map)
@@ -2309,10 +2735,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Separately, the publish-code snapshot `e2ff6f465c62fa2f8fb3c462da2fb928c1d088d2` has canonical receipt `target/keycloakctl/acceptance/553d93f459df4712b8d60404a4f6f887.json`", migration_map)
     self.assertIn("The canonical receipt was generated under ignored `target/` and is not reviewer-accessible in the source tree.", migration_map)
     self.assertIn("[PR #88](https://github.com/jetpen/decent-keycloak/pull/88) separately reports the run ID and stage map for its final snapshot.", migration_map)
-    self.assertIn("same revision's earlier receipt `target/keycloakctl/acceptance/80b7692172e6470ea6d3d569c0d15440.json` failed at `image-smoke`; the root cause is unknown", migration_map)
-    self.assertIn("A standalone smoke of that exact provider image passed five times; the subsequent canonical run passed", migration_map)
+    self.assertIn("The same revision's earlier receipts failed at `python-tests` and `image-smoke`; the root cause is unknown.", migration_map)
+    self.assertIn("The provider image passed five standalone smokes before a subsequent canonical run passed.", migration_map)
     self.assertNotIn("code and tests are unchanged since the 124-test pass", migration_map)
-    self.assertIn("The local source manifest snapshots repository-relative tracked and untracked regular files and contained symlinks, recording mode and content SHA-256, while excluding generated/runtime state.",
+    self.assertIn("The local source manifest snapshots repository-relative tracked/untracked regular files and contained symlinks, recording mode and content hashes while excluding generated/runtime state; unsupported or escaping links fail closed.",
                   migration_map)
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
     self.assertIn("date-time` format, but Draft 2020-12 treats format as annotation by default", foundation)
@@ -2324,8 +2750,11 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
     self.assertIn("The first canonical `./keycloakctl acceptance --profile offline` run on the v6 candidate failed at `python-tests`", migration_map)
-    self.assertIn("A later canonical run on a pre-final candidate passed all local stages; receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json` records source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `a9691fd098f8b12d7a13daf42abf275fdc399913155474496bd977a5685b79d8`, image builds/smokes passed, and cleanup `not_run`. That prior receipt does not qualify a later worktree snapshot.", migration_map)
-    self.assertIn("A subsequent canonical offline run on the pre-ledger-correction candidate completed with receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`: source revision `3eaaa28200e09e444860e4e6eb67124f4e94354b`, dirty-tree fingerprint `eb62db9dd21d990f80cab830028934ddddf9d4ad4efea5c305b92e7ac0ce582b`, all 11 execution stages passed, and cleanup `not_run`. This receipt is candidate-bound to that pre-correction snapshot and does not qualify any later snapshot. The hosted PR workflow is separate evidence, and the broader Issue #74 criteria remain open.", migration_map)
+    self.assertIn("This single-origin candidate's canonical offline receipt `target/keycloakctl/acceptance/69569580deba40cdbccccd4cb03e179f.json` records source revision `0c3d1779cdf006381d1d9318bd13b67b8b2870ef`, dirty-tree fingerprint `c3360f49ee466c0d3eceb253ad25a6b4022b9c0137e5106980207d5210335bbd`, all stages through provider/RP fixture image builds passed, and `image-smoke` failed; cleanup was `not_run`. The receipt does not qualify the current worktree snapshot.", migration_map)
+    self.assertIn("The failure root cause is unknown; do not infer it from the phase label.", migration_map)
+    self.assertIn("The candidate's focused unit suites pass, but are not a replacement for canonical acceptance.", migration_map)
+    self.assertNotIn("receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json`", migration_map)
+    self.assertNotIn("receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`", migration_map)
     self.assertIn("| Partial (local acceptance is candidate-bound; hosted PR acceptance and broader Issue #74 criteria remain separate open gates) |", migration_map)
     self.assertNotIn("current candidate is unqualified", migration_map)
     self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
@@ -2351,6 +2780,14 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("superseded by the adopted #73 run-intent contract", foundation)
     self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
     self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
+
+  def test_issue74_foundation_marks_publish_deferred_without_authenticated_status_reader(self):
+    foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
+    history = foundation.split("## Historical remote-phase design reference", 1)[1]
+    self.assertIn("publish is now deferred before any transfer or manifest creation because no authenticated owner-status reader exists", history)
+    self.assertIn("A prior implementation transfer-tested with fakes", history)
+    self.assertNotIn("This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. A bounded `publish` command now transfers", history)
+    self.assertIn("`publish` is deferred/unavailable before any transfer or remote manifest creation", history)
 
   def test_issue74_current_route_contract_does_not_claim_backend_verification(self):
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
@@ -2416,7 +2853,8 @@ with patch.object(cli, 'ROOT', root), \
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
       self.assertIn("deploy              deferred/unavailable: a checked local plan is not a", result.stdout)
       self.assertIn("deployment; remote services are not started", result.stdout)
-    self.assertIn("publish             transfer the two exact run-intent-pinned images", result.stdout)
+    self.assertIn("publish             deferred/unavailable: transfer requires an", result.stdout)
+    self.assertIn("authenticated active owner-status reader", result.stdout)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):
@@ -3913,6 +4351,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                          (result.returncode, result.stdout, result.stderr))
         self.assertEqual(before, self.storage_snapshot())
 
+
   def test_remote_preflight_requires_authorization_before_any_remote_probe(self):
     config = self.live_config("qualification")
     path = self.config_file(config)
@@ -3927,6 +4366,22 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                        (result.returncode, result.stdout, result.stderr))
       self.assertFalse((self.cwd / "tailscale.jsonl").exists())
       self.assertFalse((self.cwd / "tool.jsonl").exists())
+
+  def test_remote_preflight_is_repeatable_without_changing_the_run_intent(self):
+    config = self.live_config("readiness")
+    path = self.config_file(config)
+    run_id = self.setup_run("--config", path)
+    self.install_preflight_adapters()
+    artifacts = self.preflight_artifact_args(config, path)
+    command = ("preflight", "--run-id", run_id, "--config", path,
+               "--allow-live", "--approval-ref", "fixture-ref",
+               "--approval-sha256", "a" * 64, *artifacts)
+    first = self.cli(*command)
+    self.assertEqual(0, first.returncode, first.stderr)
+    self.assertIn("preflight partial checks passed", first.stdout)
+    self.assertFalse((self.run_directory(run_id) / "run-intent.json").exists())
+    self.assertEqual(["tailscale status --json", "podman info --format json"],
+                     [json.loads(line)[2] for line in (self.cwd / "tailscale.jsonl").read_text().splitlines()])
 
   def test_preflight_requires_an_explicit_expected_tailscale_dns_name(self):
     config = self.live_config()
@@ -4190,18 +4645,16 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
         authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
                       else "publish requires --config" if command == "publish"
                       else "deploy requires --config" if command == "deploy"
-                      else "invalid phase order; next phase is preflight")
+                      else "run-intent readback conflict")
         self.rejection(2, authorized, *args, "--allow-live", "--approval-ref", "audit-ref",
                        "--approval-sha256", "a" * 64)
         self.rejection(2, f"{command} requires --allow-live on this invocation", *args)
 
-    self.rejection(2, "phase is not supported by run profile", "verify", "readiness", *qual,
+    self.rejection(2, "run-intent readback conflict", "verify", "readiness", *qual,
                    "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
-    self.rejection(2, "phase is not supported by run profile", "integration-test", *ready,
+    self.rejection(2, "run-intent readback conflict", "integration-test", *ready,
                    "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
-    self.rejection(2, "phase is not supported by run profile", "verify", "qualification", *ready,
-                   "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
-    self.rejection(2, "invalid phase order; next phase is preflight", "verify", "qualification", *qual,
+    self.rejection(2, "run-intent readback conflict", "verify", "qualification", *qual,
                    "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
     promote = ("promote", "--receipt", str(self.cwd / "reviewed-receipt.json"),
                "--destination", "docker://registry.invalid/example:rc-test")

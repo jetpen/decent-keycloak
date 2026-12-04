@@ -322,70 +322,6 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual([], calls)
     self.assertEqual(before, self._state_files())
 
-  def test_second_image_interruption_records_partial_and_never_retries(self):
-    marker = "synthetic-private-error-74"
-    calls = []
-    def transport(target, image_id, ref, **_context):
-      calls.append((target, image_id, ref))
-      if len(calls) == 2:
-        raise RuntimeError(marker)
-      return {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}
-    with patch.object(cli, "transfer_publish_image", create=True, side_effect=transport), \
-         redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
-      result = self._publish("--allow-live", "--approval-ref", "audit-only",
-          "--approval-sha256", "a" * 64)
-    self.assertEqual(2, result)
-    self.assertEqual(2, len(calls))
-    self.assertNotIn(marker, self.stderr.getvalue())
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    receipt = json.loads((run_dir / "publish.json").read_bytes())
-    self.assertEqual("partial", receipt["status"])
-    self.assertEqual("verified", receipt["images"]["provider"]["status"])
-    self.assertEqual("outcome_unknown", receipt["images"]["rp-fixture"]["status"])
-    self.assertNotIn(marker, json.dumps(receipt))
-    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-      self.assertEqual(2, self._publish("--allow-live", "--approval-ref", "audit-only",
-          "--approval-sha256", "a" * 64))
-    self.assertEqual(2, len(calls))
-
-  def test_progress_persistence_failure_prevents_external_transfer(self):
-    calls = []
-    with (
-        patch.object(cli, "replace_regular_atomic", side_effect=OSError("simulated storage failure")),
-        patch.object(cli, "transfer_publish_image", side_effect=lambda *args, **kwargs: calls.append(args)),
-        redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
-      result = self._publish("--allow-live", "--approval-ref", "audit-only",
-          "--approval-sha256", "a" * 64)
-    self.assertEqual(2, result)
-    self.assertIn("publish state storage unavailable", self.stderr.getvalue())
-    self.assertEqual([], calls)
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
-    self.assertEqual("not_started", attempt["images"]["provider"]["status"])
-    self.assertFalse((run_dir / "publish.json").exists())
-
-  def test_readback_mismatch_is_sanitized_and_blocks_replay(self):
-    marker = "readback-secret-74"
-    calls = []
-    def wrong_identity(target, image_id, ref, **_context):
-      calls.append((target, image_id, ref))
-      return {"ok": True, "image_id": "sha256:" + "f" * 64, "target_ref": ref}
-    with patch.object(cli, "transfer_publish_image", create=True, side_effect=wrong_identity), \
-         redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
-      result = self._publish("--allow-live", "--approval-ref", marker,
-          "--approval-sha256", "a" * 64)
-    self.assertEqual(2, result)
-    self.assertEqual(1, len(calls))
-    self.assertNotIn(marker, self.stderr.getvalue())
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    receipt = json.loads((run_dir / "publish.json").read_bytes())
-    self.assertEqual("partial", receipt["status"])
-    self.assertNotIn(marker, (run_dir / "publish.json").read_text())
-    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-      self.assertEqual(2, self._publish("--allow-live", "--approval-ref", marker,
-          "--approval-sha256", "a" * 64))
-    self.assertEqual(1, len(calls))
-
   def test_keycloakctl_executable_rejects_missing_authorization_before_external_calls(self):
     import os
     import subprocess
@@ -415,80 +351,6 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertFalse((run_dir / "publish.json").exists())
     self.assertFalse((self.root / "fake-external-calls").exists())
 
-
-  def test_sigkill_during_first_transfer_persists_unresolved_before_side_effect_and_never_retries(self):
-    import os
-    import signal
-    import subprocess
-    import shutil
-    bin_dir = self.root.with_name(self.root.name + "-sigkill-fake-bin")
-    bin_dir.mkdir()
-    self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
-    calls_dir = self.root / ".keycloakctl"
-    calls_dir.mkdir(exist_ok=True)
-    calls_path = calls_dir / "fake-external-calls"
-    mutation_path = calls_dir / "remote-mutation-marker"
-    (bin_dir / "podman").write_text(
-        "#!/bin/sh\nprintf 'podman\\n' >> \"$FAKE_CALLS\"\nprintf 'fake archive'\n")
-    (bin_dir / "tailscale").write_text(
-        "#!/bin/sh\nprintf 'tailscale\\n' >> \"$FAKE_CALLS\"\nprintf 'side-effect-applied\\n' > \"$REMOTE_MUTATION\"\n"
-        "kill -9 \"$PPID\"\nsleep 1\n")
-    for tool in ("podman", "tailscale"):
-      (bin_dir / tool).chmod(0o755)
-    environment = dict(os.environ)
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
-    environment["FAKE_CALLS"] = str(calls_path)
-    environment["REMOTE_MUTATION"] = str(mutation_path)
-    command = [sys.executable, str(self.root / "keycloakctl"), "publish",
-        "--run-id", self.run_id, "--config", str(self.config_path), "--allow-live",
-        "--approval-ref", "audit-only", "--approval-sha256", "a" * 64]
-    result = subprocess.run(command, cwd=self.root, env=environment,
-        capture_output=True, text=True, check=False)
-    self.assertEqual(-signal.SIGKILL, result.returncode,
-        f"return={result.returncode} stderr={result.stderr!r} calls={calls_path.read_text() if calls_path.exists() else None!r} marker={mutation_path.exists()}")
-    self.assertEqual("side-effect-applied\n", mutation_path.read_text())
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
-    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
-    self.assertFalse((run_dir / "publish.json").exists())
-    calls_before = calls_path.read_text()
-    self.assertIn("tailscale\n", calls_before)
-    retry = subprocess.run(command, cwd=self.root, env=environment,
-        capture_output=True, text=True, check=False)
-    self.assertEqual(2, retry.returncode)
-    self.assertIn("publish attempt already recorded", retry.stderr)
-    self.assertEqual(calls_before, calls_path.read_text())
-
-  def test_keycloakctl_executable_uses_fake_transport_for_both_pinned_images(self):
-    import os
-    import subprocess
-    import shutil
-    bin_dir = self.root.with_name(self.root.name + "-authorized-fake-bin")
-    bin_dir.mkdir()
-    self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
-    (bin_dir / "podman").write_text(
-        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'fake archive')\n")
-    (bin_dir / "tailscale").write_text(
-        f"#!{sys.executable}\nimport json, re, sys\n"
-        "command=sys.argv[-1]; image_id=re.search(r'sha256:[0-9a-f]{64}',command).group(0); match=re.search(r'decent-keycloak:publish-([0-9a-f]{32})-(provider|rp-fixture)',command); print(json.dumps({'ok':True,'image_id':image_id,'manifest':match.group(1)+'-'+match.group(2)+'.json'},sort_keys=True))\n")
-    for tool in ("podman", "tailscale"):
-      (bin_dir / tool).chmod(0o755)
-    environment = dict(os.environ)
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
-    command = [sys.executable, str(self.root / "keycloakctl"), "publish",
-        "--run-id", self.run_id, "--config", str(self.config_path), "--allow-live",
-        "--approval-ref", "audit-only", "--approval-sha256", "a" * 64]
-    result = subprocess.run(command, cwd=self.root, env=environment,
-        capture_output=True, text=True, check=False)
-    self.assertEqual(0, result.returncode, result.stderr)
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    receipt = json.loads((run_dir / "publish.json").read_bytes())
-    self.assertEqual("complete", receipt["status"])
-    self.assertEqual(["sha256:" + "1" * 64, "sha256:" + "2" * 64],
-        [receipt["images"][name]["image_id"] for name in ("provider", "rp-fixture")])
-    self.assertNotIn("audit-only", (run_dir / "publish.json").read_text())
 
   def test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response(self):
     image_id = "sha256:" + "1" * 64
@@ -809,37 +671,26 @@ class PublishDispatchTest(unittest.TestCase):
         "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
-    for claim in ("fake-tested", "owner approval", "no real transfer"):
-      self.assertIn(claim, contributing)
+    self.assertIn("deferred/unavailable", contributing)
+    self.assertIn("no authenticated active-approval status reader", contributing)
+    self.assertIn("no transfer or manifest write", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
 
-  def test_publish_dispatch_transfers_both_exact_intent_pinned_images(self):
+  def test_publish_without_authenticated_owner_status_reader_fails_before_transfer(self):
     calls = []
-    with patch.object(cli, "transfer_publish_image", create=True, side_effect=lambda target, image_id, ref, **context: calls.append(
-        (target, image_id, ref, context)) or {"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}), \
-         redirect_stdout(io.StringIO()), redirect_stderr(self.stderr):
-      result = self._publish("--allow-live", "--approval-ref", "audit-record",
-          "--approval-sha256", "a" * 64)
-    self.assertEqual(0, result, self.stderr.getvalue())
-    self.assertEqual(2, len(calls))
-    self.assertEqual(["sha256:" + "1" * 64, "sha256:" + "2" * 64], [item[1] for item in calls])
-    self.assertEqual(["operator@keycloak.example.net"] * 2, [item[0] for item in calls])
-    intent_raw = (self.root / "target/keycloakctl/runs" / self.run_id / "run-intent.json").read_bytes()
-    self.assertTrue(all(item[3] == {"intent_sha256": sha256(intent_raw).hexdigest(),
-        "target_dns": "keycloak.example.net", "target_user": "operator", "scope": "local-only"}
-        for item in calls))
-    expected_refs = [f"decent-keycloak:publish-{self.run_id}-provider",
-                     f"decent-keycloak:publish-{self.run_id}-rp-fixture"]
-    self.assertEqual(expected_refs, [item[2] for item in calls])
+    with (patch.object(cli, "transfer_publish_image", create=True,
+                       side_effect=lambda *args, **kwargs: calls.append(args)),
+          redirect_stdout(io.StringIO()) as output,
+          redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live", "--approval-ref", "audit-only",
+                             "--approval-sha256", "a" * 64)
+    self.assertEqual(3, result)
+    self.assertIn("no authenticated owner-status reader", self.stderr.getvalue())
+    self.assertEqual([], calls)
+    self.assertEqual("", output.getvalue())
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    receipt = json.loads((run_dir / "publish.json").read_bytes())
-    self.assertEqual("complete", receipt["status"])
-    self.assertEqual({"provider", "rp-fixture"}, set(receipt["images"]))
-    self.assertTrue(all(item["status"] == "verified" for item in receipt["images"].values()))
-    self.assertNotIn("audit-record", (run_dir / "publish.json").read_text())
-    self.assertEqual(2, self._publish("--allow-live", "--approval-ref", "audit-record",
-        "--approval-sha256", "a" * 64))
-    self.assertEqual(2, len(calls))
+    self.assertFalse((run_dir / "publish.json").exists())
+    self.assertFalse((run_dir / "publish-attempt.json").exists())
 
 
 class AtomicReplaceOwnershipTest(unittest.TestCase):
