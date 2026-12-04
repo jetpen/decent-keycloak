@@ -807,8 +807,8 @@ class KeycloakctlEvidenceTest(unittest.TestCase):
         del missing_receipt["android"]["component_receipt_url"]
         self.assert_invalid(missing_receipt)
 
-    def test_canonical_lifecycle_python_suite_names_this_unittest_module(self):
-        tree = ast.parse((ROOT / "scripts/lifecycle.py").read_text(encoding="utf-8"))
+    def test_canonical_keycloakctl_python_suite_names_this_unittest_module(self):
+        tree = ast.parse((ROOT / "scripts/keycloakctl_local_gates.py").read_text(encoding="utf-8"))
         python_tests = next(
             ast.literal_eval(node.value)
             for node in tree.body
