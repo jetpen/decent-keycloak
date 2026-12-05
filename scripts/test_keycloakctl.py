@@ -2844,10 +2844,15 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("The first full 805-test Python suite run at code commit `cb2e8b76af32b7a517f56dc22f18bc1200786223` had one error and one failure because two source-coupled tests still expected the canonical inventory in `scripts/lifecycle.py`", migration_map)
     self.assertIn("commit `b42d610d0c6239a3c24ebbf84a2680672e31559d` updates those assertions to `scripts/keycloakctl_local_gates.py`", migration_map)
     self.assertIn("Rerunning `PYTHONDONTWRITEBYTECODE=1 TMPDIR=/home/ben/.hermes/cache/scratch python3.11 -m scripts.keycloakctl_local_gates python-tests` at that exact HEAD ran 805 tests in 168.023s and passed.", migration_map)
-    self.assertIn("This migration-map entry records the canonical Python gate only; full local acceptance and hosted PR CI are separate, candidate-bound delivery checks and are not represented by this Python-suite result.", migration_map)
+    self.assertIn(
+        "Canonical offline acceptance is snapshot-bound: a receipt under ignored `target/` proves only the source "
+        "revision and worktree fingerprint it records. The PR body must identify the exact candidate receipt, source "
+        "revision/worktree diff fingerprint, stage map, and cleanup disposition; historical receipts do not qualify "
+        "later changes. Cleanup is `not_run` by the offline profile and is not teardown evidence.", migration_map)
+    self.assertIn("The local receipt is not hosted PR CI or live qualification evidence; broader Issue #74 criteria remain open.", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json`", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`", migration_map)
-    self.assertIn("| Partial (this entry records only the Python gate; local offline and hosted PR acceptance are separate candidate-level evidence; broader Issue #74 criteria remain open) |", migration_map)
+    self.assertIn("| Partial (the final candidate's complete local offline acceptance is separate from hosted PR CI and broader Issue #74 lifecycle acceptance) |", migration_map)
     self.assertNotIn("current candidate is unqualified", migration_map)
     self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
     self.assertIn("Both shims now use `sys.executable`.", migration_map)
@@ -2905,9 +2910,13 @@ with patch.object(cli, 'ROOT', root), \
                  "run-intent-bound remote operation", "Tailscale authentication",
                  "Optional legacy --approval-ref/--approval-sha256 metadata",
                  "not required and does not authorize an action", "remote preflight adapter",
-                 "stop before publish", "separate existing registry publication gate"):
+                 "stop before publish", "Only `publish` has a candidate-only transfer adapter",
+                 "no live transfer or target readback has been exercised",
+                 "other remote lifecycle verbs remain unavailable or incomplete",
+                 "separate existing registry publication gate"):
       with self.subTest(text=text):
         self.assertIn(text, top_text)
+    self.assertNotIn("no remote adapters are currently available", top_text)
 
     for command in ("publish", "deploy", "configure", "integration-test", "teardown",
                     "verify readiness", "verify qualification"):

@@ -29,6 +29,8 @@ class PublishDispatchTest(unittest.TestCase):
         "test_interrupted_manifest_write_leaves_no_partial_final_or_temp_file",
         "test_final_manifest_is_complete_canonical_and_mode_0600_after_install",
         "test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response",
+        "test_target_identity_mismatch_prevents_image_stream_start",
+        "test_publish_target_identity_accepts_bound_ipv6_literal",
         "test_transfer_by_id_cannot_overwrite_an_existing_target_tag",
     ):
       return
@@ -351,43 +353,95 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertFalse((self.root / "fake-external-calls").exists())
 
 
+  def test_target_identity_mismatch_prevents_image_stream_start(self):
+    valid_peer = {"ID": "node-17", "DNSName": "keycloak.example.net.",
+        "TailscaleIPs": ["192.0.2.17"], "Online": True}
+    cases = (
+        {**valid_peer, "ID": "node-other"},
+        {**valid_peer, "DNSName": "other.example.net."},
+        {**valid_peer, "TailscaleIPs": ["192.0.2.18"]},
+        {**valid_peer, "TailscaleIPs": ["192.0.2.17", "invalid"]},
+        {**valid_peer, "Online": False},
+    )
+    for peer in cases:
+      with self.subTest(peer=peer):
+        status = {"Peer": {"nodekey:fixture": peer}}
+        with patch.object(cli, "local_command", return_value=json.dumps(status)):
+          with patch.object(cli.subprocess, "Popen",
+              side_effect=AssertionError("archive or SSH process started before identity check")) as popen:
+            with self.assertRaises(cli.Rejected):
+              cli.transfer_publish_image("operator@keycloak.example.net",
+                  "sha256:" + "1" * 64,
+                  "decent-keycloak:publish-" + "a" * 32 + "-provider",
+                  intent_sha256="d" * 64, target_dns="keycloak.example.net",
+                  target_user="operator", target_node_id="node-17",
+                  target_ip="192.0.2.17", scope="local-only")
+            popen.assert_not_called()
+
+  def test_publish_target_identity_accepts_bound_ipv6_literal(self):
+    target_ip = "fd7a:115c:a1e0::17"
+    status = {"Peer": {"nodekey:fixture": {"ID": "node-17",
+        "DNSName": "keycloak.example.net.", "TailscaleIPs": [target_ip],
+        "Online": True}}}
+    with patch.object(cli, "local_command", return_value=json.dumps(status)) as probe:
+      ssh_host = cli.verify_publish_target_peer("node-17", "keycloak.example.net", target_ip)
+    self.assertEqual(target_ip, ssh_host)
+    probe.assert_called_once_with("tailscale", ["status", "--json"],
+        max_output_bytes=1024 * 1024, timeout=15)
+
   def test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response(self):
     image_id = "sha256:" + "1" * 64
     target = "operator@keycloak.example.net"
     run_id = "a" * 32
     ref = f"decent-keycloak:publish-{run_id}-provider"
     calls = []
+    events = []
     class FakeProcess:
       def __init__(self, command, **kwargs):
         self.command = command
         self.stdin = kwargs.get("stdin")
         self.stdout = io.BytesIO(b"local archive") if command[0] == "podman" else None
         self.returncode = 0
+        events.append(command[0])
         calls.append((command, kwargs, self))
       def communicate(self, timeout=None):
         component = ref.rsplit("-", 1)[1]
         record = {"component": component, "document_type": "decent-keycloak-publish-reference",
             "image_id": image_id, "intent_sha256": "d" * 64, "run_id": run_id,
-            "scope": "local-only", "target": {"dns_name": "keycloak.example.net", "os_account": "operator"},
+            "scope": "local-only", "target": {"tailscale_node_id": "node-17",
+                "dns_name": "keycloak.example.net", "ip_address": "192.0.2.17",
+                "os_account": "operator"},
             "target_ref": ref, "version": 1}
         return (json.dumps({"ok": True, "image_id": image_id,
             "manifest": f"{run_id}-{component}.json", "manifest_record": record}).encode(), b"")
       def wait(self, timeout=None): return 0
       def poll(self): return self.returncode
       def kill(self): self.returncode = -9
-    with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
-      response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
-          target_dns="keycloak.example.net", target_user="operator", scope="local-only")
+    status = {"Peer": {"nodekey:fixture": {"ID": "node-17",
+        "DNSName": "keycloak.example.net.", "TailscaleIPs": ["192.0.2.17"],
+        "Online": True}}}
+    def fake_status(*_args, **_kwargs):
+      events.append("identity")
+      return json.dumps(status)
+    with patch.object(cli, "local_command", side_effect=fake_status) as identity_probe:
+      with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
+        response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
+            target_dns="keycloak.example.net", target_user="operator",
+            target_node_id="node-17", target_ip="192.0.2.17", scope="local-only")
+    self.assertEqual(["identity", "podman", "tailscale"], events)
+    identity_probe.assert_called_once_with("tailscale", ["status", "--json"],
+        max_output_bytes=1024 * 1024, timeout=15)
     self.assertEqual("sha256:" + "1" * 64, response["image_id"])
     self.assertEqual("a" * 32 + "-provider.json", response["manifest"])
     self.assertEqual("d" * 64, response["manifest_record"]["intent_sha256"])
     self.assertEqual(["podman", "save", "--format", "oci-archive", image_id], calls[0][0])
-    self.assertEqual(["tailscale", "ssh", target], calls[1][0][:3])
+    self.assertEqual(["tailscale", "ssh", "operator@192.0.2.17"], calls[1][0][:3])
     self.assertIn(image_id, calls[1][0][3])
     self.assertIn(ref, calls[1][0][3])
     self.assertIn("provider", calls[1][0][3])
     remote_args = cli.shlex.split(calls[1][0][3])
-    self.assertEqual([image_id, run_id, "provider", ref, "d" * 64, "keycloak.example.net", "operator", "local-only"], remote_args[-8:])
+    self.assertEqual([image_id, run_id, "provider", ref, "d" * 64, "keycloak.example.net",
+        "operator", "local-only", "node-17", "192.0.2.17"], remote_args[-10:])
     self.assertFalse(any(command[:2] == ["podman", "tag"] for command, _kwargs, _proc in calls))
     self.assertIs(calls[0][2].stdout, calls[1][1]["stdin"])
 
@@ -458,7 +512,7 @@ class PublishDispatchTest(unittest.TestCase):
       tailscale_wrapper.write_text(
           "#!/usr/bin/env python3\n"
           "import json, os, shlex, subprocess, sys\n"
-          "args = shlex.split(sys.argv[3])[-8:]\n"
+          "args = shlex.split(sys.argv[3])[-10:]\n"
           "image_id, run_id, component, _target_ref = args[:4]\n"
           "podman = os.environ['PODMAN_BINARY']\n"
           "prefix = [podman, '--root', os.environ['PODMAN_TARGET_ROOT'] + '/root',"
@@ -476,8 +530,8 @@ class PublishDispatchTest(unittest.TestCase):
           "tags = subprocess.run(prefix + ['image', 'inspect', '--format', '{{json .RepoTags}}', image_id], capture_output=True, text=True)\n"
           "allowed_tags = {image_id, 'localhost/' + image_id}\n"
           "if tags.returncode or not set(json.loads(tags.stdout)).issubset(allowed_tags): sys.exit(23)\n"
-          "intent_sha256, target_dns, target_user, scope = args[4:]\n"
-          "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'dns_name': target_dns, 'os_account': target_user}, 'target_ref': _target_ref, 'version': 1}\n"
+          "intent_sha256, target_dns, target_user, scope, target_node_id, target_ip = args[4:]\n"
+          "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'tailscale_node_id': target_node_id, 'dns_name': target_dns, 'ip_address': target_ip, 'os_account': target_user}, 'target_ref': _target_ref, 'version': 1}\n"
           "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json', 'manifest_record': record}, sort_keys=True))\n")
       podman_wrapper.chmod(0o755)
       tailscale_wrapper.chmod(0o755)
@@ -490,10 +544,15 @@ class PublishDispatchTest(unittest.TestCase):
           "PODMAN_COLLISION_TAG": collision_tag,
           "PODMAN_ORIGINAL_TARGET_ID": original_target_id,
       })
-      with patch.dict(os.environ, env):
-        response = cli.transfer_publish_image("operator@target.example", image_id,
-            target_ref, intent_sha256="d" * 64, target_dns="target.example",
-            target_user="operator", scope="local-only")
+      status = {"Peer": {"nodekey:fixture": {"ID": "node-17",
+          "DNSName": "target.example.", "TailscaleIPs": ["192.0.2.17"],
+          "Online": True}}}
+      with patch.object(cli, "local_command", return_value=json.dumps(status)):
+        with patch.dict(os.environ, env):
+          response = cli.transfer_publish_image("operator@target.example", image_id,
+              target_ref, intent_sha256="d" * 64, target_dns="target.example",
+              target_user="operator", target_node_id="node-17",
+              target_ip="192.0.2.17", scope="local-only")
       self.assertEqual(image_id, response["image_id"])
       self.assertEqual(f"{run_id}-{component}.json", response["manifest"])
       self.assertEqual("target.example", response["manifest_record"]["target"]["dns_name"])
@@ -518,7 +577,9 @@ class PublishDispatchTest(unittest.TestCase):
     run_dir = self.root / "target/keycloakctl/runs" / state["run_id"]
     self.assertFalse((run_dir / "publish-attempt.json").exists())
 
-  def _run_remote_manifest_helper(self, root, *, race_writer=None, use_xdg=True):
+  def _run_remote_manifest_helper(self, root, *, race_writer=None, use_xdg=True,
+                                  observed_node_id="node-17", observed_dns="target.example.",
+                                  observed_ip="192.0.2.17", identity_returncode=0):
     import types
     image_id = "sha256:" + "1" * 64
     run_id = "a" * 32
@@ -527,6 +588,11 @@ class PublishDispatchTest(unittest.TestCase):
     commands = []
     def fake_run(command, **_kwargs):
       commands.append(command)
+      if command == ["tailscale", "status", "--json"]:
+        identity = {"Self": {"ID": observed_node_id, "DNSName": observed_dns,
+            "TailscaleIPs": [observed_ip]}}
+        return types.SimpleNamespace(returncode=identity_returncode,
+            stdout=json.dumps(identity).encode())
       if command == ["podman", "load"]:
         return types.SimpleNamespace(returncode=0, stdout=b"")
       if command == ["podman", "image", "inspect", "--format", "{{.Id}}", image_id]:
@@ -549,7 +615,7 @@ class PublishDispatchTest(unittest.TestCase):
          patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "xdg") if use_xdg else "", "HOME": str(root / "home")}), \
          patch.object(os, "link", side_effect=create_writer), \
          patch.object(sys, "argv", ["remote-helper", image_id, run_id, component, ref,
-             "d" * 64, "target.example", "operator", "local-only"]), \
+             "d" * 64, "target.example", "operator", "local-only", "node-17", "192.0.2.17"]), \
          redirect_stdout(output):
       try:
         exec(compile(helper, "<publish-remote-helper>", "exec"), {})
@@ -561,19 +627,42 @@ class PublishDispatchTest(unittest.TestCase):
 
   def test_remote_manifest_binds_exact_validated_intent_and_target_scope(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-binding-") as tmp:
-      code, result, path, _ = self._run_remote_manifest_helper(Path(tmp))
+      code, result, path, commands = self._run_remote_manifest_helper(Path(tmp))
       self.assertEqual(0, code)
       record = json.loads(path.read_bytes())
       self.assertEqual({"component", "document_type", "image_id", "intent_sha256",
           "run_id", "scope", "target", "target_ref", "version"}, set(record))
       self.assertEqual("d" * 64, record["intent_sha256"])
-      self.assertEqual({"dns_name": "target.example", "os_account": "operator"}, record["target"])
+      self.assertEqual({"tailscale_node_id": "node-17", "dns_name": "target.example",
+          "ip_address": "192.0.2.17", "os_account": "operator"}, record["target"])
+      self.assertEqual([["tailscale", "status", "--json"], ["podman", "load"],
+          ["podman", "image", "inspect", "--format", "{{.Id}}", "sha256:" + "1" * 64]],
+          commands)
       self.assertEqual("local-only", record["scope"])
       self.assertEqual("a" * 32, record["run_id"])
       self.assertEqual("provider", record["component"])
       self.assertEqual("decent-keycloak:publish-" + "a" * 32 + "-provider", record["target_ref"])
       self.assertEqual("sha256:" + "1" * 64, record["image_id"])
       self.assertEqual("a" * 32 + "-provider.json", result["manifest"])
+
+  def test_remote_manifest_rejects_target_identity_mismatch_before_loading_image(self):
+    cases = (
+        ("different-node", "target.example.", "192.0.2.17", 0),
+        ("node-17", "other.example.", "192.0.2.17", 0),
+        ("node-17", "target.example.", "192.0.2.18", 0),
+        ("node-17", "target.example.", "192.0.2.17", 1),
+    )
+    for node_id, dns_name, ip_address, identity_status in cases:
+      with self.subTest(node_id=node_id, dns_name=dns_name, ip_address=ip_address,
+                        identity_status=identity_status), tempfile.TemporaryDirectory(
+          prefix="publish-manifest-wrong-node-") as tmp:
+        code, result, path, commands = self._run_remote_manifest_helper(Path(tmp),
+            observed_node_id=node_id, observed_dns=dns_name, observed_ip=ip_address,
+            identity_returncode=identity_status)
+        self.assertEqual(2, code)
+        self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+        self.assertEqual([["tailscale", "status", "--json"]], commands)
+        self.assertFalse(path.exists())
 
   def test_remote_manifest_uses_home_fallback_when_xdg_data_home_is_unset(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-home-") as tmp:
@@ -650,7 +739,9 @@ class PublishDispatchTest(unittest.TestCase):
       path.parent.mkdir(parents=True, mode=0o700)
       expected = cli.canonical_json({"component": "provider", "document_type": "decent-keycloak-publish-reference",
           "image_id": "sha256:" + "1" * 64, "intent_sha256": "d" * 64, "run_id": "a" * 32,
-          "scope": "local-only", "target": {"dns_name": "target.example", "os_account": "operator"},
+          "scope": "local-only", "target": {"tailscale_node_id": "node-17",
+              "dns_name": "target.example", "ip_address": "192.0.2.17",
+              "os_account": "operator"},
           "target_ref": "decent-keycloak:publish-" + "a" * 32 + "-provider", "version": 1})
       path.write_bytes(expected); path.chmod(0o600)
       code, result, readback, _ = self._run_remote_manifest_helper(root)
@@ -681,7 +772,8 @@ class PublishDispatchTest(unittest.TestCase):
         "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
-    self.assertIn("remote verbs remain unavailable because their adapters and verified readbacks are incomplete", contributing)
+    self.assertIn("`publish` has a candidate-only transfer adapter and synthetic-boundary tests, but no live transfer/readback has been exercised", contributing)
+    self.assertIn("The other remote lifecycle verbs remain unavailable or incomplete because their adapters and verified readbacks are incomplete", contributing)
     self.assertIn("--allow-live` is the operator's explicit per-invocation authorization", contributing)
     self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
@@ -696,7 +788,9 @@ class PublishDispatchTest(unittest.TestCase):
       component = "rp-fixture" if target_ref.endswith("-rp-fixture") else "provider"
       record = {"component": component, "document_type": "decent-keycloak-publish-reference",
           "image_id": image_id, "intent_sha256": intent_sha256, "run_id": self.run_id,
-          "scope": "local-only", "target": {"dns_name": intent["target"]["dns_name"],
+          "scope": "local-only", "target": {"tailscale_node_id": intent["target"]["tailscale_node_id"],
+              "dns_name": intent["target"]["dns_name"],
+              "ip_address": intent["target"]["ip_address"],
               "os_account": intent["target"]["os_account"]}, "target_ref": target_ref, "version": 1}
       return {"ok": True, "image_id": image_id,
           "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
@@ -713,16 +807,57 @@ class PublishDispatchTest(unittest.TestCase):
       self.assertEqual(f"decent-keycloak:publish-{self.run_id}-{component}", call[2])
       self.assertEqual({"intent_sha256": intent_sha256,
           "target_dns": intent["target"]["dns_name"],
-          "target_user": intent["target"]["os_account"], "scope": intent["scope"]}, call[3])
+          "target_user": intent["target"]["os_account"],
+          "target_node_id": intent["target"]["tailscale_node_id"],
+          "target_ip": intent["target"]["ip_address"], "scope": intent["scope"]}, call[3])
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
     receipt = json.loads((run_dir / "publish-attempt.json").read_bytes())
     self.assertEqual(self.run_id, receipt["run_id"])
     self.assertEqual(intent_sha256, receipt["intent_sha256"])
+    self.assertEqual(intent["target"], receipt["target"])
     self.assertEqual(["verified", "verified"], [receipt["images"][name]["status"]
         for name in ("provider", "rp-fixture")])
     self.assertEqual(calls[0][2], receipt["images"]["provider"]["target_ref"])
     self.assertEqual(calls[1][2], receipt["images"]["rp-fixture"]["target_ref"])
+    self.assertEqual(intent["target"], receipt["images"]["provider"]["readback"]["manifest_record"]["target"])
+    self.assertEqual(intent["target"], receipt["images"]["rp-fixture"]["readback"]["manifest_record"]["target"])
     self.assertEqual(0o600, (run_dir / "publish-attempt.json").stat().st_mode & 0o777)
+    no_transfer = []
+    with (patch.object(cli, "transfer_publish_image",
+                       side_effect=lambda *args, **kwargs: no_transfer.append(args)),
+          redirect_stdout(io.StringIO()) as resumed_output, redirect_stderr(self.stderr)):
+      resumed = self._publish("--allow-live")
+    self.assertEqual(0, resumed, self.stderr.getvalue())
+    self.assertEqual([], no_transfer)
+    self.assertEqual(
+        "previously transferred; recorded target manifest readbacks match this run; no transfer or fresh target check performed\n",
+        resumed_output.getvalue())
+
+  def test_public_publish_rejects_manifest_for_wrong_target_node(self):
+    assert self.run_id is not None
+    intent, _target, intent_sha256 = cli.publish_target_and_intent(
+        cli.read_run(self.run_id), self.config)
+    calls = []
+    def wrong_node_readback(_target, image_id, target_ref, **_bindings):
+      calls.append(target_ref)
+      component = "rp-fixture" if target_ref.endswith("-rp-fixture") else "provider"
+      record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+          "image_id": image_id, "intent_sha256": intent_sha256, "run_id": self.run_id,
+          "scope": "local-only", "target": {"tailscale_node_id": "different-node",
+              "dns_name": intent["target"]["dns_name"],
+              "os_account": intent["target"]["os_account"]},
+          "target_ref": target_ref, "version": 1}
+      return {"ok": True, "image_id": image_id,
+          "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
+    with (patch.object(cli, "transfer_publish_image", side_effect=wrong_node_readback),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(2, result)
+    self.assertIn("target readback conflict", self.stderr.getvalue())
+    self.assertEqual([f"decent-keycloak:publish-{self.run_id}-provider"], calls)
+    attempt = json.loads((self.root / "target/keycloakctl/runs" / self.run_id /
+        "publish-attempt.json").read_bytes())
+    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
 
   def test_failed_transfer_is_durable_before_call_and_restart_blocks_replay(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
@@ -761,7 +896,9 @@ class PublishDispatchTest(unittest.TestCase):
         raise OSError("uncertain second image transfer")
       record = {"component": component, "document_type": "decent-keycloak-publish-reference",
           "image_id": image_id, "intent_sha256": intent_sha256, "run_id": self.run_id,
-          "scope": "local-only", "target": {"dns_name": intent["target"]["dns_name"],
+          "scope": "local-only", "target": {"tailscale_node_id": intent["target"]["tailscale_node_id"],
+              "dns_name": intent["target"]["dns_name"],
+              "ip_address": intent["target"]["ip_address"],
               "os_account": intent["target"]["os_account"]}, "target_ref": target_ref, "version": 1}
       return {"ok": True, "image_id": image_id,
           "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
@@ -796,12 +933,15 @@ class PublishDispatchTest(unittest.TestCase):
     tailscale.write_text(
         f"#!{sys.executable}\n"
         "import json, os, shlex, signal, sys\n"
+        "if sys.argv[1:] == ['status', '--json']:\n"
+        " print(json.dumps({'Peer': {'fixture': {'ID': 'node-17', 'DNSName': 'keycloak.example.net.', 'TailscaleIPs': ['192.0.2.17'], 'Online': True}}}))\n"
+        " sys.exit(0)\n"
         f"log = {str(call_log)!r}\n"
-        "args = shlex.split(sys.argv[3])[-8:]\n"
-        "image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = args\n"
+        "args = shlex.split(sys.argv[3])[-10:]\n"
+        "image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope, target_node_id, target_ip = args\n"
         "with open(log, 'a') as output: output.write(component + '\\n')\n"
         "if os.environ.get('FAKE_PUBLISH_KILL') == '1': os.kill(os.getppid(), signal.SIGKILL)\n"
-        "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'dns_name': target_dns, 'os_account': target_user}, 'target_ref': target_ref, 'version': 1}\n"
+        "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'tailscale_node_id': target_node_id, 'dns_name': target_dns, 'ip_address': target_ip, 'os_account': target_user}, 'target_ref': target_ref, 'version': 1}\n"
         "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json', 'manifest_record': record}, sort_keys=True))\n")
     podman.chmod(0o755)
     tailscale.chmod(0o755)

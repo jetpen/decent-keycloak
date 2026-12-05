@@ -7,6 +7,7 @@ import base64
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from hashlib import sha256
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -601,6 +602,9 @@ def publish_target_and_intent(state: dict, config: dict,
       marker = read_regular(f"{state['run_id']}.full-sealed", dir_fd=reservations,
                             expected_mode=0o600)
     target_record = intent["target"]
+    node_id = target_record.get("tailscale_node_id")
+    if type(node_id) is not str or not node_id or len(node_id) > 256:
+      raise ValueError
     username, host = target_record["os_account"], target_record["dns_name"]
     if (marker != marker_expected
         or intent["run_id"] != state["run_id"]
@@ -715,8 +719,8 @@ def execute_deploy_plan(state: dict, config: dict | None, args) -> dict:
     raise Rejected("deploy plan refused") from None
 
 
-PUBLISH_REMOTE_HELPER = """import json, os, re, secrets, stat, subprocess, sys
-image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = sys.argv[1:9]
+PUBLISH_REMOTE_HELPER = """import ipaddress, json, os, re, secrets, stat, subprocess, sys
+image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope, expected_node_id, target_ip = sys.argv[1:11]
 def run(args): return subprocess.run(args, stdin=sys.stdin.buffer if args[-1] == "load" else None, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
 def inspect(image):
   result = run(["podman", "image", "inspect", "--format", "{{.Id}}", image])
@@ -783,14 +787,30 @@ try:
       or re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None
       or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
+      or type(expected_node_id) is not str or not expected_node_id or len(expected_node_id) > 256
       or scope != "local-only"
       or target_ref != "decent-keycloak:publish-" + run_id + "-" + component): raise RuntimeError()
+  identity = run(["tailscale", "status", "--json"])
+  if identity.returncode: raise RuntimeError()
+  expected_ip = str(ipaddress.ip_address(target_ip))
+  status = json.loads(identity.stdout)
+  self_status = status.get("Self") if type(status) is dict else None
+  observed_node_id = self_status.get("ID") if type(self_status) is dict else None
+  observed_dns = self_status.get("DNSName") if type(self_status) is dict else None
+  addresses = self_status.get("TailscaleIPs") if type(self_status) is dict else None
+  if type(addresses) is not list or any(type(address) is not str for address in addresses):
+    raise RuntimeError()
+  observed_ips = [str(ipaddress.ip_address(address)) for address in addresses]
+  if (observed_node_id != expected_node_id or type(observed_dns) is not str
+      or observed_dns.rstrip(".").lower() != target_dns.rstrip(".").lower()
+      or expected_ip not in observed_ips): raise RuntimeError()
   loaded = run(["podman", "load"])
   if loaded.returncode: raise RuntimeError()
   inspect(image_id)
   record = {"component": component, "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
       "intent_sha256": intent_sha256, "run_id": run_id, "scope": scope,
-      "target": {"dns_name": target_dns, "os_account": target_user},
+      "target": {"tailscale_node_id": expected_node_id, "dns_name": target_dns,
+          "ip_address": target_ip, "os_account": target_user},
       "target_ref": target_ref, "version": 1}
   expected = canonical(record)
   directory_fd = open_secure_directory(manifest_directory())
@@ -834,8 +854,37 @@ except Exception:
 """
 
 
+def verify_publish_target_peer(target_node_id: str, target_dns: str,
+                               target_ip: str) -> str:
+  """Bind the Tailscale SSH destination to the intended peer before transfer."""
+  try:
+    expected_ip = ipaddress.ip_address(target_ip)
+    status = parse_json(local_command("tailscale", ["status", "--json"],
+        max_output_bytes=1024 * 1024, timeout=15).encode("utf-8"))
+    peers = status.get("Peer") if type(status) is dict else None
+    if type(peers) is not dict:
+      raise ValueError
+    matches = [peer for peer in peers.values()
+               if type(peer) is dict and peer.get("ID") == target_node_id]
+    if len(matches) != 1:
+      raise ValueError
+    peer = matches[0]
+    peer_dns = peer.get("DNSName")
+    peer_ips = peer.get("TailscaleIPs")
+    if (peer.get("Online") is not True or type(peer_dns) is not str
+        or peer_dns.rstrip(".").lower() != target_dns.rstrip(".").lower()
+        or type(peer_ips) is not list or not peer_ips
+        or any(type(value) is not str for value in peer_ips)
+        or str(expected_ip) not in {str(ipaddress.ip_address(value)) for value in peer_ips}):
+      raise ValueError
+    return str(expected_ip)
+  except (Rejected, ValueError, TypeError, AttributeError, RecursionError):
+    raise Rejected("publish target identity check failed") from None
+
+
 def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
-    intent_sha256: str, target_dns: str, target_user: str, scope: str) -> dict:
+    intent_sha256: str, target_dns: str, target_user: str, target_node_id: str,
+    target_ip: str, scope: str) -> dict:
   """Stream a pinned local image ID over Tailscale SSH."""
   if (type(target) is not str or target.count("@") != 1
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target.split("@", 1)[0]) is None
@@ -848,13 +897,20 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
     raise Rejected("publish input invalid")
   run_id, component = match.groups()
   manifest_name = f"{run_id}-{component}.json"
+  try:
+    ipaddress.ip_address(target_ip)
+  except (ValueError, TypeError):
+    raise Rejected("publish context invalid") from None
   if (re.fullmatch(r"[0-9a-f]{64}", intent_sha256) is None or scope != "local-only"
+      or type(target_node_id) is not str or not target_node_id or len(target_node_id) > 256
       or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", target_dns) is None
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
       or target != f"{target_user}@{target_dns}"):
     raise Rejected("publish context invalid")
+  ssh_host = verify_publish_target_peer(target_node_id, target_dns, target_ip)
+  ssh_target = f"{target_user}@{ssh_host}"
   remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref,
-      intent_sha256, target_dns, target_user, scope])
+      intent_sha256, target_dns, target_user, scope, target_node_id, target_ip])
   save = remote = None
   try:
     # Use the immutable ID, not a named source ref; podman load restores archive names as tags.
@@ -862,7 +918,7 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if save.stdout is None:
       raise RuntimeError
-    remote = subprocess.Popen(["tailscale", "ssh", target, remote_command],
+    remote = subprocess.Popen(["tailscale", "ssh", ssh_target, remote_command],
         stdin=save.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     save.stdout.close()
     output, _ = remote.communicate(timeout=900)
@@ -874,7 +930,8 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
     response = parse_json(output.strip().splitlines()[-1])
     expected_record = {"component": component, "document_type": "decent-keycloak-publish-reference",
         "image_id": image_id, "intent_sha256": intent_sha256, "run_id": run_id,
-        "scope": scope, "target": {"dns_name": target_dns, "os_account": target_user},
+        "scope": scope, "target": {"tailscale_node_id": target_node_id,
+            "dns_name": target_dns, "ip_address": target_ip, "os_account": target_user},
         "target_ref": target_ref, "version": 1}
     if response != {"ok": True, "image_id": image_id, "manifest": manifest_name,
         "manifest_record": expected_record}:
@@ -902,8 +959,8 @@ def publish_attempt_path(state: dict) -> tuple[str, ...]:
 def read_publish_attempt(state: dict, intent: dict, intent_sha256: str,
     bundle: dict) -> dict:
   run_id = state["run_id"]
-  target = {"dns_name": intent["target"]["dns_name"],
-            "os_account": intent["target"]["os_account"]}
+  target = {field: intent["target"][field] for field in (
+      "tailscale_node_id", "dns_name", "ip_address", "os_account")}
   expected_images = {}
   for component in ("provider", "rp-fixture"):
     image_id = bundle["records"][component]["image_id"]
@@ -997,6 +1054,7 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
     if entry is not None and entry["status"] == "attempted":
       raise Rejected("publish outcome unresolved; replay is blocked")
   created = not images
+  transferred = False
   for component in ("provider", "rp-fixture"):
     if component in images:
       continue
@@ -1009,14 +1067,16 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
     try:
       response = transfer_publish_image(target, image_id, target_ref,
           intent_sha256=intent_sha256, target_dns=intent["target"]["dns_name"],
-          target_user=intent["target"]["os_account"], scope=intent["scope"])
+          target_user=intent["target"]["os_account"],
+          target_node_id=intent["target"]["tailscale_node_id"],
+          target_ip=intent["target"]["ip_address"], scope=intent["scope"])
     except Exception:
       raise Rejected("publish transfer failed; outcome unresolved") from None
     expected_record = {"component": component,
         "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
         "intent_sha256": intent_sha256, "run_id": state["run_id"], "scope": intent["scope"],
-        "target": {"dns_name": intent["target"]["dns_name"],
-                   "os_account": intent["target"]["os_account"]},
+        "target": {field: intent["target"][field] for field in (
+            "tailscale_node_id", "dns_name", "ip_address", "os_account")},
         "target_ref": target_ref, "version": 1}
     expected_response = {"ok": True, "image_id": image_id,
         "manifest": f"{state['run_id']}-{component}.json", "manifest_record": expected_record}
@@ -1025,7 +1085,11 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
     images[component] = {"image_id": image_id, "target_ref": target_ref,
                          "status": "verified", "readback": response}
     persist_publish_attempt(state, attempt)
-  print("publish verified; target manifest readback recorded")
+    transferred = True
+  if transferred:
+    print("publish verified; target manifest readback recorded for transferred image(s)")
+  else:
+    print("previously transferred; recorded target manifest readbacks match this run; no transfer or fresh target check performed")
 
 
 def new_run(args) -> tuple[dict, dict]:
@@ -2098,7 +2162,10 @@ unrelated to remote Keycloak actions.
 The offline acceptance profile runs provider and RP fixture image builds/smokes,
 retains local images, and records cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
-invocation supplies `--allow-live`; no remote adapters are currently available.
+invocation supplies `--allow-live`. Only `publish` has a candidate-only transfer
+adapter; no live transfer or target readback has been exercised. The other
+remote lifecycle verbs remain unavailable or incomplete because their adapters
+and verified readbacks are missing.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
                   formatter_class=argparse.RawDescriptionHelpFormatter)
