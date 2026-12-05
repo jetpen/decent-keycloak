@@ -2796,8 +2796,8 @@ with patch.object(cli, 'ROOT', root), \
         encoding="utf-8")
     self.assertIn("`requirements/issue8-oidc.lock`", migration_map)
     self.assertIn("`.github/workflows/acceptance.yml`", migration_map)
-    self.assertIn("Public `publish` dispatch fails closed before transport. Fake adapter tests cover the private transfer/manifest helper contract only; they are not public-command execution evidence or live transfer evidence.", migration_map)
-    self.assertIn("Public `publish` dispatch refuses before the transport helper; fake transport/helper tests are not evidence of an available public publish flow or a real transfer.", migration_map)
+    self.assertIn("Candidate `publish` dispatch now validates the sealed same-run intent/build/test receipts", migration_map)
+    self.assertIn("The publish tests drive public CLI dispatch and the executable with fake transfer boundaries", migration_map)
     self.assertEqual(10, sum(line.startswith(tuple(f"| {number}." for number in range(1, 11)))
                              for line in migration_map.splitlines()))
     self.assertIn("| 9. Exact resource teardown/readback |", migration_map)
@@ -2877,7 +2877,7 @@ with patch.object(cli, 'ROOT', root), \
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
     history = foundation.split("## Historical remote-phase design reference", 1)[1]
     self.assertIn("absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract", history)
-    self.assertIn("publish` remains unavailable because the remote transfer adapter is not", foundation)
+    self.assertIn("`publish` remains an offline candidate implementation only", foundation)
     self.assertNotIn("External owner approval remains mandatory for any future live phase", foundation)
 
   def test_issue74_current_route_contract_does_not_claim_backend_verification(self):
@@ -2932,6 +2932,7 @@ with patch.object(cli, 'ROOT', root), \
   def test_cli_help_labels_deferred_profile_plans_as_historical(self):
     result = self.cli("--help")
     self.assertEqual(0, result.returncode, result.stderr)
+    help_text = " ".join(result.stdout.split())
     self.assertIn("dev: setup -> build -> test", result.stdout)
     self.assertIn("Profile plans available in the phase model (not all phases are implemented):", result.stdout)
     self.assertIn("readiness: setup -> preflight", result.stdout)
@@ -2941,8 +2942,8 @@ with patch.object(cli, 'ROOT', root), \
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
       self.assertIn("deploy              deferred/unavailable: a checked local plan is not a", result.stdout)
       self.assertIn("deployment; remote services are not started", result.stdout)
-    self.assertIn("publish             deferred/unavailable: remote image transfer is not", result.stdout)
-    self.assertIn("no transfer or remote manifest is created", result.stdout)
+    self.assertIn("publish candidate-only: transfers the two pinned same-run image IDs", help_text)
+    self.assertIn("live qualification remains open", help_text)
     self.assertIn("promote             deferred; publication is unavailable", result.stdout)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):

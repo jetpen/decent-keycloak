@@ -57,7 +57,7 @@ PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
-  "publish": "deferred/unavailable: remote image transfer is not implemented; no transfer or remote manifest is created",
+  "publish": "candidate-only: transfers the two pinned same-run image IDs and records exact target-manifest readback; live qualification remains open",
   "deploy": "deferred/unavailable: a checked local plan is not a deployment; remote services are not started",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
@@ -826,7 +826,8 @@ try:
         except FileNotFoundError:
           pass
   finally: os.close(directory_fd)
-  print(json.dumps({"ok": True, "image_id": image_id, "manifest": name}, sort_keys=True))
+  print(json.dumps({"ok": True, "image_id": image_id, "manifest": name,
+      "manifest_record": record}, sort_keys=True))
 except Exception:
   print(json.dumps({"ok": False, "category": "image_transfer_failed"}, sort_keys=True))
   sys.exit(2)
@@ -871,7 +872,12 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
     if save_status != 0:
       raise RuntimeError
     response = parse_json(output.strip().splitlines()[-1])
-    if response != {"ok": True, "image_id": image_id, "manifest": manifest_name}:
+    expected_record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+        "image_id": image_id, "intent_sha256": intent_sha256, "run_id": run_id,
+        "scope": scope, "target": {"dns_name": target_dns, "os_account": target_user},
+        "target_ref": target_ref, "version": 1}
+    if response != {"ok": True, "image_id": image_id, "manifest": manifest_name,
+        "manifest_record": expected_record}:
       raise RuntimeError
     return response
   except BaseException:
@@ -889,12 +895,137 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
       save.wait()
 
 
+def publish_attempt_path(state: dict) -> tuple[str, ...]:
+  return (*RUNS, state["run_id"])
+
+
+def read_publish_attempt(state: dict, intent: dict, intent_sha256: str,
+    bundle: dict) -> dict:
+  run_id = state["run_id"]
+  target = {"dns_name": intent["target"]["dns_name"],
+            "os_account": intent["target"]["os_account"]}
+  expected_images = {}
+  for component in ("provider", "rp-fixture"):
+    image_id = bundle["records"][component]["image_id"]
+    expected_images[component] = {"image_id": image_id,
+        "target_ref": f"decent-keycloak:publish-{run_id}-{component}"}
+  expected = {"version": 1, "run_id": run_id, "intent_sha256": intent_sha256,
+      "scope": "local-only", "target": target, "images": expected_images}
+  try:
+    with open_directory(publish_attempt_path(state)) as directory:
+      raw = read_regular("publish-attempt.json", dir_fd=directory, expected_mode=0o600)
+    value = parse_json(raw)
+    if (type(value) is not dict or canonical_json(value) != raw
+        or value.keys() != {"version", "run_id", "intent_sha256", "scope", "target", "images"}
+        or value["version"] != 1 or type(value["version"]) is not int
+        or value["run_id"] != run_id or value["intent_sha256"] != intent_sha256
+        or value["scope"] != "local-only" or value["target"] != target
+        or type(value["images"]) is not dict or set(value["images"]) - set(expected_images)):
+      raise ValueError
+    for component, image_state in value["images"].items():
+      common = expected_images[component]
+      if (type(image_state) is not dict
+          or image_state.get("image_id") != common["image_id"]
+          or image_state.get("target_ref") != common["target_ref"]
+          or image_state.get("status") not in ("attempted", "verified")):
+        raise ValueError
+      expected_keys = {"image_id", "target_ref", "status"}
+      if image_state["status"] == "verified":
+        expected_keys.add("readback")
+        record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+            "image_id": common["image_id"], "intent_sha256": intent_sha256,
+            "run_id": run_id, "scope": "local-only", "target": target,
+            "target_ref": common["target_ref"], "version": 1}
+        expected_readback = {"ok": True, "image_id": common["image_id"],
+            "manifest": f"{run_id}-{component}.json", "manifest_record": record}
+        if ("readback" not in image_state
+            or canonical_json(image_state["readback"]) != canonical_json(expected_readback)):
+          raise ValueError
+      if image_state.keys() != expected_keys:
+        raise ValueError
+    return value
+  except FileNotFoundError:
+    return {**expected, "images": {}}
+  except (OSError, ValueError, RecursionError):
+    raise Rejected("publish state readback conflict") from None
+
+
+def persist_publish_attempt(state: dict, value: dict, *, create: bool = False) -> None:
+  raw = canonical_json(value)
+  try:
+    with open_directory(publish_attempt_path(state)) as directory:
+      if create:
+        write_exclusive(directory, "publish-attempt.json", raw)
+        if read_regular("publish-attempt.json", dir_fd=directory,
+                        expected_mode=0o600) != raw:
+          raise Rejected("publish state readback conflict")
+      else:
+        replace_regular_atomic(directory, "publish-attempt.json", raw)
+  except Rejected:
+    raise
+  except (OSError, ValueError):
+    raise Rejected("publish state storage unavailable") from None
+
+
 def perform_publish(args, state: dict, config: dict | None) -> None:
-  """Fail closed because remote image transfer is not implemented yet."""
+  """Transfer only the sealed image IDs, recording each non-replayable attempt."""
   if config is None:
     raise Rejected("publish requires --config")
-  publish_target_and_intent(state, config)
-  raise Unavailable("publish execution unavailable; remote transfer adapter is not implemented")
+  intent, target, intent_sha256 = publish_target_and_intent(state, config)
+  bundle = read_build_bundle(state)
+  if bundle is None:
+    raise Rejected("publish requires verified same-run build receipts")
+  test_receipt = read_test_receipt(state, bundle)
+  if test_receipt is None:
+    raise Rejected("publish requires verified same-run test receipt")
+  validate_persisted_full_intent(state, {
+      "baseline_sha256": intent["baseline_sha256"],
+      "projection_sha256": intent["projection_sha256"],
+      "run_plan_sha256": intent["run_plan_sha256"],
+      "baseline_pointer": intent["baseline_pointer"], "target": intent["target"],
+      "operations": intent["operations"], "case_ids": intent["case_ids"],
+      "assigned_operators": intent["assigned_operators"],
+      **({"window": intent["window"]} if "window" in intent else {}),
+      **({"planned_remote_operations": intent["planned_remote_operations"]}
+         if "planned_remote_operations" in intent else {}),
+      **({"remote_operations": intent["remote_operations"]} if "remote_operations" in intent else {}),
+      **({"cleanup_operations": intent["cleanup_operations"]} if "cleanup_operations" in intent else {})})
+  attempt = read_publish_attempt(state, intent, intent_sha256, bundle)
+  images = attempt["images"]
+  for component in ("provider", "rp-fixture"):
+    entry = images.get(component)
+    if entry is not None and entry["status"] == "attempted":
+      raise Rejected("publish outcome unresolved; replay is blocked")
+  created = not images
+  for component in ("provider", "rp-fixture"):
+    if component in images:
+      continue
+    image_id = bundle["records"][component]["image_id"]
+    target_ref = f"decent-keycloak:publish-{state['run_id']}-{component}"
+    images[component] = {"image_id": image_id, "target_ref": target_ref,
+                         "status": "attempted"}
+    persist_publish_attempt(state, attempt, create=created)
+    created = False
+    try:
+      response = transfer_publish_image(target, image_id, target_ref,
+          intent_sha256=intent_sha256, target_dns=intent["target"]["dns_name"],
+          target_user=intent["target"]["os_account"], scope=intent["scope"])
+    except Exception:
+      raise Rejected("publish transfer failed; outcome unresolved") from None
+    expected_record = {"component": component,
+        "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
+        "intent_sha256": intent_sha256, "run_id": state["run_id"], "scope": intent["scope"],
+        "target": {"dns_name": intent["target"]["dns_name"],
+                   "os_account": intent["target"]["os_account"]},
+        "target_ref": target_ref, "version": 1}
+    expected_response = {"ok": True, "image_id": image_id,
+        "manifest": f"{state['run_id']}-{component}.json", "manifest_record": expected_record}
+    if canonical_json(response) != canonical_json(expected_response):
+      raise Rejected("publish target readback conflict")
+    images[component] = {"image_id": image_id, "target_ref": target_ref,
+                         "status": "verified", "readback": response}
+    persist_publish_attempt(state, attempt)
+  print("publish verified; target manifest readback recorded")
 
 
 def new_run(args) -> tuple[dict, dict]:
@@ -1949,9 +2080,12 @@ bound operation. This may start Tailscale SSH and trigger Tailscale
 authentication; that authentication establishes transport identity, not an
 additional approval. No external approval record, reference/hash, or status
 reader is required. Optional `--approval-ref`/`--approval-sha256` legacy
-metadata is not required and does not authorize an action. `publish` is deferred
-because remote transfer is not implemented; no transfer or publish manifest is
-produced. `deploy` writes
+metadata is not required and does not authorize an action. `publish` transfers
+the two exact same-run image IDs over Tailscale SSH, records a durable
+per-image attempted state before each transfer, and records only a verified
+write-once target-manifest readback. An unresolved attempt blocks replay.
+This is candidate-only implementation evidence, not a live transfer or
+criterion acceptance. `deploy` writes
 and reads back a v3/v4 run-intent-bound local plan for exact provider/RP resources, then exits unavailable: no containers
 start, no Tailscale command runs, and the plan is not evidence of deployment.
 Teardown still has no exact-resource observer or remote adapter. Every remote

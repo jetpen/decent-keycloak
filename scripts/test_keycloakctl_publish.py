@@ -365,14 +365,22 @@ class PublishDispatchTest(unittest.TestCase):
         self.returncode = 0
         calls.append((command, kwargs, self))
       def communicate(self, timeout=None):
-        return (json.dumps({"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}).encode(), b"")
+        component = ref.rsplit("-", 1)[1]
+        record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+            "image_id": image_id, "intent_sha256": "d" * 64, "run_id": run_id,
+            "scope": "local-only", "target": {"dns_name": "keycloak.example.net", "os_account": "operator"},
+            "target_ref": ref, "version": 1}
+        return (json.dumps({"ok": True, "image_id": image_id,
+            "manifest": f"{run_id}-{component}.json", "manifest_record": record}).encode(), b"")
       def wait(self, timeout=None): return 0
       def poll(self): return self.returncode
       def kill(self): self.returncode = -9
     with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
       response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
           target_dns="keycloak.example.net", target_user="operator", scope="local-only")
-    self.assertEqual({"ok": True, "image_id": image_id, "manifest": ref.split("publish-", 1)[1].replace(":", "") + ".json"}, response)
+    self.assertEqual("sha256:" + "1" * 64, response["image_id"])
+    self.assertEqual("a" * 32 + "-provider.json", response["manifest"])
+    self.assertEqual("d" * 64, response["manifest_record"]["intent_sha256"])
     self.assertEqual(["podman", "save", "--format", "oci-archive", image_id], calls[0][0])
     self.assertEqual(["tailscale", "ssh", target], calls[1][0][:3])
     self.assertIn(image_id, calls[1][0][3])
@@ -468,7 +476,9 @@ class PublishDispatchTest(unittest.TestCase):
           "tags = subprocess.run(prefix + ['image', 'inspect', '--format', '{{json .RepoTags}}', image_id], capture_output=True, text=True)\n"
           "allowed_tags = {image_id, 'localhost/' + image_id}\n"
           "if tags.returncode or not set(json.loads(tags.stdout)).issubset(allowed_tags): sys.exit(23)\n"
-          "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json'}, sort_keys=True))\n")
+          "intent_sha256, target_dns, target_user, scope = args[4:]\n"
+          "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'dns_name': target_dns, 'os_account': target_user}, 'target_ref': _target_ref, 'version': 1}\n"
+          "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json', 'manifest_record': record}, sort_keys=True))\n")
       podman_wrapper.chmod(0o755)
       tailscale_wrapper.chmod(0o755)
       env = dict(os.environ)
@@ -484,8 +494,9 @@ class PublishDispatchTest(unittest.TestCase):
         response = cli.transfer_publish_image("operator@target.example", image_id,
             target_ref, intent_sha256="d" * 64, target_dns="target.example",
             target_user="operator", scope="local-only")
-      self.assertEqual({"ok": True, "image_id": image_id,
-          "manifest": f"{run_id}-{component}.json"}, response)
+      self.assertEqual(image_id, response["image_id"])
+      self.assertEqual(f"{run_id}-{component}.json", response["manifest"])
+      self.assertEqual("target.example", response["manifest_record"]["target"]["dns_name"])
       self.assertEqual(original_target_id, image_id_in(target_store, collision_tag))
       tags = json.loads(podman_in(target_store, "image", "inspect", "--format",
           "{{json .RepoTags}}", image_id).stdout.decode().strip())
@@ -675,20 +686,144 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
 
-  def test_publish_flag_alone_reaches_unimplemented_transfer_boundary(self):
+  def test_public_publish_transfers_both_bound_images_and_persists_verified_readback(self):
+    bundle = cli.read_build_bundle(cli.read_run(self.run_id))
+    intent, target, intent_sha256 = cli.publish_target_and_intent(
+        cli.read_run(self.run_id), self.config)
     calls = []
-    with (patch.object(cli, "transfer_publish_image", create=True,
-                       side_effect=lambda *args, **kwargs: calls.append(args)),
-          redirect_stdout(io.StringIO()) as output,
-          redirect_stderr(self.stderr)):
+    def fake_transfer(actual_target, image_id, target_ref, **bindings):
+      calls.append((actual_target, image_id, target_ref, bindings))
+      component = "rp-fixture" if target_ref.endswith("-rp-fixture") else "provider"
+      record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+          "image_id": image_id, "intent_sha256": intent_sha256, "run_id": self.run_id,
+          "scope": "local-only", "target": {"dns_name": intent["target"]["dns_name"],
+              "os_account": intent["target"]["os_account"]}, "target_ref": target_ref, "version": 1}
+      return {"ok": True, "image_id": image_id,
+          "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
+    with (patch.object(cli, "transfer_publish_image", side_effect=fake_transfer),
+          redirect_stdout(io.StringIO()) as output, redirect_stderr(self.stderr)):
       result = self._publish("--allow-live")
-    self.assertEqual(3, result)
-    self.assertIn("remote transfer adapter is not implemented", self.stderr.getvalue())
-    self.assertEqual([], calls)
-    self.assertEqual("", output.getvalue())
+    self.assertEqual(0, result, self.stderr.getvalue())
+    self.assertEqual("", self.stderr.getvalue())
+    self.assertIn("publish verified", output.getvalue())
+    self.assertEqual(target, calls[0][0])
+    self.assertEqual([bundle["records"][name]["image_id"] for name in ("provider", "rp-fixture")],
+        [call[1] for call in calls])
+    for call, component in zip(calls, ("provider", "rp-fixture")):
+      self.assertEqual(f"decent-keycloak:publish-{self.run_id}-{component}", call[2])
+      self.assertEqual({"intent_sha256": intent_sha256,
+          "target_dns": intent["target"]["dns_name"],
+          "target_user": intent["target"]["os_account"], "scope": intent["scope"]}, call[3])
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    self.assertFalse((run_dir / "publish.json").exists())
-    self.assertFalse((run_dir / "publish-attempt.json").exists())
+    receipt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual(self.run_id, receipt["run_id"])
+    self.assertEqual(intent_sha256, receipt["intent_sha256"])
+    self.assertEqual(["verified", "verified"], [receipt["images"][name]["status"]
+        for name in ("provider", "rp-fixture")])
+    self.assertEqual(calls[0][2], receipt["images"]["provider"]["target_ref"])
+    self.assertEqual(calls[1][2], receipt["images"]["rp-fixture"]["target_ref"])
+    self.assertEqual(0o600, (run_dir / "publish-attempt.json").stat().st_mode & 0o777)
+
+  def test_failed_transfer_is_durable_before_call_and_restart_blocks_replay(self):
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    calls = []
+    def fail_after_durable_attempt(*args, **kwargs):
+      calls.append(args[1])
+      attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+      self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+      raise TimeoutError("uncertain synthetic transfer")
+    with (patch.object(cli, "transfer_publish_image", side_effect=fail_after_durable_attempt),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(2, result)
+    self.assertIn("outcome unresolved", self.stderr.getvalue())
+    self.assertEqual(1, len(calls))
+    attempted = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual("attempted", attempted["images"]["provider"]["status"])
+    retry_calls = []
+    with (patch.object(cli, "transfer_publish_image", side_effect=lambda *a, **k: retry_calls.append(a)),
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+      retry = self._publish("--allow-live")
+    self.assertEqual(2, retry)
+    self.assertIn("replay is blocked", errors.getvalue())
+    self.assertEqual([], retry_calls)
+    self.assertEqual(attempted, json.loads((run_dir / "publish-attempt.json").read_bytes()))
+
+  def test_verified_first_image_and_uncertain_second_image_remain_non_replayable(self):
+    state = cli.read_run(self.run_id)
+    intent, _target, intent_sha256 = cli.publish_target_and_intent(state, self.config)
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    calls = []
+    def transfer(_target, image_id, target_ref, **_bindings):
+      component = "rp-fixture" if target_ref.endswith("-rp-fixture") else "provider"
+      calls.append(component)
+      if component == "rp-fixture":
+        raise OSError("uncertain second image transfer")
+      record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+          "image_id": image_id, "intent_sha256": intent_sha256, "run_id": self.run_id,
+          "scope": "local-only", "target": {"dns_name": intent["target"]["dns_name"],
+              "os_account": intent["target"]["os_account"]}, "target_ref": target_ref, "version": 1}
+      return {"ok": True, "image_id": image_id,
+          "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
+    with (patch.object(cli, "transfer_publish_image", side_effect=transfer),
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+      result = self._publish("--allow-live")
+    self.assertEqual(2, result)
+    self.assertEqual(["provider", "rp-fixture"], calls)
+    receipt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual("verified", receipt["images"]["provider"]["status"])
+    self.assertEqual("attempted", receipt["images"]["rp-fixture"]["status"])
+    replay_calls = []
+    with (patch.object(cli, "transfer_publish_image", side_effect=lambda *a, **k: replay_calls.append(a)),
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as replay_errors):
+      retry = self._publish("--allow-live")
+    self.assertEqual(2, retry)
+    self.assertIn("replay is blocked", replay_errors.getvalue())
+    self.assertEqual([], replay_calls)
+
+  def test_executable_process_death_preserves_attempt_and_restart_reaches_no_helper(self):
+    import os
+    import subprocess
+    import sys
+    bin_dir = self.root.with_name(self.root.name + "-publish-bin")
+    bin_dir.mkdir()
+    self.addCleanup(__import__("shutil").rmtree, bin_dir, ignore_errors=True)
+    call_log = self.root.with_name(self.root.name + "-publish-calls")
+    self.addCleanup(lambda: call_log.unlink(missing_ok=True))
+    podman = bin_dir / "podman"
+    podman.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'fake image archive')\n")
+    tailscale = bin_dir / "tailscale"
+    tailscale.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shlex, signal, sys\n"
+        f"log = {str(call_log)!r}\n"
+        "args = shlex.split(sys.argv[3])[-8:]\n"
+        "image_id, run_id, component, target_ref, intent_sha256, target_dns, target_user, scope = args\n"
+        "with open(log, 'a') as output: output.write(component + '\\n')\n"
+        "if os.environ.get('FAKE_PUBLISH_KILL') == '1': os.kill(os.getppid(), signal.SIGKILL)\n"
+        "record = {'component': component, 'document_type': 'decent-keycloak-publish-reference', 'image_id': image_id, 'intent_sha256': intent_sha256, 'run_id': run_id, 'scope': scope, 'target': {'dns_name': target_dns, 'os_account': target_user}, 'target_ref': target_ref, 'version': 1}\n"
+        "print(json.dumps({'ok': True, 'image_id': image_id, 'manifest': run_id + '-' + component + '.json', 'manifest_record': record}, sort_keys=True))\n")
+    podman.chmod(0o755)
+    tailscale.chmod(0o755)
+    environment = dict(os.environ)
+    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
+    environment["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+    environment["FAKE_PUBLISH_KILL"] = "1"
+    command = [sys.executable, str(self.root / "keycloakctl"), "publish", "--run-id",
+        self.run_id, "--config", str(self.config_path), "--allow-live"]
+    killed = subprocess.run(command, cwd=self.root, env=environment,
+        capture_output=True, text=True, check=False)
+    self.assertEqual(-9, killed.returncode, killed.stderr)
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    attempt = json.loads((run_dir / "publish-attempt.json").read_bytes())
+    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+    self.assertEqual(["provider"], call_log.read_text().splitlines())
+    environment["FAKE_PUBLISH_KILL"] = "0"
+    restarted = subprocess.run(command, cwd=self.root, env=environment,
+        capture_output=True, text=True, check=False)
+    self.assertEqual(2, restarted.returncode, restarted.stderr)
+    self.assertIn("replay is blocked", restarted.stderr)
+    self.assertEqual(["provider"], call_log.read_text().splitlines())
 
 
 class AtomicReplaceOwnershipTest(unittest.TestCase):
