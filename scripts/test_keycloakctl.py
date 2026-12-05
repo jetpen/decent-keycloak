@@ -2379,8 +2379,8 @@ class KeycloakctlTest(unittest.TestCase):
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(26, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(26, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(27, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
