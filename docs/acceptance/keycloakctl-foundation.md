@@ -206,6 +206,16 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred because their execution adapters and verified readbacks are incomplete; absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract.
 
+The Issue #74 owner-accepted bootstrap-secret handoff is implemented only as an
+isolated target-side helper in `scripts/keycloakctl_bootstrap_secret.py`, with
+offline fake-adapter coverage in the canonical Python suite. It creates a
+run-scoped Podman secret from stdin, verifies ownership before the one-shot
+helper with a read-only secret mount, scopes the secret environment variable to the bootstrap
+consumer, and removes only after success plus exact readback. It is not wired to
+the deploy command or any remote invocation. It does not configure the Admin
+API or use `kcadm`; remote deploy/configure, pinned CLI behavior, and live
+readbacks remain open gates. No target Podman command was run for this slice.
+
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
 proposal and the older ungated-preflight description are historical only;
