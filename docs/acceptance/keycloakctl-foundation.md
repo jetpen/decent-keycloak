@@ -206,6 +206,23 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. Remote readiness, qualification cases, deploy, configure, and teardown remain deferred because their execution adapters and verified readbacks are incomplete; absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract.
 
+The Issue #74 owner-accepted bootstrap-secret handoff is implemented only as an
+isolated target-side helper in `scripts/keycloakctl_bootstrap_secret.py`, with
+offline fake-adapter coverage in the canonical Python suite. After a fresh
+absence check it generates a run-scoped secret on the target and sends its bytes
+to Podman create via stdin. It uses the pinned Keycloak image with a one-shot
+bash helper, a run-scoped bootstrap client ID, and a read-only mode-0400 secret
+mount; the secret environment
+variable is set only for the bootstrap consumer. The Podman secret remains after
+both success and failure: teardown must independently verify exact absence of
+the temporary admin account before any later removal, and this slice has no such
+readback or cleanup seam. The helper is not wired to deploy or any remote
+invocation and does not configure the Admin API or use `kcadm`. Podman CLI
+version is not pinned; the adapter uses the documented `secret exists` status
+and default `secret inspect` JSON array with `Spec.Name`/`Spec.Labels`, failing
+closed for unavailable or malformed results. Remote deploy/configure and live
+readbacks remain open gates. No target Podman command was run for this slice.
+
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
 proposal and the older ungated-preflight description are historical only;
