@@ -3,7 +3,7 @@
 import hashlib
 import io
 import json
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -35,6 +35,55 @@ class LifecycleCliTest(unittest.TestCase):
         capture_output=True,
         check=False,
     )
+
+  def test_wallet_login_legacy_profile_refuses_before_lifecycle_adapters(self):
+    stderr = StringIO()
+    with mock.patch.object(lifecycle, "run_profile") as run_profile, \
+        mock.patch.object(lifecycle, "preflight") as preflight, \
+        mock.patch.object(lifecycle, "container_engine") as engine, \
+        redirect_stderr(stderr):
+      with self.assertRaises(SystemExit) as raised:
+        lifecycle.main(["run", "wallet-login-qualification", "--allow-live"])
+
+    self.assertEqual(2, raised.exception.code)
+    self.assertIn("keycloakctl wallet-login-qualification", stderr.getvalue())
+    run_profile.assert_not_called()
+    preflight.assert_not_called()
+    engine.assert_not_called()
+
+  def test_wallet_login_run_profile_refuses_before_adapters(self):
+    stderr = StringIO()
+    with mock.patch.object(lifecycle, "preflight") as preflight, \
+        mock.patch.object(lifecycle, "container_engine") as engine, \
+        redirect_stderr(stderr):
+      result = lifecycle.run_profile("wallet-login-qualification")
+
+    self.assertEqual(2, result)
+    self.assertIn("./keycloakctl wallet-login-qualification", stderr.getvalue())
+    preflight.assert_not_called()
+    engine.assert_not_called()
+
+  def test_legacy_local_preflight_delegates_to_keycloakctl_owner(self):
+    with mock.patch.object(lifecycle, "container_engine", return_value="podman"), \
+        mock.patch.object(keycloakctl_cli, "perform_local_preflight") as owned_preflight, \
+        mock.patch.object(lifecycle, "check_tool") as legacy_tool_check, \
+        mock.patch.object(lifecycle, "check_java_21") as legacy_java_check, \
+        mock.patch.object(lifecycle.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+      self.assertEqual(0, lifecycle.preflight())
+    owned_preflight.assert_called_once_with({"engine": "podman"}, "dev")
+    legacy_tool_check.assert_not_called()
+    legacy_java_check.assert_not_called()
+
+  def test_legacy_local_preflight_fails_closed_when_keycloakctl_owner_rejects(self):
+    with mock.patch.object(lifecycle, "container_engine", return_value="podman"), \
+        mock.patch.object(keycloakctl_cli, "perform_local_preflight",
+            side_effect=keycloakctl_cli.Rejected("local preflight refused")) as owned_preflight, \
+        mock.patch.object(lifecycle, "check_tool") as legacy_tool_check, \
+        mock.patch.object(lifecycle, "check_java_21") as legacy_java_check:
+      self.assertEqual(2, lifecycle.preflight())
+    owned_preflight.assert_called_once_with({"engine": "podman"}, "dev")
+    legacy_tool_check.assert_not_called()
+    legacy_java_check.assert_not_called()
 
   def test_local_provenance_failure_writes_a_preflight_failure_receipt(self):
     with tempfile.TemporaryDirectory() as temporary:
@@ -891,7 +940,10 @@ class LifecycleCliTest(unittest.TestCase):
     profiles = json.loads(result.stdout)
     self.assertEqual({"offline", "ci", "wallet-login-qualification", "remote-test-host"}, set(profiles))
     self.assertFalse(profiles["offline"]["live"])
-    self.assertTrue(profiles["wallet-login-qualification"]["live"])
+    self.assertFalse(profiles["wallet-login-qualification"]["live"])
+    self.assertFalse(profiles["wallet-login-qualification"]["enabled"])
+    self.assertEqual("./keycloakctl wallet-login-qualification",
+        profiles["wallet-login-qualification"]["replacement"])
     self.assertTrue(profiles["remote-test-host"]["live"])
 
   def test_live_profile_refuses_to_start_without_explicit_opt_in(self):
@@ -1038,21 +1090,12 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertNotIn("--funnel", plan_json)
     self.assertNotIn("ben-x260", plan_json)
 
-  def test_live_profile_plan_uses_the_immutable_image_built_by_the_lifecycle(self):
+  def test_live_profile_plan_is_retired_in_favor_of_intent_bound_keycloakctl(self):
     result = self.run_cli("run", "wallet-login-qualification", "--plan", "--json", "--allow-live")
 
-    self.assertEqual(0, result.returncode, result.stderr)
-    plan = json.loads(result.stdout)
-    steps = {step["name"]: step for step in plan["steps"]}
-    self.assertIn("provider-image", steps)
-    self.assertIn("wallet-login-qualification-matrix", steps)
-    self.assertEqual(lifecycle.WALLET_LOGIN_MATRIX_PROFILE,
-        steps["wallet-login-qualification-matrix"]["env"]["WALLET_IT_PROFILE"])
-    self.assertIn("--allow-live", steps["wallet-login-qualification-matrix"]["requires"])
-    self.assertIn("wallet-login-adversarial", steps)
-    self.assertEqual("wallet-login-adversarial", steps["wallet-login-adversarial"]["env"]["WALLET_IT_PROFILE"])
-    self.assertEqual("<run-built immutable ID>", steps["wallet-login-adversarial"]["env"]["WALLET_IT_IMAGE"])
-    self.assertIn("--allow-live", steps["wallet-login-adversarial"]["requires"])
+    self.assertEqual(2, result.returncode)
+    self.assertIn("legacy wallet-login-qualification is disabled", result.stderr)
+    self.assertIn("./keycloakctl wallet-login-qualification", result.stderr)
 
 
   def test_wallet_login_qualification_requires_exact_complete_gate_set(self):

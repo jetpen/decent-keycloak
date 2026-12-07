@@ -23,9 +23,10 @@ import sys
 import tempfile
 import threading
 import time
+from typing import TypedDict
 import zipfile
 from scripts import keycloakctl_local_gates
-from scripts.keycloakctl_source import IMAGE_BUILD_ARTIFACTS_BY_TARGET
+from scripts.keycloakctl_source import IMAGE_BUILD_ARTIFACTS_BY_TARGET, PROVIDER_IMAGE_NAME
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -62,9 +63,11 @@ PHASE_HELP = {
   "deploy": "deferred/unavailable: a checked local plan is not a deployment; remote services are not started",
   "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
-  "verify": "deferred/unavailable: readiness and qualification are not verified by this candidate",
+  "verify": "readiness checks read-only public OIDC discovery against the sealed public origin; qualification verification remains unavailable",
   "teardown": "deferred/unavailable: remote deployment resources are not removed by this candidate",
-  "promote": "deferred; publication is unavailable in this candidate",
+  "promote": "separately authorized registry promotion of a retained immutable image",
+  "wallet-login-intent": "seal a write-once local intent for the distinct 13-gate wallet-login qualification profile",
+  "wallet-login-qualification": "run the standalone 13-gate wallet-login live qualification against a verified local Podman provider image and matching run-intent",
 }
 
 
@@ -86,6 +89,9 @@ class BuildPrerequisiteError(Exception):
 
 class Parser(argparse.ArgumentParser):
   def error(self, message):
+    if (self.prog.endswith("wallet-login-qualification")
+        and "--allow-live" in message):
+      self.exit(2, "error: wallet-login-qualification requires --allow-live on this invocation\n")
     # Keep deploy's mandatory config omission specific without echoing values.
     if self.prog.endswith(" deploy") and "--config" in message:
       self.exit(2, "error: deploy requires --config\n")
@@ -1142,6 +1148,12 @@ def phase_completion(state: dict) -> list[str]:
 
 def guard_phase(phase: str, state: dict, config: dict | None) -> None:
   profile = state["profile"]
+  if phase == "verify readiness":
+    if profile != "readiness":
+      raise Rejected("verify readiness requires a readiness run")
+    # This is a read-only probe scoped by the sealed run-intent in public dispatch;
+    # it does not depend on the unsupported deploy/configure phase cursor.
+    return
   if phase == "promote":
     return
   if phase == "teardown":
@@ -1178,8 +1190,60 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
       raise Rejected("preflight requires matching operator inputs and route-attestation acknowledgement")
 
 
+class ReadinessDiscoveryAdapter:
+  """Read the operator-routed public OIDC discovery endpoint without redirects."""
+  def fetch(self, url: str) -> tuple[int, bytes]:
+    import urllib.error
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+      def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+      with opener.open(url, timeout=10) as response:
+        return response.status, response.read(MAX_REMOTE_OUTPUT_BYTES + 1)
+    except urllib.error.HTTPError as response:
+      return response.code, b""
+
+
+def verify_readiness_discovery(public_origin: str, adapter=None) -> None:
+  """Require the configured public origin to serve the exact Keycloak issuer."""
+  if (type(public_origin) is not str or len(public_origin) > 267
+      or public_origin.endswith("/") or ".invalid" in (urlsplit(public_origin).hostname or "")):
+    raise Rejected("verify readiness requires an operator-provided public origin")
+  parsed = urlsplit(public_origin)
+  if (parsed.scheme != "https" or not parsed.netloc or parsed.username is not None
+      or parsed.password is not None or parsed.path or parsed.query or parsed.fragment):
+    raise Rejected("verify readiness requires an operator-provided public origin")
+  issuer = public_origin + "/keycloak/realms/master"
+  url = issuer + "/.well-known/openid-configuration"
+  adapter = ReadinessDiscoveryAdapter() if adapter is None else adapter
+  try:
+    status, body = adapter.fetch(url)
+    if type(status) is not int or status != 200:
+      raise Rejected("readiness OIDC discovery HTTP failure")
+    if type(body) is not bytes or len(body) > MAX_REMOTE_OUTPUT_BYTES:
+      raise Rejected("readiness OIDC discovery response is invalid")
+    document = parse_json(body)
+    if type(document) is not dict or document.get("issuer") != issuer:
+      raise Rejected("readiness OIDC discovery issuer mismatch")
+  except Rejected:
+    raise
+  except (OSError, TimeoutError, UnicodeError, ValueError, TypeError, RecursionError):
+    raise Rejected("readiness OIDC discovery unavailable") from None
+
+
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
   guard_phase(phase, state, config)
+  if phase == "verify readiness":
+    if config is None or type(config.get("remote")) is not dict:
+      raise Rejected("verify readiness requires --config with public_origin")
+    origin = config["remote"].get("public_origin")
+    verify_readiness_discovery(origin)
+    print("readiness OIDC discovery verified; no phase state changed")
+    return
   if phase == "deploy":
     if args is None:
       raise Rejected("deploy requires --config")
@@ -1230,8 +1294,41 @@ def preflight_artifact_bytes(args, config: dict) -> tuple[bytes, bytes]:
     raise Rejected("invalid artifacts or bindings") from None
 
 
+def validate_free_tailnet_ports(output: bytes, target_ip: str) -> None:
+  """Reject target or wildcard listeners on the two fixed tailnet ports."""
+  try:
+    text = output.decode("utf-8", errors="strict")
+    target = ipaddress.ip_address(target_ip)
+  except (UnicodeError, ValueError, TypeError):
+    raise Rejected("preflight invalid port response") from None
+
+  fixed_ports = {"18080", "18081"}
+  for line in text.splitlines():
+    if not line:
+      continue
+    fields = line.split()
+    if len(fields) != 5 or fields[0] != "LISTEN":
+      raise Rejected("preflight invalid port response")
+    local = fields[3]
+    address, separator, port = local.rpartition(":")
+    if not separator or not port.isascii() or not port.isdecimal():
+      raise Rejected("preflight invalid port response")
+    if port not in fixed_ports:
+      continue
+    if address.startswith("[") and address.endswith("]"):
+      address = address[1:-1]
+    if address == "*":
+      raise Rejected("preflight fixed port unavailable")
+    try:
+      listener = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+      raise Rejected("preflight invalid port response") from None
+    if listener.is_unspecified or listener == target:
+      raise Rejected("preflight fixed port unavailable")
+
+
 def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
-  """Read-only target identity and rootless-engine checks using pinned inputs."""
+  """Read-only target identity, fixed-port, and rootless-engine checks."""
   remote = (config or {}).get("remote", {})
   try:
     expected_node_id = parse_json(baseline_raw)["target"]["tailscale_node_id"]
@@ -1288,6 +1385,9 @@ def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
       or type(addresses) is not list or target_ip not in addresses):
     raise Rejected("preflight identity mismatch")
 
+  listeners = run_remote("ss -H -ltn")
+  validate_free_tailnet_ports(listeners.stdout, target_ip)
+
   podman = run_remote("podman info --format json")
   try:
     info = parse_json(podman.stdout)
@@ -1298,15 +1398,14 @@ def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
       or info["host"]["security"].get("rootless") is not True):
     raise Rejected("preflight not rootless")
 
-  # A local-address DNS lookup is not route evidence, and TCP connect only says
-  # a listener exists; neither establishes proxy ownership or forwarding.
-  # Keep this criterion partial until an owner-reviewed target-side observer
-  # can check the fixed free-port contract without mutating target state.
+  # This read-only listener snapshot catches current conflicts only; it does not
+  # reserve either port or verify proxy ownership, firewall policy, or forwarding.
 
 
 def run_bounded_subprocess(arguments: list[str], *, timeout: float,
                            stdout_limit: int = MAX_REMOTE_OUTPUT_BYTES,
-                           stderr_limit: int = MAX_REMOTE_OUTPUT_BYTES) -> subprocess.CompletedProcess:
+                           stderr_limit: int = MAX_REMOTE_OUTPUT_BYTES,
+                           cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
   """Capture bounded output with nonblocking reads and process-group cleanup."""
   if os.name != "posix":
     raise OSError("bounded subprocess capture requires POSIX pipe support")
@@ -1362,7 +1461,8 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
   capture_error = False
   try:
     process = subprocess.Popen(
-        arguments, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        arguments, cwd=ROOT if cwd is None else cwd, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         bufsize=0, start_new_session=True)
     assert process.stdout is not None and process.stderr is not None
     for name, pipe, limit in (("stdout", process.stdout, stdout_limit),
@@ -1650,7 +1750,14 @@ def build_image(engine: str, run_id: str, name: str, dockerfile: str, context: s
   return image_id
 
 
-def provider_build_fingerprints() -> tuple[str, dict[str, str]]:
+class ProviderBuildFingerprints(TypedDict):
+  image_source_sha256: str
+  image_source_file_count: int
+  image_artifacts_sha256: str
+  image_artifact_file_count: int
+
+
+def provider_build_fingerprints() -> tuple[str, ProviderBuildFingerprints]:
   from scripts.keycloakctl_source import fingerprint_source
 
   try:
@@ -1663,14 +1770,21 @@ def provider_build_fingerprints() -> tuple[str, dict[str, str]]:
   if revision.returncode or re.fullmatch(r"[0-9a-f]{40,64}", source_revision) is None:
     raise Rejected("build source revision unavailable")
   source_sha256 = fingerprints.get("image_source_sha256")
+  source_count = fingerprints.get("image_source_file_count")
   artifacts_sha256 = fingerprints.get("image_artifacts_sha256")
+  artifact_count = fingerprints.get("image_artifact_file_count")
   if (not isinstance(source_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None
+      or type(source_count) is not int or source_count < 1
       or not isinstance(artifacts_sha256, str)
-      or re.fullmatch(r"[0-9a-f]{64}", artifacts_sha256) is None):
+      or re.fullmatch(r"[0-9a-f]{64}", artifacts_sha256) is None
+      or type(artifact_count) is not int
+      or artifact_count != len(IMAGE_BUILD_ARTIFACTS_BY_TARGET["runtime"])):
     raise Rejected("build source fingerprints unavailable")
   return source_revision, {
       "image_source_sha256": source_sha256,
+      "image_source_file_count": source_count,
       "image_artifacts_sha256": artifacts_sha256,
+      "image_artifact_file_count": artifact_count,
   }
 
 
@@ -1703,6 +1817,232 @@ def verify_image_id(engine: str, image_id: str) -> bool:
   inspect = subprocess.run([engine, "image", "inspect", "--format", "{{.Id}}", image_id],
       cwd=ROOT, capture_output=True, text=True, check=False)
   return inspect.returncode == 0 and normalize_image_id(inspect.stdout) == image_id
+
+
+def wallet_login_image_readback(image_id: str, run_id: str) -> bool:
+  """Require the immutable provider image and its run-owned retained tag in Podman."""
+  if (not isinstance(image_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
+      or not isinstance(run_id, str) or re.fullmatch(r"[a-f0-9]{1,64}", run_id) is None):
+    return False
+  tag = f"{PROVIDER_IMAGE_NAME}:{run_id}"
+  for image in (image_id, tag):
+    try:
+      result = run_bounded_subprocess(
+          ["podman", "image", "inspect", "--format", "{{.Id}}", image],
+          timeout=10, stdout_limit=4096, stderr_limit=4096, cwd=ROOT)
+    except Exception:
+      return False
+    if (result.returncode != 0 or not isinstance(result.stdout, bytes)
+        or normalize_image_id(result.stdout.decode("ascii", errors="ignore")) != image_id):
+      return False
+  return True
+
+
+def build_wallet_login_intent_record(state: dict, bundle: dict, test_receipt: dict) -> tuple[dict, bytes]:
+  """Bind the distinct wallet profile to the verified local build/test artifacts."""
+  from scripts import keycloakctl_wallet_intent
+
+  if test_receipt.get("test_source_sha256") != test_source_digest():
+    raise Rejected("wallet-login test receipt source does not match current source")
+  try:
+    source_revision, image_fingerprints = provider_build_fingerprints()
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      test_raw = read_regular("test.json", dir_fd=directory, expected_mode=0o600)
+    image = bundle["records"]["provider"]["image_id"]
+    record = keycloakctl_wallet_intent.build_wallet_login_intent(
+        run_id=state["run_id"], config_sha256=state["config_sha256"],
+        build_bundle_sha256=sha256(canonical_json(bundle)).hexdigest(),
+        build_receipt_sha256=sha256(canonical_json(bundle["receipt"])).hexdigest(),
+        test_receipt_sha256=sha256(test_raw).hexdigest(),
+        test_source_sha256=test_receipt["test_source_sha256"],
+        provider_image_id=image, source_revision=source_revision,
+        image_source_sha256=image_fingerprints["image_source_sha256"],
+        image_source_file_count=image_fingerprints["image_source_file_count"],
+        image_artifacts_sha256=image_fingerprints["image_artifacts_sha256"],
+        image_artifact_file_count=image_fingerprints["image_artifact_file_count"],
+        root=keycloakctl_wallet_intent.SOURCE_ROOT)
+    return record, canonical_json(record)
+  except Rejected:
+    raise
+  except Exception:
+    raise Rejected("wallet-login run-intent inputs unavailable") from None
+
+
+def seal_wallet_login_run_intent(args) -> int:
+  """Persist/read back the write-once local intent without starting runtime adapters."""
+  from scripts import keycloakctl_wallet_intent
+
+  try:
+    state = read_run(args.run_id)
+    bundle = read_build_bundle(state)
+    if bundle is None:
+      raise Rejected("wallet-login run-intent requires a verified local build")
+    test_receipt = read_test_receipt(state, bundle)
+    if test_receipt is None:
+      raise Rejected("wallet-login run-intent requires a verified local test receipt")
+    _record, raw = build_wallet_login_intent_record(state, bundle, test_receipt)
+    try:
+      with open_directory((*RUNS, args.run_id)) as directory:
+        try:
+          write_exclusive(directory, keycloakctl_wallet_intent.INTENT_FILENAME, raw)
+        except FileExistsError:
+          existing = read_regular(keycloakctl_wallet_intent.INTENT_FILENAME,
+                                  dir_fd=directory, expected_mode=0o600)
+          if existing != raw:
+            raise Rejected("wallet-login run-intent readback conflict") from None
+        if read_regular(keycloakctl_wallet_intent.INTENT_FILENAME,
+                        dir_fd=directory, expected_mode=0o600) != raw:
+          raise Rejected("wallet-login run-intent readback conflict")
+    except Rejected:
+      raise
+    except Exception:
+      raise Rejected("wallet-login run-intent storage unavailable") from None
+    print("wallet-login run-intent: target/keycloakctl/runs/" + args.run_id
+          + "/" + keycloakctl_wallet_intent.INTENT_FILENAME)
+    return 0
+  except Rejected as error:
+    print(f"error: {error}", file=sys.stderr)
+    return 2
+
+
+def read_wallet_login_run_intent(state: dict, bundle: dict, test_receipt: dict) -> tuple[dict, str]:
+  """Verify the exact wallet profile/scope and artifact binding before runtime access."""
+  from scripts import keycloakctl_wallet_intent
+
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      raw = read_regular(keycloakctl_wallet_intent.INTENT_FILENAME,
+                         dir_fd=directory, expected_mode=0o600)
+    _record, _expected_raw = build_wallet_login_intent_record(state, bundle, test_receipt)
+    return _record, keycloakctl_wallet_intent.validate_wallet_login_intent(
+        raw, _record, root=keycloakctl_wallet_intent.SOURCE_ROOT)
+  except FileNotFoundError:
+    raise Rejected("wallet-login run-intent required; run wallet-login-intent first") from None
+  except keycloakctl_wallet_intent.WalletLoginIntentRejected as error:
+    raise Rejected(str(error)) from None
+  except Rejected:
+    raise
+  except Exception:
+    raise Rejected("wallet-login run-intent readback conflict") from None
+
+
+def run_wallet_login_live_adapter(run_id: str, image_id: str, adapters=None) -> dict:
+  """Run the legacy matrix and adversarial profiles, projecting only safe gates."""
+  from scripts import keycloakctl_wallet_login
+
+  adapter = adapters or keycloakctl_wallet_login.WalletLoginQualificationAdapters(ROOT)
+  try:
+    exit_code, matrix, adversarial = adapter.live_evidence(run_id, image_id)
+    if type(exit_code) is not int or exit_code < 0:
+      raise ValueError
+  except Exception:
+    exit_code, matrix, adversarial = 2, None, None
+  statuses = keycloakctl_wallet_login.classify(matrix or {}, adversarial or {})
+  if type(statuses) is not dict or set(statuses) != set(keycloakctl_wallet_login.WALLET_LOGIN_GATES):
+    statuses = {name: "inconclusive" for name in keycloakctl_wallet_login.WALLET_LOGIN_GATES}
+  classification = "complete" if exit_code == 0 and statuses == keycloakctl_wallet_login.EXPECTED_GATE_STATUSES else (
+      "partial" if matrix is not None or adversarial is not None else "unavailable")
+  return {"exit_code": exit_code, "gate_statuses": statuses,
+          "evidence_classification": classification}
+
+
+def run_wallet_login_qualification(args) -> int:
+  """Qualify a verified provider image bound to an existing local keycloakctl run."""
+  from scripts import keycloakctl_wallet_login
+
+  try:
+    state = read_run(args.run_id)
+    bundle = read_build_bundle(state)
+    if bundle is None:
+      raise Rejected("wallet-login qualification requires a verified local build")
+    test_receipt = read_test_receipt(state, bundle)
+    if test_receipt is None:
+      raise Rejected("wallet-login qualification requires a verified local test receipt")
+    if test_receipt["test_source_sha256"] != test_source_digest():
+      raise Rejected("wallet-login test receipt source does not match current source")
+    wallet_intent, wallet_intent_sha256 = read_wallet_login_run_intent(
+        state, bundle, test_receipt)
+    if not podman_endpoint_is_local():
+      raise Rejected("wallet-login qualification requires a local Podman endpoint")
+    image_id = wallet_intent["provider_image_id"]
+    if not wallet_login_image_readback(image_id, args.run_id):
+      raise Rejected("wallet-login provider image readback failed")
+    source = wallet_intent["source"]
+    image = {"status": "built", "engine": "podman",
+        "run_owned_tag": f"{PROVIDER_IMAGE_NAME}:{args.run_id}",
+        "immutable_id": image_id, "retained": True}
+    with open_directory((*RUNS, args.run_id)) as directory:
+      test_raw = read_regular("test.json", dir_fd=directory)
+      test_digest = sha256(test_raw).hexdigest()
+      attempted = {
+          "version": 4, "run_id": args.run_id, "profile": "wallet-login-qualification",
+          "wallet_login_run_intent_sha256": wallet_intent_sha256,
+          "target": "local-podman",
+          "runtime_profiles": list(keycloakctl_wallet_login.WALLET_LOGIN_RUNTIME_PROFILES),
+          "gate_names": list(keycloakctl_wallet_login.WALLET_LOGIN_GATES),
+          "test_source_sha256": test_receipt["test_source_sha256"],
+          "status": "attempted",
+          "build_receipt_sha256": bundle["digest"],
+          "test_receipt_sha256": test_digest,
+          "image": image,
+          "source": source,
+      }
+      attempted_raw = canonical_json(attempted)
+      write_exclusive(directory, "wallet-login-attempt.json", attempted_raw)
+      if read_regular("wallet-login-attempt.json", dir_fd=directory, expected_mode=0o600) != attempted_raw:
+        raise Rejected("wallet-login attempt readback conflict")
+  except FileExistsError:
+    raise Rejected("wallet-login attempt already exists for this run") from None
+  except Rejected:
+    raise
+  except (OSError, ValueError, KeyError, TypeError, RecursionError):
+    raise Rejected("wallet-login run/build readback conflict") from None
+  evidence = run_wallet_login_live_adapter(args.run_id, image_id)
+  expected = keycloakctl_wallet_login.EXPECTED_GATE_STATUSES
+  raw_gates = evidence.get("gate_statuses") if type(evidence) is dict else None
+  if type(raw_gates) is not dict or set(raw_gates) != set(expected):
+    gates = {name: "inconclusive" for name in keycloakctl_wallet_login.WALLET_LOGIN_GATES}
+  else:
+    gates = {name: (raw_gates[name] if raw_gates[name] in {"pass", "fail", "inconclusive", "unavailable"}
+                    else "inconclusive") for name in keycloakctl_wallet_login.WALLET_LOGIN_GATES}
+  exit_code = evidence.get("exit_code") if type(evidence) is dict else 2
+  if type(exit_code) is not int or exit_code < 0:
+    exit_code = 2
+  classification = evidence.get("evidence_classification") if type(evidence) is dict else None
+  if classification not in {"complete", "partial", "unavailable"}:
+    classification = "partial"
+  status = ("complete" if exit_code == 0 and gates == expected
+            and classification == "complete" else "failed")
+  receipt = {
+      "version": 4, "profile": "wallet-login-qualification", "run_id": args.run_id,
+      "wallet_login_run_intent_sha256": wallet_intent_sha256,
+      "exit_code": exit_code,
+      "build_receipt_sha256": bundle["digest"],
+      "test_receipt_sha256": test_digest,
+      "test_source_sha256": test_receipt["test_source_sha256"],
+      "target": "local-podman",
+      "runtime_profiles": list(keycloakctl_wallet_login.WALLET_LOGIN_RUNTIME_PROFILES),
+      "image": image,
+      "source": source,
+      "status": status,
+      "evidence_classification": classification,
+      "wallet_login_acceptance_gates": gates,
+  }
+  try:
+    raw = canonical_json(receipt)
+    with open_directory((*RUNS, args.run_id)) as directory:
+      write_exclusive(directory, "wallet-login-receipt.json", raw)
+      if read_regular("wallet-login-receipt.json", dir_fd=directory, expected_mode=0o600) != raw:
+        raise Rejected("wallet-login receipt readback conflict")
+  except FileExistsError:
+    raise Rejected("wallet-login receipt already exists for this run") from None
+  except Rejected:
+    raise
+  except (OSError, ValueError):
+    raise Rejected("wallet-login receipt storage unavailable") from None
+  print("wallet-login qualification receipt: target/keycloakctl/runs/" + args.run_id
+        + "/wallet-login-receipt.json")
+  return 0 if status == "complete" else 2
 
 
 def normalize_image_id(value: str) -> str | None:
@@ -2121,9 +2461,12 @@ Profiles: `dev` and `ci` are local profiles; `readiness` and `qualification` are
 separate run profiles. `setup` and `full` accept all four. `full --new-run`
 allocates a unique run ID; `full --run-id RUN_ID` resumes only that existing
 run. Both forms perform local preflight/build/test, seal a local-only run-intent,
-and stop before publish or any other remote mutation. For readiness and
-qualification this is still local preparation only; it does not call the remote
-preflight adapter. `full` has no live-operation flag.
+and stop before publish or any other remote mutation. For readiness and qualification
+this is still local preparation only; it does not call the remote preflight adapter.
+`full` has no live-operation flag. `wallet-login-qualification --run-id RUN_ID
+--allow-live` is a separate live capability bound to the already-built provider
+image in that local run; it is not a `full` profile or the fixed ten-case
+qualification profile.
 {local_plans}
 
 Profile plans available in the phase model (not all phases are implemented):
@@ -2135,13 +2478,15 @@ read-only remote target probes after required operator inputs/route attestation;
 it does not mutate remote state and is not approval. `full` does not invoke
 those remote probes.
 
-Remote-mutating/resuming commands are `publish`, `deploy`, `configure`,
+Run-intent-bound remote operations are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-Schema v4 uses distinct normal-operation and cleanup-only teardown scopes, v3
-binds no `window`, and v1/v2 remain historical formats. `--allow-live` on the
-current invocation is sufficient authorization to initiate its one run-intent-
-bound operation. This may start Tailscale SSH and trigger Tailscale
-authentication; that authentication establishes transport identity, not an
+`verify readiness` makes one bounded, read-only HTTPS OIDC discovery request to
+`remote.public_origin`; it does not change Tailscale Serve, proxy, or tunnel
+configuration and does not advance phase state. Schema v4 uses distinct
+normal-operation and cleanup-only teardown scopes, v3 binds no `window`, and
+v1/v2 remain historical formats. `--allow-live` on the current invocation is
+sufficient authorization to initiate its one run-intent-bound operation. This
+may start Tailscale SSH and trigger Tailscale authentication; that authentication establishes transport identity, not an
 additional approval. No external approval record, reference/hash, or status
 reader is required. Optional `--approval-ref`/`--approval-sha256` legacy
 metadata is not required and does not authorize an action. `publish` transfers
@@ -2162,10 +2507,11 @@ unrelated to remote Keycloak actions.
 The offline acceptance profile runs provider and RP fixture image builds/smokes,
 retains local images, and records cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
-invocation supplies `--allow-live`. Only `publish` has a candidate-only transfer
-adapter; no live transfer or target readback has been exercised. The other
-remote lifecycle verbs remain unavailable or incomplete because their adapters
-and verified readbacks are missing.
+invocation supplies `--allow-live`. `verify readiness` has an offline fake-tested,
+read-only public-origin OIDC discovery path; no live public endpoint, DNS/TLS,
+proxy routing, or App Links response has been qualified. Only `publish` has a
+candidate-only transfer adapter; the other remote lifecycle verbs remain
+unavailable or incomplete.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
                   formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2193,7 +2539,7 @@ and verified readbacks are missing.
       "; a separate existing publication gate requiring --allow-publish, not environment owner approval")
   for name, description in descriptions.items():
     command = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
-    if name not in ("acceptance", "validate-artifacts", "deploy"):
+    if name not in ("acceptance", "validate-artifacts", "deploy", "wallet-login-intent", "wallet-login-qualification"):
       command.add_argument("--config", required=name in ("validate-config", "full"), metavar="FILE",
                            help="non-secret JSON file, relative to the caller if not absolute")
     if name == "validate-artifacts":
@@ -2238,6 +2584,9 @@ and verified readbacks are missing.
       command.add_argument("--receipt", required=True, help="reviewed promotion receipt")
       command.add_argument("--allow-publish", action="store_true", help="required on this invocation")
       command.add_argument("--destination", required=True, help="explicit docker:// registry/repository:rc-tag")
+    if name == "wallet-login-qualification":
+      command.add_argument("--allow-live", action="store_true", required=True,
+                           help="authorize this live qualification attempt only")
   fingerprints = commands.add_parser(
       "image-fingerprints", help="print image source/artifact fingerprints",
       description="print image source/artifact fingerprints", allow_abbrev=False)
@@ -3396,7 +3745,13 @@ def main(argv: list[str] | None = None) -> int:
       print("full verified; local run-intent sealed; no remote operations performed")
     elif args.command == "promote":
       authorize("promote", args)
-      raise Unavailable("promote unavailable in the offline foundation")
+      from scripts import keycloakctl_promote
+      return keycloakctl_promote.run_promotion(
+          args.receipt, args.destination, allow_publish=args.allow_publish, root=ROOT)
+    elif args.command == "wallet-login-intent":
+      return seal_wallet_login_run_intent(args)
+    elif args.command == "wallet-login-qualification":
+      return run_wallet_login_qualification(args)
     else:
       phase = f"verify {args.scope}" if args.command == "verify" else args.command
       if phase == "deploy" and not getattr(args, "config", None):
@@ -3405,6 +3760,8 @@ def main(argv: list[str] | None = None) -> int:
         raise Rejected("deploy requires --allow-live on this invocation")
       if phase != "preflight":
         authorize(phase, args)
+      if phase == "verify readiness" and not getattr(args, "config", None):
+        raise Rejected("verify readiness requires --config")
       initial_state = None
       if phase == "preflight":
         initial_state = read_run(args.run_id)

@@ -11,7 +11,7 @@ from unittest import mock
 
 from scripts import image_lifecycle
 from scripts import keycloakctl_cli
-from scripts import lifecycle
+from scripts import keycloakctl_source
 
 TEST_REPOSITORY_LABELS = {**image_lifecycle.REPOSITORY_LABELS,
     "io.decent.image.role": "wallet-provider"}
@@ -167,7 +167,7 @@ class ImageLifecycleTest(unittest.TestCase):
     for label in ("io.decent.image.component=", "io.decent.image.source-revision=",
         "io.decent.image.source-sha256=", "io.decent.image.artifacts-sha256="):
       self.assertEqual(len(stages), dockerfile.count(label))
-    for target in lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET:
+    for target in keycloakctl_source.IMAGE_BUILD_ARTIFACTS_BY_TARGET:
       self.assertIn(f" AS {target}", dockerfile)
     self.assertEqual("localhost/decent-keycloak/wallet-provider", image_lifecycle.IMAGE_PREFIX)
 

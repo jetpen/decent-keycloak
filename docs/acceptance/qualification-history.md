@@ -218,29 +218,23 @@ Latest #4 artifact provenance: the build-input verifier parses `container/resolv
 
 ## Local checks
 
-Use the lifecycle CLI throughout implementation, then finish acceptance locally before committing, pushing, or opening a PR. While iterating, run the narrow test module(s) that cover the change; before delivery, run the complete offline lifecycle from the working tree:
+Use `keycloakctl` during implementation, then finish acceptance locally before committing, pushing, or opening a PR. While iterating, run the narrow test module(s) that cover the change; before delivery, run the complete offline profile from the working tree:
 
 ```bash
-python3.11 scripts/lifecycle.py run offline
+./keycloakctl acceptance --profile offline
 ```
 
-This final local run checks Maven/Surefire, the canonical Python acceptance suite, compilation, pinned resolver sources, provider registration, the runtime image build and smoke test, and whitespace across tracked, staged, unstaged, and untracked changes. Inspect the receipt under `target/lifecycle/evidence/`; do not use a later PR CI result as a substitute for these local acceptance checks.
+This final local run checks Maven/Surefire, the canonical Python acceptance suite, compilation, pinned resolver sources, provider registration, the provider and RP-fixture image builds/smokes, and whitespace across tracked, staged, unstaged, and untracked changes. Inspect the source-bound receipt under `target/keycloakctl/acceptance/`; do not use a later PR CI result as a substitute for these local acceptance checks.
 
-Inspect the ordered plan without executing it:
+Inspect the command help:
 
 ```bash
-python3.11 scripts/lifecycle.py run offline --plan
+./keycloakctl acceptance --help
 ```
 
 CI invokes the same profile on the pull request as an independent verification layer. The acceptance workflow does not run on push-only events, avoiding a push→CI→PR testing loop; `workflow_dispatch` remains available for deliberate CI runs. Local Podman builds use `--pull=never`; pinned base images must already exist locally. CI uses Docker Buildx.
 
-A successful offline lifecycle is not live wallet-login qualification. To run the full loopback matrix, request separate authorization first; the command requires `--allow-live`:
-
-```bash
-python3.11 scripts/lifecycle.py run wallet-login-qualification --allow-live
-```
-
-This profile uses the immutable ID of the image it just built and retains sanitized harness evidence in its receipt. It does not qualify production Registry behavior or real TLS/browser-wallet interoperability.
+The legacy `scripts/lifecycle.py run wallet-login-qualification --allow-live` command is retired and fails before adapters. The run-intent-bound replacement is `./keycloakctl wallet-login-qualification --run-id RUN_ID --allow-live`; it requires the already-persisted intent and bound evidence for that run. Synthetic-adapter tests are not live qualification. No live wallet run is authorized or claimed by this document.
 
 
 ```python

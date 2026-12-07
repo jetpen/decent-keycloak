@@ -866,11 +866,11 @@ class SelfContainedResolverRuntimeTest(unittest.TestCase):
     self.assertIn('COPY --from=identity-src /.pinned-commit', dockerfile)
     self.assertIn('COPY --from=registry-src /.pinned-commit', dockerfile)
     self.assertNotIn('source-archives', dockerfile)
-    lifecycle = (ROOT / 'scripts/lifecycle.py').read_text()
-    self.assertIn('container/build_resolver_runtime.py', lifecycle)
-    self.assertIn('--materialize-sources', lifecycle)
-    self.assertIn('f"identity-src={identity}"', lifecycle)
-    self.assertIn('f"registry-src={registry}"', lifecycle)
+    keycloakctl = (ROOT / 'scripts/keycloakctl_cli.py').read_text()
+    self.assertIn('container/build_resolver_runtime.py', keycloakctl)
+    self.assertIn('--materialize-sources', keycloakctl)
+    self.assertIn('f"identity-src={resolver_sources / \'identity\'}"', keycloakctl)
+    self.assertIn('f"registry-src={resolver_sources / \'registry\'}"', keycloakctl)
 
   def test_materializer_clones_each_locked_commit_without_overwriting_existing_paths(self):
     import importlib.util
@@ -1066,18 +1066,18 @@ class SelfContainedResolverRuntimeTest(unittest.TestCase):
 
   def test_build_materializes_git_pins_before_building_without_source_archives(self):
     dockerfile = (ROOT / 'container/Dockerfile').read_text()
-    lifecycle = (ROOT / 'scripts/lifecycle.py').read_text()
+    keycloakctl = (ROOT / 'scripts/keycloakctl_cli.py').read_text()
     builder = (ROOT / 'container/build_resolver_runtime.py').read_text()
     self.assertNotIn('source-archives', dockerfile)
     self.assertNotIn('curl ', dockerfile)
     self.assertIn('--filter=blob:none', builder)
     self.assertIn('checkout', builder)
-    self.assertIn('container/build_resolver_runtime.py', lifecycle)
-    self.assertIn('--materialize-sources', lifecycle)
-    self.assertIn('--materialize-binary-dependencies', lifecycle)
-    self.assertIn('binary-dependencies={dependencies}', lifecycle)
-    self.assertIn('f"identity-src={identity}"', lifecycle)
-    self.assertIn('f"registry-src={registry}"', lifecycle)
+    self.assertIn('container/build_resolver_runtime.py', keycloakctl)
+    self.assertIn('--materialize-sources', keycloakctl)
+    self.assertIn('--materialize-binary-dependencies', keycloakctl)
+    self.assertIn('f"binary-dependencies={binary_dependencies}"', keycloakctl)
+    self.assertIn('f"identity-src={resolver_sources / \'identity\'}"', keycloakctl)
+    self.assertIn('f"registry-src={resolver_sources / \'registry\'}"', keycloakctl)
     self.assertFalse((ROOT / 'container/source-archives/identity.tar.gz').exists())
     self.assertFalse((ROOT / 'container/source-archives/registry.tar.gz').exists())
 
