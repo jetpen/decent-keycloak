@@ -19,6 +19,7 @@ import zipfile
 
 from scripts import keycloakctl_cli
 from scripts import keycloakctl_local_gates
+from scripts import keycloakctl_source
 from scripts import lifecycle
 from scripts import issue74_restricted_artifacts
 
@@ -200,6 +201,109 @@ class FullLocalOnlyTest(unittest.TestCase):
             str(Path(config_path).parent / "target/keycloakctl-local-run-plan.json")]
     return keycloakctl_cli.main(args)
 
+  def test_public_readiness_verify_checks_operator_origin_without_tailnet_mutation(self):
+    with tempfile.TemporaryDirectory(prefix="readiness-discovery-") as temporary:
+      root = Path(temporary)
+      origin = "https://keycloak.example.net:8443"
+      config = {"version": 1, "profile": "readiness", "engine": "podman",
+          "remote": {"target_dns_name": "keycloak.example.net", "target_user": "operator",
+                     "public_origin": origin}}
+      config_raw = keycloakctl_cli.canonical_json(config)
+      schema_dir = root / "config/keycloakctl"
+      schema_dir.mkdir(parents=True)
+      shutil.copy2(ROOT / "config/keycloakctl/config.schema.json", schema_dir / "config.schema.json")
+      config_path = root / "runtime.json"
+      config_path.write_bytes(config_raw)
+      run_id = None
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        state = keycloakctl_cli.create_run(config, config_raw=config_raw)
+        run_id = state["run_id"]
+        intent = {"schema_version": 4, "baseline_sha256": "a" * 64,
+            "projection_sha256": "b" * 64, "run_plan_sha256": "c" * 64,
+            "baseline_pointer": {"baseline_id": "baseline-1", "revision": 1, "sha256": "a" * 64},
+            "target": {"tailscale_node_id": "node-17", "dns_name": "keycloak.example.net",
+                       "os_account": "operator"},
+            "operations": ["local-preflight", "local-build", "local-test"],
+            "case_ids": [], "assigned_operators": {"principals": ["operator@example.net"],
+                                                       "scope_ref": "scope-1"},
+            "remote_operations": list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"]),
+            "cleanup_operations": ["teardown"], "run_id": run_id,
+            "status": "verified", "scope": "local-only", "profile": "readiness"}
+        intent_raw = keycloakctl_cli.canonical_json(intent)
+        source_raw = keycloakctl_cli.canonical_json({"version": 1, "files": []})
+        with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", run_id)) as directory:
+          keycloakctl_cli.write_exclusive(directory, "run-intent.json", intent_raw)
+          keycloakctl_cli.write_exclusive(directory, "source-manifest.json", source_raw)
+        marker = keycloakctl_cli.canonical_json({"version": 1, "run_id": run_id,
+            "intent_sha256": sha256(intent_raw).hexdigest(),
+            "source_manifest_sha256": sha256(source_raw).hexdigest()})
+        with keycloakctl_cli.open_directory((".keycloakctl", "run-ids")) as reservations:
+          keycloakctl_cli.write_exclusive(reservations, f"{run_id}.full-sealed", marker)
+
+      issuer = origin + "/keycloak/realms/master"
+      keycloak_url = issuer + "/.well-known/openid-configuration"
+
+      class FakeDiscoveryAdapter:
+        def __init__(self, status=200, document=None):
+          self.status = status
+          self.document = document
+          self.calls = []
+
+        def fetch(self, url):
+          self.calls.append(url)
+          return self.status, keycloakctl_cli.canonical_json(self.document or {"issuer": issuer})
+
+      successful_adapter = FakeDiscoveryAdapter()
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "validate_persisted_full_intent") as validate_intent,
+            patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                         return_value=successful_adapter, create=True),
+            patch.object(keycloakctl_cli, "perform_preflight",
+                         side_effect=AssertionError("readiness verify must not run preflight")) as preflight,
+            patch.object(keycloakctl_cli, "perform_publish",
+                         side_effect=AssertionError("readiness verify must not publish")) as publish,
+            redirect_stdout(io.StringIO()) as output,
+            redirect_stderr(io.StringIO()) as errors):
+        result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+            "--config", str(config_path), "--allow-live"])
+      self.assertEqual(0, result, errors.getvalue())
+      self.assertEqual([keycloak_url], successful_adapter.calls)
+      self.assertIn("OIDC discovery", output.getvalue())
+      validate_intent.assert_called_once()
+      preflight.assert_not_called()
+      publish.assert_not_called()
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        self.assertEqual(state, keycloakctl_cli.read_run(run_id))
+
+      refused_adapter = FakeDiscoveryAdapter(document={"issuer": issuer + "/wrong"})
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "validate_persisted_full_intent"),
+            patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                         return_value=refused_adapter, create=True),
+            redirect_stdout(io.StringIO()) as refused_output,
+            redirect_stderr(io.StringIO()) as refused_errors):
+        refused = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+            "--config", str(config_path), "--allow-live"])
+      self.assertEqual(2, refused)
+      self.assertEqual([keycloak_url], refused_adapter.calls)
+      self.assertIn("issuer", refused_errors.getvalue())
+      self.assertEqual("", refused_output.getvalue())
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        self.assertEqual(state, keycloakctl_cli.read_run(run_id))
+
+      unauthorized_adapter = FakeDiscoveryAdapter()
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                         return_value=unauthorized_adapter, create=True),
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as unauthorized_errors):
+        unauthorized = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+            "--config", str(config_path)])
+      self.assertEqual(2, unauthorized)
+      self.assertIn("--allow-live", unauthorized_errors.getvalue())
+      self.assertEqual([], unauthorized_adapter.calls)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        self.assertEqual(state, keycloakctl_cli.read_run(run_id))
+
   def test_full_rejects_contradictory_bound_origins_before_source_capture_or_reservation(self):
     for profile in ("readiness", "qualification"):
       with self.subTest(profile=profile), tempfile.TemporaryDirectory(prefix="full-origin-") as temporary:
@@ -241,7 +345,9 @@ class FullLocalOnlyTest(unittest.TestCase):
           config, config_raw, baseline, projection = self._full_artifact_fixture(root, profile=profile)
           baseline_document = json.loads(baseline.read_bytes())
           config["remote"] = {"target_dns_name": baseline_document["target"]["dns_name"],
-                               "target_user": baseline_document["target"]["os_account"]}
+                               "target_user": baseline_document["target"]["os_account"],
+                               "public_origin": baseline_document["route"]["public_origin"].rstrip("/"),
+                               "rp_public_origin": baseline_document["route"]["rp_public_origin"]}
           config_raw = keycloakctl_cli.canonical_json(config)
           baseline_path = baseline
           projection_path = projection
@@ -407,6 +513,29 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertTrue(sealed_marker.is_file())
           self.assertEqual(0o600, sealed_marker.stat().st_mode & 0o777)
 
+          if profile == "readiness":
+            expected_issuer = config["remote"]["public_origin"] + "/keycloak/realms/master"
+            expected_url = expected_issuer + "/.well-known/openid-configuration"
+
+            class FakeDiscoveryAdapter:
+              def __init__(self):
+                self.calls = []
+
+              def fetch(self, url):
+                self.calls.append(url)
+                return 200, keycloakctl_cli.canonical_json({"issuer": expected_issuer})
+
+            discovery_adapter = FakeDiscoveryAdapter()
+            with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                               return_value=discovery_adapter, create=True),
+                  redirect_stdout(io.StringIO()) as discovery_output,
+                  redirect_stderr(io.StringIO()) as discovery_errors):
+              discovery_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+                  "--config", str(config_path), "--allow-live"])
+            self.assertEqual(0, discovery_result, discovery_errors.getvalue())
+            self.assertEqual([expected_url], discovery_adapter.calls)
+            self.assertIn("OIDC discovery", discovery_output.getvalue())
+
           with (patch.object(keycloakctl_cli, "attempt_phase") as preflight_dispatch,
                 redirect_stdout(io.StringIO()) as preflight_output,
                 redirect_stderr(io.StringIO()) as preflight_errors):
@@ -443,7 +572,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           unsupported_args = (["integration-test", "--run-id", run_id, "--allow-live",
                                "--approval-ref", "offline-audit-reference",
                                "--approval-sha256", "a" * 64] if profile == "readiness" else
-                              ["verify", "readiness", "--run-id", run_id, "--allow-live",
+                              ["verify", "readiness", "--run-id", run_id, "--config", str(config_path), "--allow-live",
                                "--approval-ref", "offline-audit-reference",
                                "--approval-sha256", "a" * 64])
           deploy_plan_before_unsupported = deploy_plan_path.read_bytes()
@@ -2238,12 +2367,22 @@ class KeycloakctlTest(unittest.TestCase):
         "")), encoding="utf-8")
     (self.repo / "scripts/keycloakctl_source.py").write_text("\n".join((
         "IMAGE_BUILD_ARTIFACTS_BY_TARGET = {'runtime': ('artifact.jar',)}",
+        "PROVIDER_IMAGE_NAME = 'localhost/decent-keycloak/provider'",
         "def fingerprint_source(**kwargs): return {'image_source_sha256': '0' * 64}",
         "def local_source_provenance(root=None): return {'source_revision': '0' * 40, 'worktree_clean': True, 'worktree_diff_sha256': '0' * 64, 'worktree_untracked_file_count': 0}",
         "def java_21_runtime(output): return True",
         "")), encoding="utf-8")
     self.install_fixture_test()
     self.write_java_acceptance_artifacts(self.repo)
+    fake_java = self.bin / "java"
+    fake_java.write_text(
+        "\n".join((
+            "#!/bin/sh",
+            "echo 'openjdk version \\\"17.0.1\\\" 2024-01-16' >&2",
+            "exit 0",
+            "")),
+        encoding="utf-8")
+    fake_java.chmod(0o755)
 
     result = self.cli("acceptance", "--profile", "offline")
 
@@ -2279,7 +2418,6 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", root), \
          patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value=source), \
          patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=lambda *_: events.append("preflight")), \
-         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
          patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
          patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: events.append(name) or 0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
@@ -2287,7 +2425,7 @@ class KeycloakctlTest(unittest.TestCase):
          patch.object(keycloakctl_cli, "perform_build", side_effect=record_fake_build), \
          patch.object(keycloakctl_cli, "perform_test", side_effect=lambda *_: events.append("image-smoke")), \
          patch.object(keycloakctl_cli, "verify_diff_check", return_value=0), \
-         patch.object(lifecycle, "_cleanup_owned_images") as cleanup:
+         patch("scripts.image_lifecycle.cleanup_images") as cleanup:
       result = keycloakctl_cli.run_acceptance("offline")
       receipt_path = next((root / "target/keycloakctl/acceptance").glob("*.json"))
       receipt = json.loads(receipt_path.read_text())
@@ -2315,7 +2453,6 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", root), \
          patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "d" * 64}), \
          patch.object(keycloakctl_cli, "perform_local_preflight"), \
-         patch.object(lifecycle, "_image_inventory", return_value={"base-id"}), \
          patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
          patch.object(keycloakctl_cli, "run_acceptance_command", return_value=0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
@@ -2323,7 +2460,7 @@ class KeycloakctlTest(unittest.TestCase):
          patch.object(keycloakctl_cli, "perform_build"), \
          patch.object(keycloakctl_cli, "perform_test", side_effect=RuntimeError("stage failure")), \
          patch.object(keycloakctl_cli, "read_build_bundle", return_value=None), \
-         patch.object(lifecycle, "_cleanup_owned_images") as cleanup:
+         patch("scripts.image_lifecycle.cleanup_images") as cleanup:
       result = keycloakctl_cli.run_acceptance("offline")
     self.assertEqual(2, result)
     receipt_path = next((root / "target/keycloakctl/acceptance").glob("*.json"))
@@ -2350,13 +2487,13 @@ class KeycloakctlTest(unittest.TestCase):
       revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
       tracked.write_text("dirty input")
       (root / "untracked.txt").write_text("new input")
-      with patch.object(lifecycle, "ROOT", root):
-        provenance = lifecycle.local_source_provenance()
-        (root / "target/lifecycle/evidence").mkdir(parents=True)
-        (root / "target/lifecycle/evidence/generated.json").write_text("generated")
-        after_generated_output = lifecycle.local_source_provenance()
+      with patch.object(keycloakctl_source, "ROOT", root):
+        provenance = keycloakctl_source.local_source_provenance()
+        (root / "target/keycloakctl/acceptance").mkdir(parents=True)
+        (root / "target/keycloakctl/acceptance/generated.json").write_text("generated")
+        after_generated_output = keycloakctl_source.local_source_provenance()
         tracked.write_text("changed while still dirty")
-        changed_provenance = lifecycle.local_source_provenance()
+        changed_provenance = keycloakctl_source.local_source_provenance()
       self.assertEqual(provenance, after_generated_output)
       self.assertEqual(revision, provenance["source_revision"])
       self.assertFalse(provenance["worktree_clean"])
@@ -2378,9 +2515,13 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertNotIn("rp-fixture-smoke", {step["name"] for step in lifecycle.plan("ci")["steps"]})
 
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
-    self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(27, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertIn("scripts.test_keycloakctl", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_keycloakctl_promote", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_image_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(28, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2391,6 +2532,7 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("cleanup is recorded as `not_run`", instructions)
     self.assertIn("retains its built images", instructions)
     self.assertIn("`./keycloakctl images cleanup`", instructions)
+    self.assertIn("canonical runtime image is tagged `localhost/decent-keycloak/provider`", instructions)
     self.assertNotIn("confirm every stage and cleanup readback passed", instructions)
     self.assertNotIn("then removes only exact run-owned images", instructions)
 
@@ -2530,12 +2672,11 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", root), \
          patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "c" * 64}), \
          patch.object(keycloakctl_cli, "perform_local_preflight"), \
-         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
          patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
          patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-tests" else 0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
          patch.object(keycloakctl_cli, "verify_provider_registration", return_value=0), \
-         patch.object(lifecycle, "_cleanup_owned_images") as cleanup:
+         patch("scripts.image_lifecycle.cleanup_images") as cleanup:
       result = keycloakctl_cli.run_acceptance("offline")
     self.assertEqual(2, result)
     receipt_path = next((root / "target/keycloakctl/acceptance").glob("*.json"))
@@ -2552,7 +2693,6 @@ class KeycloakctlTest(unittest.TestCase):
     with patch.object(keycloakctl_cli, "ROOT", root), \
          patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "c" * 64}), \
          patch.object(keycloakctl_cli, "perform_local_preflight"), \
-         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
          patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
          patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-tests" else 0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
@@ -2658,12 +2798,11 @@ with patch.object(cli, 'ROOT', root), \
     with patch.object(keycloakctl_cli, "ROOT", root), \
          patch.object(keycloakctl_cli, "acceptance_source_provenance", return_value={"tree_sha256": "e" * 64}), \
          patch.object(keycloakctl_cli, "perform_local_preflight"), \
-         patch.object(lifecycle, "_image_inventory", return_value={"baseline"}), \
          patch.object(keycloakctl_cli, "surefire_report_snapshot", return_value={}), \
          patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-compile" else 0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
          patch.object(keycloakctl_cli, "verify_provider_registration", return_value=0), \
-         patch.object(lifecycle, "_cleanup_owned_images") as cleanup:
+         patch("scripts.image_lifecycle.cleanup_images") as cleanup:
       self.assertEqual(2, keycloakctl_cli.run_acceptance("offline"))
     receipt_path = next((root / "target/keycloakctl/acceptance").glob("*.json"))
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2709,7 +2848,7 @@ with patch.object(cli, 'ROOT', root), \
     extend_image.assert_called_once_with("docker", "sha256:" + "1" * 64, 14)
 
   def test_image_fingerprints_is_available_on_public_cli_without_legacy_lifecycle(self):
-    self.assertEqual(tuple(sorted(lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET)),
+    self.assertEqual(tuple(sorted(keycloakctl_source.IMAGE_BUILD_ARTIFACTS_BY_TARGET)),
                      keycloakctl_cli.IMAGE_FINGERPRINT_TARGETS)
     fingerprints = {"image_source_sha256": "a" * 64,
                     "image_artifacts_sha256": "b" * 64}
@@ -2768,10 +2907,11 @@ with patch.object(cli, 'ROOT', root), \
     criterion_two = next(line for line in migration_map.splitlines() if line.startswith("| 2."))
     self.assertIn("scripts/keycloakctl_local_gates.py", criterion_two)
     self.assertIn("legacy lifecycle plans/compatibility wrappers route those stages", criterion_two)
-    for remaining in ("Preflight", "full local profile orchestration", "wallet-login qualification",
+    for remaining in ("perform_local_preflight", "Full local profile orchestration", "wallet-login qualification",
                       "remote-test-host", "characterization tests still import/read"):
       self.assertIn(remaining, criterion_two)
-    self.assertIn("Partial (local gate ownership migrated;", criterion_two)
+    self.assertIn("legacy preflight callable delegates local tool/version/engine checks", criterion_two)
+    self.assertIn("Partial (local gate ownership and local preflight checks delegated;", criterion_two)
     self.assertNotIn("self-dispatched stages (`python-tests`, Surefire, preflight", criterion_two)
     for relative in (
         "README.md",
@@ -2857,6 +2997,7 @@ with patch.object(cli, 'ROOT', root), \
         "revision/worktree diff fingerprint, stage map, and cleanup disposition; historical receipts do not qualify "
         "later changes. Cleanup is `not_run` by the offline profile and is not teardown evidence.", migration_map)
     self.assertIn("The local receipt is not hosted PR CI or live qualification evidence; broader Issue #74 criteria remain open.", migration_map)
+    self.assertIn("Snapshot-bound offline evidence (pre-ledger-update)", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json`", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`", migration_map)
     self.assertIn("| Partial (the final candidate's complete local offline acceptance is separate from hosted PR CI and broader Issue #74 lifecycle acceptance) |", migration_map)
@@ -2869,7 +3010,8 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("| 6. Read-only preflight topology/proxy/network/App Links |", migration_map)
     self.assertIn("oversized local tool and remote SSH output, descendant-held pipes during overflow/timeout", migration_map)
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
-    self.assertIn("Partial (bounded local artifact/target/node-identity checks only; subprocess output is capped; proxy/port/DNS/TLS/App Links remain open)", migration_map)
+    self.assertIn("Partial (bounded local artifact/target/node-identity and fake-only fixed-port snapshot checks plus fake-only public OIDC discovery; subprocess output is capped; proxy/ACL/DNS/TLS/App Links remain open)", migration_map)
+    self.assertIn("fixed-port check is exercised only with fake SSH: it rejects listeners on the target IP or wildcard addresses", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation is v2-only for new environment baselines", migration_map)
     self.assertIn("separate explicit offline consumer checks exact bytes, hashes, private-store/file ownership and modes, no-follow bounded reads", migration_map)
@@ -2898,17 +3040,20 @@ with patch.object(cli, 'ROOT', root), \
     contract = " ".join(current.split())
     for requirement in ("`TAILSCALE_IP:18080` (Keycloak)", "`TAILSCALE_IP:18081` (RP)",
                         "one active run at a time", "only the attested proxy tailnet source",
-                        "operator-managed requirements, not facts verified by the current CLI"):
+                        "does not verify the attestation or the route's full behavior"):
       with self.subTest(requirement=requirement):
         self.assertIn(requirement, contract)
-    self.assertIn("Success is labelled **partial** and never advances phase state.", contract)
+    self.assertIn("Preflight success is partial and does not advance phase state", contract)
+    self.assertIn("bounded, read-only `ss -H -ltn` snapshot", contract)
+    self.assertIn("does not reserve the ports, inspect proxy internals, or verify ACL/route behavior", contract)
 
   def test_public_help_spells_out_command_and_authorization_contract(self):
     top = self.cli("--help")
     self.assertEqual(0, top.returncode, top.stderr)
     for verb in ("setup", "validate-config", "validate-artifacts", "acceptance", "preflight", "build",
                  "test", "publish", "deploy", "configure", "integration-test", "verify readiness",
-                 "verify qualification", "teardown", "promote", "full", "image-fingerprints", "images"):
+                 "verify qualification", "teardown", "promote", "wallet-login-qualification", "full",
+                 "image-fingerprints", "images"):
       with self.subTest(verb=verb):
         self.assertIn(verb, top.stdout)
     top_text = " ".join(top.stdout.split())
@@ -2918,8 +3063,8 @@ with patch.object(cli, 'ROOT', root), \
                  "Optional legacy --approval-ref/--approval-sha256 metadata",
                  "not required and does not authorize an action", "remote preflight adapter",
                  "stop before publish", "Only `publish` has a candidate-only transfer adapter",
-                 "no live transfer or target readback has been exercised",
-                 "other remote lifecycle verbs remain unavailable or incomplete",
+                 "no live public endpoint, DNS/TLS, proxy routing, or App Links response has been qualified",
+                 "`verify readiness` makes one bounded, read-only HTTPS OIDC discovery request",
                  "separate existing registry publication gate"):
       with self.subTest(text=text):
         self.assertIn(text, top_text)
@@ -2944,23 +3089,31 @@ with patch.object(cli, 'ROOT', root), \
     self.assertEqual(0, promote.returncode, promote.stderr)
     self.assertIn("--allow-publish", promote_text)
     self.assertIn("not environment owner approval", promote_text)
+    wallet = self.cli("wallet-login-qualification", "--help")
+    wallet_text = " ".join(wallet.stdout.split())
+    self.assertEqual(0, wallet.returncode, wallet.stderr)
+    self.assertIn("--run-id RUN_ID", wallet_text)
+    self.assertIn("--allow-live", wallet_text)
+    self.assertNotIn("--config", wallet_text)
 
   def test_cli_help_labels_deferred_profile_plans_as_historical(self):
     result = self.cli("--help")
     self.assertEqual(0, result.returncode, result.stderr)
     help_text = " ".join(result.stdout.split())
-    self.assertIn("dev: setup -> build -> test", result.stdout)
-    self.assertIn("Profile plans available in the phase model (not all phases are implemented):", result.stdout)
-    self.assertIn("readiness: setup -> preflight", result.stdout)
-    self.assertIn("qualification: setup -> preflight", result.stdout)
-    for command in ("configure", "integration-test", "verify", "teardown"):
+    self.assertIn("dev: setup -> build -> test", help_text)
+    self.assertIn("Profile plans available in the phase model (not all phases are implemented):", help_text)
+    self.assertIn("readiness: setup -> preflight", help_text)
+    self.assertIn("qualification: setup -> preflight", help_text)
+    for command in ("configure", "integration-test", "teardown"):
       with self.subTest(command=command):
         self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
-      self.assertIn("deploy              deferred/unavailable: a checked local plan is not a", result.stdout)
-      self.assertIn("deployment; remote services are not started", result.stdout)
+    self.assertIn("verify readiness checks read-only public OIDC discovery", help_text)
+    self.assertIn("qualification verification remains unavailable", help_text)
+    self.assertIn("deploy deferred/unavailable: a checked local plan is not a deployment", help_text)
+    self.assertIn("remote services are not started", help_text)
     self.assertIn("publish candidate-only: transfers the two pinned same-run image IDs", help_text)
     self.assertIn("live qualification remains open", help_text)
-    self.assertIn("promote             deferred; publication is unavailable", result.stdout)
+    self.assertIn("promote separately authorized registry promotion", help_text)
 
   def test_local_setup_docs_pin_required_python_patch_version(self):
     docs = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
@@ -3829,11 +3982,11 @@ else: raise SystemExit(91)
     manifest = self.run_directory(run_id) / "manifest.json"
     self.assertEqual(["setup"], json.loads(manifest.read_text())["completed"])
     calls = [json.loads(line) for line in (self.cwd / "tailscale.jsonl").read_text().splitlines()]
-    self.assertEqual(4, len(calls))
+    self.assertEqual(6, len(calls))
     for call in calls:
       self.assertEqual(["ssh", "ben@ben-x260"], call[:2])
-    self.assertEqual(["tailscale status --json"], calls[0][2:])
-    self.assertEqual(["podman info --format json"], calls[1][2:])
+    self.assertEqual(["tailscale status --json", "ss -H -ltn", "podman info --format json"] * 2,
+                     [call[2] for call in calls])
     self.assertFalse((self.cwd / "ssh.jsonl").exists())
     self.assertEqual(["tailscale version", "podman --version"] * 2,
                      (self.cwd / "tool.jsonl").read_text().splitlines())
@@ -4127,6 +4280,8 @@ if command == "tailscale status --json":
     if not os.environ.get("OMIT_NODE_ID"):
       self_status["ID"] = os.environ.get("TARGET_NODE_ID", "node-17")
     print(json.dumps({"Self": self_status}))
+elif command == "ss -H -ltn":
+  sys.stdout.write(os.environ.get("LISTENING_SOCKETS", ""))
 elif command == "podman info --format json":
   if os.environ.get("MALFORMED"): print("not json")
   else: print(json.dumps({"host": {"security": {"rootless": os.environ["ROOTLESS"] == "true"}}}))
@@ -4363,6 +4518,50 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertFalse((self.cwd / "tailscale.jsonl").exists())
     self.assertFalse((self.cwd / "tool.jsonl").exists())
 
+  def test_preflight_checks_bound_tailnet_ports_read_only_before_podman_probe(self):
+    cases = (
+        ("", "pass", ""),
+        ("LISTEN 0 4096 100.64.12.100:18080 0.0.0.0:*\n", "occupied",
+         "preflight fixed port unavailable"),
+        ("LISTEN 0 4096 [::]:18081 [::]:*\n", "occupied",
+         "preflight fixed port unavailable"),
+        ("LISTEN 0 4096 0.0.0.0:18080 0.0.0.0:*\n", "occupied",
+         "preflight fixed port unavailable"),
+        ("LISTEN 0 4096 127.0.0.1:18080 0.0.0.0:*\n", "pass", ""),
+        ("not ss output\n", "malformed", "preflight invalid port response"),
+    )
+    for listener_output, outcome, error in cases:
+      with self.subTest(listener_output=listener_output):
+        config = self.live_config()
+        path = self.config_file(config)
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        self.env["LISTENING_SOCKETS"] = listener_output
+        (self.cwd / "tailscale.jsonl").unlink(missing_ok=True)
+        (self.cwd / "tool.jsonl").unlink(missing_ok=True)
+        artifact_args = self.preflight_artifact_args(config, path)
+        before = self.storage_snapshot()
+
+        result = self.cli("preflight", "--run-id", run_id, "--config", path,
+                          "--allow-live", *artifact_args)
+
+        if not (self.cwd / "tailscale.jsonl").exists():
+          self.fail(f"remote preflight did not reach fake SSH: rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}")
+        remote_calls = [json.loads(line)[2] for line in
+                        (self.cwd / "tailscale.jsonl").read_text(encoding="utf-8").splitlines()]
+        if outcome == "pass":
+          self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
+                           (result.returncode, result.stdout, result.stderr))
+          self.assertEqual(["tailscale status --json", "ss -H -ltn", "podman info --format json"],
+                           remote_calls)
+        else:
+          self.assertEqual((2, "", f"error: {error}\n"),
+                           (result.returncode, result.stdout, result.stderr))
+          self.assertEqual(["tailscale status --json", "ss -H -ltn"], remote_calls)
+        self.assertFalse(any("tailscale serve" in command or "tunnel" in command
+                             for command in remote_calls))
+        self.assertEqual(before, self.storage_snapshot())
+
   def test_preflight_rejects_non_string_baseline_origins_before_probes(self):
     for field in ("public_origin", "rp_public_origin"):
       with self.subTest(field=field):
@@ -4416,7 +4615,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                            (result.returncode, result.stdout, result.stderr))
           remote_calls = [json.loads(line) for line in
                           (self.cwd / "tailscale.jsonl").read_text(encoding="utf-8").splitlines()]
-          self.assertEqual(["tailscale status --json", "podman info --format json"],
+          self.assertEqual(["tailscale status --json", "ss -H -ltn", "podman info --format json"],
                            [call[2] for call in remote_calls])
           tool_calls = (self.cwd / "tool.jsonl").read_text(encoding="utf-8").splitlines()
           self.assertEqual(["tailscale version", "podman --version"], tool_calls)
@@ -4483,7 +4682,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertEqual(0, first.returncode, first.stderr)
     self.assertIn("preflight partial checks passed", first.stdout)
     self.assertFalse((self.run_directory(run_id) / "run-intent.json").exists())
-    self.assertEqual(["tailscale status --json", "podman info --format json"],
+    self.assertEqual(["tailscale status --json", "ss -H -ltn", "podman info --format json"],
                      [json.loads(line)[2] for line in (self.cwd / "tailscale.jsonl").read_text().splitlines()])
 
   def test_preflight_requires_an_explicit_expected_tailscale_dns_name(self):
@@ -4577,7 +4776,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
                      (valid.returncode, valid.stdout, valid.stderr))
     calls = [json.loads(line) for line in (self.cwd / "tailscale.jsonl").read_text().splitlines()]
-    self.assertEqual(["tailscale status --json", "podman info --format json"],
+    self.assertEqual(["tailscale status --json", "ss -H -ltn", "podman info --format json"],
                      [call[2] for call in calls])
     self.assertEqual(before, self.storage_snapshot())
 
@@ -4654,7 +4853,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
             self.assertEqual(["tailscale version", "podman --version"], tool_log.read_text().splitlines())
             self.assertEqual(
                 [["ssh", "ben@ben-x260", command] for command in
-                 ("tailscale status --json", "podman info --format json")],
+                 ("tailscale status --json", "ss -H -ltn", "podman info --format json")],
                 [json.loads(line) for line in ssh_log.read_text().splitlines()])
           else:
             self.assertEqual((2, "", f"error: {error}\n"), (result.returncode, result.stdout, result.stderr))
@@ -4727,8 +4926,12 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
 
   def test_live_and_publish_authorization_are_distinct_and_not_persisted(self):
     config = self.live_config("qualification")
-    qual = ("--run-id", self.setup_run("--config", self.config_file(config)))
-    ready = ("--run-id", self.setup_run("--profile", "readiness"))
+    config_path = str(self.cwd / "qualification.json")
+    Path(config_path).write_text(json.dumps(config), encoding="utf-8")
+    qual = ("--run-id", self.setup_run("--config", config_path))
+    readiness_config_path = str(self.cwd / "readiness.json")
+    Path(readiness_config_path).write_text(json.dumps(self.live_config("readiness")), encoding="utf-8")
+    ready = ("--run-id", self.setup_run("--config", readiness_config_path))
     original = self.storage_snapshot()
     for command, run in (("publish", qual), ("deploy", qual), ("configure", qual),
                          ("integration-test", qual), ("teardown", qual),
@@ -4737,6 +4940,8 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
         args = (*command.split(), *run)
         if command == "deploy":
           args = (*args, "--config", self.config_file(config))
+        elif command == "verify readiness":
+          args = (*args, "--config", readiness_config_path)
         denied = f"{command} requires --allow-live on this invocation"
         self.rejection(2, f"{command} requires --allow-live on this invocation", *args)
         if command == "deploy":
@@ -4751,7 +4956,8 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
         self.rejection(2, f"{command} requires --allow-live on this invocation", *args)
 
     self.rejection(2, "run-intent readback conflict", "verify", "readiness", *qual,
-                   "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
+                   "--config", config_path, "--allow-live", "--approval-ref", "opaque ref",
+                   "--approval-sha256", "c" * 64)
     self.rejection(2, "run-intent readback conflict", "integration-test", *ready,
                    "--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "c" * 64)
     self.rejection(2, "run-intent readback conflict", "verify", "qualification", *qual,
@@ -4760,7 +4966,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
                "--destination", "docker://registry.invalid/example:rc-test")
     self.rejection(2, "promote requires --allow-publish on this invocation", *promote)
     self.rejection(2, "invalid arguments; see --help", *promote, "--allow-live")
-    self.rejection(3, "promote unavailable in the offline foundation", *promote, "--allow-publish")
+    self.rejection(2, "promotion preflight failed: receipt or destination rejected", *promote, "--allow-publish")
     self.rejection(2, "promote requires --allow-publish on this invocation", *promote)
     self.assertEqual(original, self.storage_snapshot())
     for raw in original.values():
@@ -5304,6 +5510,554 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertIn("one-off operation window has expired", status.lower())
     self.assertIn("| 4 |", status)
     self.assertIn("no live #66 case or secrets published", status.lower())
+
+
+class WalletLoginQualificationPublicCommandTest(unittest.TestCase):
+  def setUp(self):
+    endpoint = patch.object(keycloakctl_cli, "podman_endpoint_is_local", return_value=True)
+    endpoint.start()
+    self.addCleanup(endpoint.stop)
+    source = patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64)
+    source.start()
+    self.addCleanup(source.stop)
+
+  def test_image_readback_requires_run_tag_to_resolve_to_same_immutable_id(self):
+    image_id = "sha256:" + "1" * 64
+    run_id = "a" * 32
+    inspected = subprocess.CompletedProcess([], 0, stdout=("1" * 64).encode(), stderr=b"")
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=[inspected, inspected]) as run:
+      self.assertTrue(keycloakctl_cli.wallet_login_image_readback(image_id, run_id))
+    self.assertEqual(2, run.call_count)
+    self.assertEqual(image_id, run.call_args_list[0].args[0][-1])
+    self.assertEqual(f"{keycloakctl_source.PROVIDER_IMAGE_NAME}:{run_id}",
+        run.call_args_list[1].args[0][-1])
+
+  def test_image_readback_rejects_run_tag_that_resolves_to_another_image(self):
+    image_id = "sha256:" + "1" * 64
+    run_id = "a" * 32
+    same = subprocess.CompletedProcess([], 0, stdout=("1" * 64).encode(), stderr=b"")
+    different = subprocess.CompletedProcess([], 0, stdout=("2" * 64).encode(), stderr=b"")
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=[same, different]):
+      self.assertFalse(keycloakctl_cli.wallet_login_image_readback(image_id, run_id))
+
+  def write_valid_run(self, root, image_id):
+    with patch.object(keycloakctl_cli, "ROOT", root), \
+         patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}):
+      state = keycloakctl_cli.create_run({"version": 1, "profile": "dev", "engine": "podman"})
+      run_id = state["run_id"]
+      records = {name: {"version": 1, "run_id": run_id, "status": "verified",
+          "image_id": image_id if name == "provider" else "sha256:" + "2" * 64,
+          "source_sha256": "d" * 64, "config_sha256": state["config_sha256"]}
+          for name in ("provider", "rp-fixture")}
+      build_receipt = {"version": 1, "run_id": run_id, "status": "complete", "images": records}
+      with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", run_id)) as directory:
+        for name, record in records.items():
+          keycloakctl_cli.write_exclusive(directory, f"{name}.json", keycloakctl_cli.canonical_json(record))
+        keycloakctl_cli.write_exclusive(directory, "build.json", keycloakctl_cli.canonical_json(build_receipt))
+      bundle = keycloakctl_cli.read_build_bundle(state)
+      if bundle is None:
+        raise AssertionError("synthetic build bundle did not validate")
+      test_receipt = {"version": 2, "run_id": run_id, "status": "complete",
+          "build_sha256": bundle["digest"], "test_source_sha256": "f" * 64,
+          "config_sha256": state["config_sha256"], "provider_image_id": image_id,
+          "steps": [{"name": name, "status": "pass"} for name in keycloakctl_cli.TEST_STEPS]}
+      with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", run_id)) as directory:
+        test_raw = keycloakctl_cli.canonical_json(test_receipt)
+        keycloakctl_cli.write_exclusive(directory, "test.json", test_raw)
+        from scripts import keycloakctl_wallet_intent
+        wallet_intent = keycloakctl_wallet_intent.build_wallet_login_intent(
+            run_id=run_id, config_sha256=state["config_sha256"],
+            build_bundle_sha256=sha256(keycloakctl_cli.canonical_json(bundle)).hexdigest(),
+            build_receipt_sha256=sha256(keycloakctl_cli.canonical_json(bundle["receipt"])).hexdigest(),
+            test_receipt_sha256=sha256(test_raw).hexdigest(),
+            test_source_sha256="f" * 64, provider_image_id=image_id,
+            source_revision="f" * 40, image_source_sha256="9" * 64,
+            image_source_file_count=11, image_artifacts_sha256="8" * 64,
+            image_artifact_file_count=3, root=keycloakctl_wallet_intent.SOURCE_ROOT)
+        keycloakctl_cli.write_exclusive(directory,
+            keycloakctl_wallet_intent.INTENT_FILENAME,
+            keycloakctl_cli.canonical_json(wallet_intent))
+      return state, bundle, test_receipt
+
+  def test_wallet_login_intent_public_command_seals_exact_immutable_scope(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-intent-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      with (
+          patch.object(keycloakctl_cli, "ROOT", root),
+          patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
+          patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64),
+          patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+              "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+              "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})),
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+      ):
+        result = keycloakctl_cli.main(["wallet-login-intent", "--run-id", state["run_id"]])
+      self.assertEqual(0, result, errors.getvalue())
+      run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+      intent_path = run_dir / "wallet-login-run-intent.json"
+      raw = intent_path.read_bytes()
+      intent = json.loads(raw)
+      self.assertEqual(0o600, intent_path.stat().st_mode & 0o777)
+      self.assertEqual("keycloakctl-wallet-login-run-intent", intent["document_type"])
+      self.assertEqual(1, intent["schema_version"])
+      self.assertEqual("wallet-login-qualification", intent["profile"])
+      self.assertEqual("local-podman", intent["target"])
+      self.assertEqual(["wallet-login-qualification"], intent["operations"])
+      self.assertEqual(13, len(intent["case_ids"]))
+      self.assertEqual(["default", "wallet-login-adversarial"], intent["runtime_profiles"])
+      self.assertEqual(image_id, intent["provider_image_id"])
+      self.assertEqual("verified", intent["status"])
+      self.assertEqual("local-only", intent["scope"])
+      with (
+          patch.object(keycloakctl_cli, "ROOT", root),
+          patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
+          patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64),
+          patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+              "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+              "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})),
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as replay_errors,
+      ):
+        replay = keycloakctl_cli.main(["wallet-login-intent", "--run-id", state["run_id"]])
+      self.assertEqual(0, replay, replay_errors.getvalue())
+      self.assertEqual(raw, intent_path.read_bytes())
+
+  def test_wallet_login_qualification_refuses_unbound_intent_before_podman_or_live_adapters(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-unbound-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      (root / "target/keycloakctl/runs" / state["run_id"] / "wallet-login-run-intent.json").unlink()
+      with (
+          patch.object(keycloakctl_cli, "ROOT", root),
+          patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
+          patch.object(keycloakctl_cli, "podman_endpoint_is_local") as podman_endpoint,
+          patch.object(keycloakctl_cli, "provider_build_fingerprints") as source_fingerprints,
+          patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback,
+          patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter,
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+      ):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"],
+                                       "--allow-live"])
+      self.assertEqual(2, result)
+      self.assertIn("run-intent", errors.getvalue())
+      podman_endpoint.assert_not_called()
+      source_fingerprints.assert_not_called()
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+
+  def test_wallet_login_qualification_refuses_wrong_operation_scope_before_runtime_adapters(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-wrong-scope-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      intent_path = root / "target/keycloakctl/runs" / state["run_id"] / "wallet-login-run-intent.json"
+      intent = json.loads(intent_path.read_bytes())
+      intent["operations"] = ["publish"]
+      intent_path.write_bytes(keycloakctl_cli.canonical_json(intent))
+      intent_path.chmod(0o600)
+      with (
+          patch.object(keycloakctl_cli, "ROOT", root),
+          patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
+          patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64),
+          patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+              "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+              "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})),
+          patch.object(keycloakctl_cli, "podman_endpoint_is_local") as podman_endpoint,
+          patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback,
+          patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter,
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+      ):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"],
+                                       "--allow-live"])
+      self.assertEqual(2, result)
+      self.assertIn("run-intent", errors.getvalue())
+      podman_endpoint.assert_not_called()
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+
+  def test_missing_allow_live_refuses_before_run_or_adapter_access(self):
+    with patch.object(keycloakctl_cli, "read_run") as read_run, \
+         patch.object(keycloakctl_cli, "WalletLoginQualificationAdapters", create=True) as adapters, \
+         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+      with self.assertRaises(SystemExit):
+        keycloakctl_cli.main(["wallet-login-qualification", "--run-id", "a" * 32])
+    self.assertIn("allow-live", errors.getvalue())
+    read_run.assert_not_called()
+    adapters.assert_not_called()
+
+  def test_remote_podman_endpoint_refuses_before_image_or_live_adapter(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-remote-podman-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      with (
+          patch.dict(os.environ, {"CONTAINER_HOST": "ssh://user@remote.invalid/run/podman.sock"}),
+          patch.object(keycloakctl_cli, "ROOT", root),
+          patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
+          patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64),
+          patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+              "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+              "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})),
+          patch.object(keycloakctl_cli, "podman_endpoint_is_local", return_value=False) as podman_endpoint,
+          patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback,
+          patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter,
+          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+      ):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"],
+                                       "--allow-live"])
+      self.assertEqual(2, result)
+      self.assertIn("local Podman", errors.getvalue())
+      podman_endpoint.assert_called_once_with()
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+
+  def test_stale_test_source_receipt_refuses_before_image_or_live_adapter(self):
+    from scripts import keycloakctl_wallet_login
+
+    image_id = "sha256:" + "1" * 64
+    expected = keycloakctl_wallet_login.EXPECTED_GATE_STATUSES
+    evidence = {"exit_code": 0, "gate_statuses": expected,
+                "evidence_classification": "complete"}
+    with tempfile.TemporaryDirectory(prefix="wallet-login-stale-source-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "test_source_digest", return_value="e" * 64), \
+           patch.object(keycloakctl_cli, "podman_endpoint_is_local", return_value=True), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback", return_value=True) as image_readback, \
+           patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+               "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+               "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})), \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter", return_value=evidence) as live_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"],
+                                       "--allow-live"])
+      self.assertEqual(2, result)
+      self.assertIn("test receipt source", errors.getvalue())
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+      run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+      self.assertFalse((run_dir / "wallet-login-attempt.json").exists())
+      self.assertFalse((run_dir / "wallet-login-receipt.json").exists())
+
+  def test_success_reads_existing_run_and_image_then_writes_sanitized_13_gate_receipt(self):
+    from scripts import keycloakctl_wallet_intent
+
+    image_id = "sha256:" + "1" * 64
+    gate_names = ("current_identity", "exact_missing_identity", "registry_unavailable",
+        "malformed_result", "history_incomplete", "ambiguous_registry_result",
+        "mixed_legacy_rotated_head", "valid_current_key_proof", "stale_key_denial",
+        "owner_key_rotation", "independent_rotation_readback", "account_denial_concurrency",
+        "runtime_provider")
+    gate_statuses = {name: ("unavailable" if name in {
+        "malformed_result", "history_incomplete", "ambiguous_registry_result",
+        "mixed_legacy_rotated_head"} else "pass") for name in gate_names}
+    with tempfile.TemporaryDirectory(prefix="wallet-login-qualification-") as temporary:
+      root = Path(temporary)
+      state, bundle, _ = self.write_valid_run(root, image_id)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64), \
+           patch.object(keycloakctl_cli, "podman_endpoint_is_local", return_value=True), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback", return_value=True) as image_readback, \
+           patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+               "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+               "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})), \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter",
+               return_value={"exit_code": 0, "gate_statuses": gate_statuses,
+                             "evidence_classification": "complete"}) as live_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertEqual(0, result, errors.getvalue())
+      image_readback.assert_called_once_with(image_id, state["run_id"])
+      live_adapter.assert_called_once_with(state["run_id"], image_id)
+      run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+      receipt = json.loads((run_dir / "wallet-login-receipt.json").read_bytes())
+      attempt = json.loads((run_dir / "wallet-login-attempt.json").read_bytes())
+      self.assertEqual(4, attempt["version"])
+      self.assertEqual("wallet-login-qualification", attempt["profile"])
+      intent_path = run_dir / keycloakctl_wallet_intent.INTENT_FILENAME
+      intent_sha256 = sha256(intent_path.read_bytes()).hexdigest()
+      self.assertEqual(intent_sha256, attempt["wallet_login_run_intent_sha256"])
+      self.assertEqual("local-podman", attempt["target"])
+      self.assertEqual(["default", "wallet-login-adversarial"], attempt["runtime_profiles"])
+      self.assertEqual(list(gate_names), attempt["gate_names"])
+      self.assertEqual("attempted", attempt["status"])
+      self.assertEqual(bundle["digest"], attempt["build_receipt_sha256"])
+      self.assertEqual(image_id, attempt["image"]["immutable_id"])
+      self.assertEqual(state["run_id"], receipt["run_id"])
+      self.assertEqual(4, receipt["version"])
+      self.assertEqual(intent_sha256, receipt["wallet_login_run_intent_sha256"])
+      self.assertEqual("local-podman", receipt["target"])
+      self.assertEqual(["default", "wallet-login-adversarial"], receipt["runtime_profiles"])
+      self.assertEqual("f" * 64, receipt["test_source_sha256"])
+      self.assertEqual({"status": "built", "engine": "podman",
+          "run_owned_tag": f"localhost/decent-keycloak/provider:{state['run_id']}",
+          "immutable_id": image_id, "retained": True},
+          receipt["image"])
+      self.assertEqual({"source_revision": "f" * 40,
+          "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+          "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3,
+          "wallet_intent_source_sha256": keycloakctl_wallet_intent.wallet_intent_source_sha256(
+              keycloakctl_wallet_intent.SOURCE_ROOT)},
+          receipt["source"])
+      self.assertEqual(bundle["digest"], receipt["build_receipt_sha256"])
+      self.assertEqual(sha256((run_dir / "test.json").read_bytes()).hexdigest(),
+          receipt["test_receipt_sha256"])
+      self.assertEqual(image_id, receipt["image"]["immutable_id"])
+      self.assertEqual(gate_statuses, receipt["wallet_login_acceptance_gates"])
+      self.assertEqual(receipt["source"], attempt["source"])
+      self.assertEqual(receipt["image"], attempt["image"])
+      self.assertEqual("complete", receipt["evidence_classification"])
+      self.assertEqual({"version", "profile", "run_id", "wallet_login_run_intent_sha256",
+          "exit_code", "build_receipt_sha256",
+          "test_receipt_sha256", "test_source_sha256", "target", "runtime_profiles",
+          "image", "source", "status", "evidence_classification",
+          "wallet_login_acceptance_gates"}, set(receipt))
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback", return_value=True), \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as replay_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        replay = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertNotEqual(0, replay)
+      replay_adapter.assert_not_called()
+      self.assertEqual(receipt, json.loads((run_dir / "wallet-login-receipt.json").read_bytes()))
+
+  def test_malformed_run_manifest_stops_before_build_or_live_adapters(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-manifest-reject-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+      (run_dir / "manifest.json").write_bytes(b"{malformed")
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "read_build_bundle") as build_reader, \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback, \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertNotEqual(0, result)
+      build_reader.assert_not_called()
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+      self.assertFalse((run_dir / "wallet-login-attempt.json").exists())
+
+  def test_malformed_build_receipt_stops_before_image_and_live_adapters(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-build-reject-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      build_path = root / "target/keycloakctl/runs" / state["run_id"] / "build.json"
+      build_path.write_bytes(b"{malformed")
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback, \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertNotEqual(0, result)
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+      self.assertFalse((build_path.parent / "wallet-login-attempt.json").exists())
+
+  def test_mismatched_test_receipt_stops_before_image_and_live_adapters(self):
+    image_id = "sha256:" + "1" * 64
+    with tempfile.TemporaryDirectory(prefix="wallet-login-test-reject-") as temporary:
+      root = Path(temporary)
+      state, _, test_receipt = self.write_valid_run(root, image_id)
+      test_receipt["provider_image_id"] = "sha256:" + "3" * 64
+      test_path = root / "target/keycloakctl/runs" / state["run_id"] / "test.json"
+      test_path.write_bytes(keycloakctl_cli.canonical_json(test_receipt))
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback") as image_readback, \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter") as live_adapter, \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertNotEqual(0, result)
+      image_readback.assert_not_called()
+      live_adapter.assert_not_called()
+      self.assertFalse((test_path.parent / "wallet-login-attempt.json").exists())
+
+  def test_incomplete_or_failed_gate_evidence_cannot_be_written_as_complete(self):
+    image_id = "sha256:" + "1" * 64
+    gate_statuses = {name: "inconclusive" for name in (
+        "current_identity", "exact_missing_identity", "registry_unavailable",
+        "malformed_result", "history_incomplete", "ambiguous_registry_result",
+        "mixed_legacy_rotated_head", "valid_current_key_proof", "stale_key_denial",
+        "owner_key_rotation", "independent_rotation_readback",
+        "account_denial_concurrency", "runtime_provider")}
+    with tempfile.TemporaryDirectory(prefix="wallet-login-qualification-fail-") as temporary:
+      root = Path(temporary)
+      state, _, _ = self.write_valid_run(root, image_id)
+      with patch.object(keycloakctl_cli, "ROOT", root), \
+           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}), \
+           patch.object(keycloakctl_cli, "test_source_digest", return_value="f" * 64), \
+           patch.object(keycloakctl_cli, "wallet_login_image_readback", return_value=True), \
+           patch.object(keycloakctl_cli, "provider_build_fingerprints", return_value=("f" * 40, {
+               "image_source_sha256": "9" * 64, "image_source_file_count": 11,
+               "image_artifacts_sha256": "8" * 64, "image_artifact_file_count": 3})), \
+           patch.object(keycloakctl_cli, "run_wallet_login_live_adapter", return_value={
+               "exit_code": 1, "gate_statuses": gate_statuses,
+               "evidence_classification": "partial"}), \
+           redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        result = keycloakctl_cli.main(["wallet-login-qualification", "--run-id", state["run_id"], "--allow-live"])
+      self.assertNotEqual(0, result)
+      run_dir = root / "target/keycloakctl/runs" / state["run_id"]
+      self.assertEqual("attempted", json.loads((run_dir / "wallet-login-attempt.json").read_bytes())["status"])
+      receipt = json.loads((run_dir / "wallet-login-receipt.json").read_bytes())
+      self.assertEqual("failed", receipt["status"])
+      self.assertEqual("partial", receipt["evidence_classification"])
+      self.assertTrue(all(status == "inconclusive" for status in receipt["wallet_login_acceptance_gates"].values()))
+
+
+class WalletLoginClassifierParityTest(unittest.TestCase):
+  def test_image_readback_is_bounded_and_mismatch_or_adapter_error_fails_closed(self):
+    image_id = "sha256:" + "1" * 64
+    run_id = "a" * 32
+    result = subprocess.CompletedProcess(["podman"], 0, ("1" * 64).encode(), b"")
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=[result, result]) as run:
+      self.assertTrue(keycloakctl_cli.wallet_login_image_readback(image_id, run_id))
+    self.assertEqual(2, run.call_count)
+    self.assertEqual([image_id, f"{keycloakctl_source.PROVIDER_IMAGE_NAME}:{run_id}"],
+        [call.args[0][-1] for call in run.call_args_list])
+    for call in run.call_args_list:
+      self.assertEqual("podman", call.args[0][0])
+      self.assertEqual(10, call.kwargs["timeout"])
+      self.assertEqual(4096, call.kwargs["stdout_limit"])
+      self.assertEqual(4096, call.kwargs["stderr_limit"])
+    mismatch = subprocess.CompletedProcess(["podman"], 0, ("2" * 64).encode(), b"")
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=[result, mismatch]):
+      self.assertFalse(keycloakctl_cli.wallet_login_image_readback(image_id, run_id))
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=OSError("raw engine failure")):
+      self.assertFalse(keycloakctl_cli.wallet_login_image_readback(image_id, run_id))
+
+  def test_live_adapter_passes_bounded_subprocess_contract(self):
+    from scripts import keycloakctl_wallet_login as wallet
+    image_id = "sha256:" + "1" * 64
+    def bounded(arguments, **kwargs):
+      profile = kwargs["env"]["WALLET_IT_PROFILE"]
+      prefix = ("evidence=" if profile == "default"
+          else "wallet-login-adversarial-evidence=")
+      return subprocess.CompletedProcess(arguments, 0, (prefix + "{}\n").encode(), b"")
+    with patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=bounded) as run:
+      exit_code, matrix, adversarial = wallet.WalletLoginQualificationAdapters(ROOT).live_evidence(
+          "a" * 32, image_id)
+    self.assertEqual(0, exit_code)
+    self.assertEqual({}, matrix)
+    self.assertEqual({}, adversarial)
+    self.assertEqual(2, run.call_count)
+    for call in run.call_args_list:
+      self.assertEqual(900, call.kwargs["timeout"])
+      self.assertEqual(4 * 1024 * 1024, call.kwargs["stdout_limit"])
+      self.assertEqual(4 * 1024 * 1024, call.kwargs["stderr_limit"])
+      self.assertEqual(image_id, call.kwargs["env"]["WALLET_IT_IMAGE"])
+
+  def test_live_adapter_exception_returns_only_unavailable_classification(self):
+    class BrokenAdapter:
+      def live_evidence(self, _run_id, _image_id):
+        raise RuntimeError("secret raw adapter diagnostic")
+    result = keycloakctl_cli.run_wallet_login_live_adapter(
+        "a" * 32, "sha256:" + "1" * 64, adapters=BrokenAdapter())
+    self.assertEqual(2, result["exit_code"])
+    self.assertEqual("unavailable", result["evidence_classification"])
+    self.assertEqual(set(lifecycle.WALLET_LOGIN_GATES), set(result["gate_statuses"]))
+    self.assertTrue(all(value == "inconclusive" for value in result["gate_statuses"].values()))
+    self.assertNotIn("secret raw adapter diagnostic", repr(result))
+
+  def test_all_gate_statuses_match_legacy_classifier_for_missing_and_mismatch_facts(self):
+    from scripts import keycloakctl_wallet_login as wallet
+    base_attempts = [{
+        "direct_resolution": "unavailable", "provider_http": 503,
+        "status_http": 200, "status_pending": True,
+        "no_acceptance_or_callback": True, "no_authorization_code": True,
+        "outcome": "registry_unavailable",
+    } for _ in range(2)]
+    hostile = {name: {"attempts": [{
+        "fixture_evidence": "test-only-hostile-peer", "fixture": fixture,
+        "fixture_source_sha256": "a" * 64, "fixture_case_constants_sha256": "b" * 64,
+        "direct_resolution": "unavailable", "provider_http": 503,
+        "status_http": 200, "status_pending": True,
+        "no_acceptance_or_callback": True, "no_authorization_code": True,
+        "fixture_cli_key_observed": True, "fixture_provider_key_observed": True,
+        "fixture_all_provider_peers_observed": True,
+    } for _ in range(2)]} for name, fixture in lifecycle.WALLET_LOGIN_ADVERSARIAL_CASES.items()}
+    cases = [
+        {},
+        {"registry_matrix": {"current_identity": {"attempts": [
+            {"direct_resolution": "resolved"}, {"direct_resolution": "resolved"}]}}},
+        {"registry_matrix": {"unavailable_registry": {"attempts": base_attempts}}},
+        {"registry_matrix": {"unavailable_registry": {"attempts": base_attempts,
+            "bootstrap_override_readback": False, "bootstrap_restore_readback": True}}},
+        {"account_denial_concurrency": {"case_count": 3, "max_concurrent_flows": 3,
+            "overlap_observed": True, "all_policy_denied": True,
+            "all_request_correlated": True}, "account_denial_cases": {
+                "unmapped-account": {"outcome": "policy_denied"}}},
+        {"resolver_runtime": {"runtime_qualification_status": "runtime_facts_verified",
+            "single_use_object_provider_path": "infinispan",
+            "single_use_object_provider_evidence": "request_correlated_consumed_transaction",
+            "transaction_consume_witness_count": 1, "database_mode_effective": "dev-file",
+            "cache_mode_effective": "distributed"}},
+        {"registry_matrix": hostile},
+    ]
+    for evidence in cases:
+      with self.subTest(evidence=evidence):
+        expected = lifecycle.wallet_login_matrix_gate_statuses(evidence)
+        expected.update(lifecycle.wallet_login_adversarial_gate_statuses(evidence))
+        self.assertEqual(lifecycle.WALLET_LOGIN_GATES.keys(), expected.keys())
+        self.assertEqual(expected, wallet.classify(evidence, evidence))
+
+  def test_missing_required_attempt_evidence_is_inconclusive(self):
+    from scripts import keycloakctl_wallet_login as wallet
+    evidence = {"registry_matrix": {"current_identity": {"attempts": [
+        {"direct_resolution": "resolved", "exact_readback": True,
+         "provider_http": 202, "status_http": 200, "status_pending": False,
+         "outcome": "current_accepted"},
+        {"direct_resolution": "resolved", "provider_http": 202,
+         "status_http": 200, "status_pending": False, "outcome": "current_accepted"},
+    ]}}}
+    self.assertEqual("inconclusive", wallet.classify_matrix(evidence)["current_identity"])
+
+  def test_bootstrap_and_runtime_mismatch_distinguish_missing_from_false(self):
+    from scripts import keycloakctl_wallet_login as wallet
+    matrix = {"registry_matrix": {
+        "unavailable_registry": {"attempts": [{"direct_resolution": "unavailable", "provider_http": 503,
+          "status_http": 200, "status_pending": True, "no_acceptance_or_callback": True,
+          "no_authorization_code": True, "outcome": "registry_unavailable"} for _ in range(2)]},
+    }}
+    self.assertEqual("inconclusive", wallet.classify_matrix(matrix)["registry_unavailable"])
+    matrix["registry_matrix"]["unavailable_registry"].update({
+        "bootstrap_override_readback": False, "bootstrap_restore_readback": True})
+    self.assertEqual("fail", wallet.classify_matrix(matrix)["registry_unavailable"])
+    runtime = {"resolver_runtime": {"runtime_qualification_status": "runtime_facts_verified",
+        "single_use_object_provider_path": "infinispan",
+        "single_use_object_provider_evidence": "request_correlated_consumed_transaction",
+        "transaction_consume_witness_count": 1, "database_mode_effective": "dev-file",
+        "cache_mode_effective": "distributed"}}
+    self.assertEqual("fail", wallet.classify_matrix(runtime)["runtime_provider"])
+    runtime["resolver_runtime"].pop("cache_mode_effective")
+    self.assertEqual("inconclusive", wallet.classify_matrix(runtime)["runtime_provider"])
+
+  def test_account_denial_missing_case_fact_is_inconclusive_but_false_fact_fails(self):
+    from scripts import keycloakctl_wallet_login as wallet
+    concurrency = {"case_count": 3, "max_concurrent_flows": 3, "overlap_observed": True,
+        "all_policy_denied": True, "all_request_correlated": True}
+    facts = {"local_account_mapping_decision_observed": True, "request_correlated_denial": True,
+        "status_pending": True, "no_acceptance_or_callback": True, "no_authorization_code": True,
+        "response_body_safe": True, "headers_safe": True, "location_safe": True, "redirects_safe": True}
+    evidence = {"account_denial_concurrency": concurrency, "account_denial_cases": {
+        name: {"outcome": "policy_denied", "current_registry_proof_http": 403, **facts}
+        for name in ("unmapped-account", "disabled-account", "ambiguous-account")}}
+    del evidence["account_denial_cases"]["unmapped-account"]["location_safe"]
+    self.assertEqual("inconclusive", wallet.wallet_login_account_denial_gate_status(evidence))
+    evidence["account_denial_cases"]["unmapped-account"]["location_safe"] = False
+    self.assertEqual("fail", wallet.wallet_login_account_denial_gate_status(evidence))
 
 
 if __name__ == "__main__":

@@ -42,8 +42,10 @@ PROFILES = {
     "live": False,
   },
   "wallet-login-qualification": {
-    "description": "Offline lifecycle followed by explicitly authorized wallet-login qualification.",
-    "live": True,
+    "description": "Retired legacy entry point; use the run-intent-bound keycloakctl wallet-login-qualification command.",
+    "live": False,
+    "enabled": False,
+    "replacement": "./keycloakctl wallet-login-qualification",
   },
   "remote-test-host": {
     "description": "Offline build/test lifecycle followed by an explicitly authorized tailnet-only remote Keycloak OIDC discovery smoke.",
@@ -410,57 +412,20 @@ def container_engine() -> str:
 
 
 def preflight(*, live: bool = False, remote_test_host: bool = False) -> int:
-  checks = [
-    check_tool("Python", [sys.executable, "--version"], "3.11.13"),
-    check_java_21(),
-    check_tool("Maven", ["mvn", "--version"], "Apache Maven"),
-    check_tool("Git", ["git", "--version"], "git version"),
-  ]
+  from scripts import keycloakctl_cli
+
   engine = container_engine()
   if remote_test_host and engine != "podman":
     print("preflight: remote-test-host requires local Podman", file=sys.stderr)
-    checks.append(False)
-  if engine not in {"podman", "docker"}:
-    print("preflight: missing supported container engine (Podman or Docker Buildx)", file=sys.stderr)
-    checks.append(False)
-  else:
-    checks.append(check_tool("container engine", [engine, "--version"], "version"))
-    image_list_command = _image_inventory_command(engine)
-    image_list_result = subprocess.run(image_list_command, cwd=ROOT, text=True,
-        capture_output=True, check=False)
-    if image_list_result.returncode:
-      print("preflight: container image inventory is unavailable", file=sys.stderr)
-      checks.append(False)
-    else:
-      print("preflight: container image inventory is readable")
-      checks.append(True)
-    info_command = ([engine, "info", "--format", "{{json .}}"] if engine == "docker"
-                    else [engine, "info", "--format", "json"])
-    try:
-      info = subprocess.run(info_command, cwd=ROOT, text=True, capture_output=True, check=False)
-    except FileNotFoundError:
-      info = None
-    if info is None or info.returncode:
-      print("preflight: container engine daemon is unavailable", file=sys.stderr)
-      checks.append(False)
-    else:
-      print("preflight: container engine daemon is ready")
-      checks.append(True)
-      if remote_test_host:
-        try:
-          engine_info = json.loads(info.stdout)
-          host_info = engine_info.get("host", engine_info.get("Host", {}))
-          security = host_info.get("security", host_info.get("Security", {}))
-          rootless = security.get("rootless", security.get("Rootless")) is True
-        except (json.JSONDecodeError, AttributeError):
-          rootless = False
-        print(f"preflight: local Podman rootless={str(rootless).lower()}")
-        checks.append(rootless)
-    if engine == "docker":
-      checks.append(check_tool("Docker Buildx", ["docker", "buildx", "version"], "github.com/docker/buildx"))
-  if live:
-    checks.append(check_tool("OpenSSL", ["openssl", "version"], "OpenSSL"))
-  return 0 if all(checks) else 2
+    return 2
+  try:
+    keycloakctl_cli.perform_local_preflight({"engine": engine}, "dev")
+  except keycloakctl_cli.Rejected:
+    print("preflight: local tool check failed", file=sys.stderr)
+    return 2
+  if live and not check_tool("OpenSSL", ["openssl", "version"], "OpenSSL"):
+    return 2
+  return 0
 
 
 def remote_test_host_preflight(run_id: str | None = None) -> tuple[int, Mapping[str, bool | str]]:
@@ -864,6 +829,10 @@ def local_source_provenance(root: Path | None = None) -> dict:
 
 
 def run_profile(profile: str, *, pull_base: bool = False, retain_image: bool = False) -> int:
+  if profile == "wallet-login-qualification":
+    print("legacy wallet-login-qualification is disabled; use the run-intent-bound "
+        "./keycloakctl wallet-login-qualification command", file=sys.stderr)
+    return 2
   run_id = uuid.uuid4().hex
   preflight_status = (preflight(live=True, remote_test_host=True)
       if profile == "remote-test-host" else preflight(live=profile == "wallet-login-qualification"))
@@ -1586,6 +1555,9 @@ def main(argv: list[str] | None = None) -> int:
     return run_promotion(args.receipt, args.destination, allow_publish=args.allow_publish)
   if args.profile in {"wallet-login-qualification", "remote-test-host"} and not args.allow_live:
     parser.error(f"{args.profile} requires explicit --allow-live authorization")
+  if args.profile == "wallet-login-qualification":
+    parser.error("legacy wallet-login-qualification is disabled; use the run-intent-bound "
+        "./keycloakctl wallet-login-qualification command")
   execution_plan = plan(args.profile, retain_image=args.retain_image)
   if args.plan:
     print(json.dumps(execution_plan, sort_keys=True) if args.json else "\n".join(

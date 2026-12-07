@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:decent-keycloak:issue-74:wallet-login-run-intent:v1",
+  "title": "Issue #74 wallet-login qualification run-intent",
+  "description": "A strict local intent for the distinct 13-gate wallet-login qualification operation. It binds evidence and local Podman scope; it is not authorization or proof of live qualification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "document_type",
+    "schema_version",
+    "run_id",
+    "profile",
+    "target",
+    "operations",
+    "case_ids",
+    "runtime_profiles",
+    "config_sha256",
+    "build_bundle_sha256",
+    "build_receipt_sha256",
+    "test_receipt_sha256",
+    "test_source_sha256",
+    "provider_image_id",
+    "source",
+    "status",
+    "scope"
+  ],
+  "properties": {
+    "document_type": {"const": "keycloakctl-wallet-login-run-intent"},
+    "schema_version": {"const": 1},
+    "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "profile": {"const": "wallet-login-qualification"},
+    "target": {"const": "local-podman"},
+    "operations": {"const": ["wallet-login-qualification"]},
+    "case_ids": {
+      "type": "array",
+      "prefixItems": [
+        {"const": "current_identity"},
+        {"const": "exact_missing_identity"},
+        {"const": "registry_unavailable"},
+        {"const": "malformed_result"},
+        {"const": "history_incomplete"},
+        {"const": "ambiguous_registry_result"},
+        {"const": "mixed_legacy_rotated_head"},
+        {"const": "valid_current_key_proof"},
+        {"const": "stale_key_denial"},
+        {"const": "owner_key_rotation"},
+        {"const": "independent_rotation_readback"},
+        {"const": "account_denial_concurrency"},
+        {"const": "runtime_provider"}
+      ],
+      "items": false,
+      "minItems": 13,
+      "maxItems": 13,
+      "uniqueItems": true
+    },
+    "runtime_profiles": {"const": ["default", "wallet-login-adversarial"]},
+    "config_sha256": {"$ref": "#/$defs/sha256"},
+    "build_bundle_sha256": {"$ref": "#/$defs/sha256"},
+    "build_receipt_sha256": {"$ref": "#/$defs/sha256"},
+    "test_receipt_sha256": {"$ref": "#/$defs/sha256"},
+    "test_source_sha256": {"$ref": "#/$defs/sha256"},
+    "provider_image_id": {"$ref": "#/$defs/imageId"},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_revision",
+        "image_source_sha256",
+        "image_source_file_count",
+        "image_artifacts_sha256",
+        "image_artifact_file_count",
+        "wallet_intent_source_sha256"
+      ],
+      "properties": {
+        "source_revision": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|unavailable)$"},
+        "image_source_sha256": {"$ref": "#/$defs/sha256"},
+        "image_source_file_count": {"type": "integer", "minimum": 0},
+        "image_artifacts_sha256": {"$ref": "#/$defs/sha256"},
+        "image_artifact_file_count": {"type": "integer", "minimum": 0},
+        "wallet_intent_source_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "status": {"const": "verified"},
+    "scope": {"const": "local-only"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "imageId": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

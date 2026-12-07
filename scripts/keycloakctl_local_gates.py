@@ -34,6 +34,7 @@ PYTHON_TESTS = (
   "scripts.test_issue74_observed_deployment",
   "scripts.test_issue74_deploy_plan",
   "scripts.test_keycloakctl_publish",
+  "scripts.test_keycloakctl_promote",
   "scripts.test_issue74_bootstrap_secret",
   "scripts.test_keycloakctl_evidence",
   "scripts.test_issue74_restricted_artifacts",

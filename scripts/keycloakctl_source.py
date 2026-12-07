@@ -9,7 +9,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-
+PROVIDER_IMAGE_NAME = "localhost/decent-keycloak/provider"
 IMAGE_SOURCE_FILES = (
   "container/Dockerfile",
   "container/rotation_registry_roundtrip.py",

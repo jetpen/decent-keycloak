@@ -585,10 +585,11 @@ class AcceptanceLedgerTest(unittest.TestCase):
     self.assertNotIn("Latest loopback from the current code state", text)
     self.assertIn("Prior #4 run (image predates d700)", text)
 
-  def test_disposable_probe_uses_the_explicit_lifecycle_live_profile(self):
+  def test_wallet_live_docs_retire_lifecycle_invocation_and_name_keycloakctl_owner(self):
     text = HISTORY.read_text()
-    self.assertIn("python3.11 scripts/lifecycle.py run wallet-login-qualification --allow-live", text)
-    self.assertIn("WALLET_IT_IMAGE", (README.parent / "scripts/lifecycle.py").read_text())
+    self.assertIn("legacy `scripts/lifecycle.py run wallet-login-qualification --allow-live` command is retired", text)
+    self.assertIn("requires the already-persisted intent", text)
+    self.assertIn("WALLET_IT_IMAGE", (README.parent / "scripts/keycloakctl_wallet_login.py").read_text())
 
   def test_runtime_configuration_documents_bundled_executable_default(self):
     text = HISTORY.read_text()
@@ -664,6 +665,9 @@ class AcceptanceLedgerTest(unittest.TestCase):
     self.assertIn("or qualify a real issuer, client, device, browser, or relying party", text)
     self.assertIn("No live gate is promoted from APK configuration, synthetic tests, or offline receipts.", text)
     self.assertIn("canonical offline lifecycle", text)
+    self.assertIn("`./keycloakctl acceptance --profile offline`", text)
+    self.assertIn("`target/keycloakctl/acceptance/`", text)
+    self.assertNotIn("`scripts/lifecycle.py` and `scripts/test_lifecycle.py`", text)
     self.assertIn("not commit-bound", text)
     self.assertNotIn("| issue8-material-and-tls |", text)
     self.assertNotIn("| issue8-browser-and-consent |", text)

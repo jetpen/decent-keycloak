@@ -773,7 +773,7 @@ class PublishDispatchTest(unittest.TestCase):
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
     self.assertIn("`publish` has a candidate-only transfer adapter and synthetic-boundary tests, but no live transfer/readback has been exercised", contributing)
-    self.assertIn("The other remote lifecycle verbs remain unavailable or incomplete because their adapters and verified readbacks are incomplete", contributing)
+    self.assertIn("The remaining remote lifecycle verbs are unavailable or incomplete because their adapters and verified readbacks are incomplete", contributing)
     self.assertIn("--allow-live` is the operator's explicit per-invocation authorization", contributing)
     self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
