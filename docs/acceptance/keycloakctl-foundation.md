@@ -16,7 +16,7 @@ its own location, including when invoked outside the checkout. Explicit `--confi
 paths are relative to the caller. [`scripts/lifecycle.py`](../../scripts/lifecycle.py)
 remains for stages not yet migrated. Its local preflight compatibility wrapper calls `keycloakctl.perform_local_preflight`; legacy live OpenSSL and remote-topology checks remain separate. `keycloakctl` provides local setup/build/test and `acceptance` owns the ordered Maven package, Surefire validation, provider-service-registration, Python-test, Python-compile, and diff-check stages used locally and by PR CI. The Surefire report validator is keycloakctl-owned. Acceptance writes a keycloakctl-owned durable receipt; this is partial phase-ownership parity.
 
-The `acceptance --profile offline` command is the shared local/CI entry point. It performs local preflight, Maven/Surefire and canonical Python checks, provider registration, both local image builds and smokes, diff-check, and sanitized source-bound receipt writing. It retains the built local images and records cleanup as `not_run`; image retention cleanup is a separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke runs the configured image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed rejection response, and shuts down without issuer access. This is startup evidence, not an RP server/browser flow or qualification. The PR workflow invokes the same `./keycloakctl acceptance --profile offline` command. Resolver provenance receipts and live/remote phases remain open; this does not complete Issue #74.
+The `acceptance --profile offline` command is the local entry point; PR CI uses `acceptance --profile ci`. Both profiles perform local preflight, Maven/Surefire and canonical Python checks, provider registration, both local image builds and smokes, diff-check, and sanitized source-bound receipt writing. They retain the built local images and record cleanup as `not_run`; image retention cleanup is a separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke runs the configured image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed rejection response, and shuts down without issuer access. This is startup evidence, not an RP server/browser flow or qualification. The PR workflow invokes `./keycloakctl acceptance --profile ci`. Resolver provenance receipts and live/remote phases remain open; this does not complete Issue #74.
 
 ## Local commands
 
@@ -267,7 +267,7 @@ inputs; a fresh source capture/readback check is required before sealing. Existi
 build/test receipts are accepted only when their source/config/image fingerprints
 match the sealed run; otherwise they are preserved and the invocation is refused.
 
-The PR workflow invokes `./keycloakctl acceptance --profile offline`; this invokes the same bounded local acceptance stages documented above.
+The PR workflow invokes `./keycloakctl acceptance --profile ci`; it runs the same bounded local acceptance stages documented above.
 Other existing lifecycle capabilities remain unmigrated, so
 `scripts/lifecycle.py` stays until their replacement and caller parity are
 verified.

@@ -20,25 +20,30 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+  sys.path.insert(0, str(PROJECT_ROOT))
+
 try:
-  from scripts import remote_test_host, keycloakctl_source, keycloakctl_local_gates
+  from scripts import remote_test_host, keycloakctl_source, keycloakctl_local_gates, keycloakctl_wallet_login, keycloakctl_cli
 except ModuleNotFoundError:
   import remote_test_host
   import keycloakctl_source
   import keycloakctl_local_gates
-
-ROOT = Path(__file__).resolve().parents[1]
+  import keycloakctl_wallet_login
+  import keycloakctl_cli
+ROOT = PROJECT_ROOT
 REMOTE_TEST_HOST = os.environ.get("REMOTE_TEST_HOST", "ben-x260.tailca8b51.ts.net").strip()
 REMOTE_TEST_USER = os.environ.get("REMOTE_TEST_USER", "ben").strip()
 REMOTE_TEST_TARGET = f"{REMOTE_TEST_USER}@{REMOTE_TEST_HOST}"
 PYTHON_TESTS = keycloakctl_local_gates.PYTHON_TESTS
 PROFILES = {
   "offline": {
-    "description": "Preflight, unit/acceptance suites, pinned resolver image build, smoke, evidence and teardown.",
+    "description": "Run local preflight and acceptance gates, build/smoke provider and RP-fixture images, and diff-check; retain images and record cleanup=not_run.",
     "live": False,
   },
   "ci": {
-    "description": "The same deterministic offline lifecycle used locally, run by CI.",
+    "description": "Run the same local acceptance gates under CI; retain images and record cleanup=not_run.",
     "live": False,
   },
   "wallet-login-qualification": {
@@ -48,238 +53,35 @@ PROFILES = {
     "replacement": "./keycloakctl wallet-login-qualification",
   },
   "remote-test-host": {
-    "description": "Offline build/test lifecycle followed by an explicitly authorized tailnet-only remote Keycloak OIDC discovery smoke.",
+    "description": "Retired legacy profile; use the run-intent-bound keycloakctl verify readiness assertion over the preconfigured proxy route.",
     "live": True,
+    "enabled": False,
+    "replacement": "./keycloakctl verify readiness --run-id RUN_ID --config FILE --allow-live",
   },
 }
-WALLET_LOGIN_GATES = {
-  "current_identity": "not_run",
-  "exact_missing_identity": "not_run",
-  "registry_unavailable": "not_run",
-  "malformed_result": "not_run",
-  "history_incomplete": "not_run",
-  "ambiguous_registry_result": "not_run",
-  "mixed_legacy_rotated_head": "not_run",
-  "valid_current_key_proof": "not_run",
-  "stale_key_denial": "not_run",
-  "owner_key_rotation": "not_run",
-  "independent_rotation_readback": "not_run",
-  "account_denial_concurrency": "not_run",
-  "runtime_provider": "not_run",
-}
-WALLET_LOGIN_ADVERSARIAL_CASES = {
-  "malformed_result": "hostile-peer-malformed",
-  "history_incomplete": "hostile-peer-history-incomplete",
-  "ambiguous_registry_result": "hostile-peer-ambiguous",
-  "mixed_legacy_rotated_head": "hostile-peer-mixed-head",
-}
+WALLET_LOGIN_GATES = {name: "not_run" for name in keycloakctl_wallet_login.WALLET_LOGIN_GATES}
+WALLET_LOGIN_ADVERSARIAL_CASES = dict(keycloakctl_wallet_login.WALLET_LOGIN_ADVERSARIAL_CASES)
 WALLET_LOGIN_MATRIX_PROFILE = "default"
 
 
 def wallet_login_acceptance_gate_set_complete(gates: object) -> bool:
-  if not isinstance(gates, dict):
-    return False
-  expected = {
-      name: ("unavailable" if name in WALLET_LOGIN_ADVERSARIAL_CASES else "pass")
-      for name in WALLET_LOGIN_GATES
-  }
-  return gates == expected
+  return isinstance(gates, dict) and gates == keycloakctl_wallet_login.EXPECTED_GATE_STATUSES
 
 
 def wallet_login_adversarial_gate_statuses(evidence: object) -> dict[str, str]:
-  """Map only two complete fail-closed attempts per hostile fixture to unavailable."""
-  matrix = evidence.get("registry_matrix") if isinstance(evidence, dict) else None
-  statuses: dict[str, str] = {}
-  for case_name, fixture_label in WALLET_LOGIN_ADVERSARIAL_CASES.items():
-    case = matrix.get(case_name) if isinstance(matrix, dict) else None
-    attempts = case.get("attempts") if isinstance(case, dict) else None
-    attempt_items = attempts if isinstance(attempts, list) and len(attempts) == 2 else []
-    qualified = len(attempt_items) == 2
-    for attempt in attempt_items:
-      if not isinstance(attempt, dict):
-        qualified = False
-        break
-      digests_valid = all(
-          isinstance(attempt.get(field), str)
-          and re.fullmatch(r"[0-9a-f]{64}", attempt[field]) is not None
-          for field in ("fixture_source_sha256", "fixture_case_constants_sha256"))
-      if not (
-          attempt.get("fixture_evidence") == "test-only-hostile-peer"
-          and attempt.get("fixture") == fixture_label
-          and digests_valid
-          and attempt.get("direct_resolution") == "unavailable"
-          and attempt.get("provider_http") == 503
-          and attempt.get("status_http") == 200
-          and attempt.get("status_pending") is True
-          and attempt.get("no_acceptance_or_callback") is True
-          and attempt.get("no_authorization_code") is True
-          and attempt.get("fixture_cli_key_observed") is True
-          and attempt.get("fixture_provider_key_observed") is True
-          and attempt.get("fixture_all_provider_peers_observed") is True
-      ):
-        qualified = False
-        break
-    statuses[case_name] = "unavailable" if qualified else "inconclusive"
-  return statuses
-
-
-def _wallet_login_two_attempt_status(evidence: object, case_name: str,
-    required_fields: set[str], predicate) -> str:
-  matrix = evidence.get("registry_matrix") if isinstance(evidence, dict) else None
-  case = matrix.get(case_name) if isinstance(matrix, dict) else None
-  attempts = case.get("attempts") if isinstance(case, dict) else None
-  if (not isinstance(attempts, list) or len(attempts) != 2
-      or any(not isinstance(attempt, dict) or not required_fields.issubset(attempt)
-          for attempt in attempts)):
-    return "inconclusive"
-  return "pass" if all(predicate(attempt) for attempt in attempts) else "fail"
+  return keycloakctl_wallet_login.classify_adversarial(evidence)
 
 
 def wallet_login_account_denial_gate_status(evidence: object) -> str:
-  concurrency = evidence.get('account_denial_concurrency') if isinstance(evidence, dict) else None
-  if not isinstance(concurrency, dict):
-    return 'inconclusive'
-  required = {'case_count', 'max_concurrent_flows', 'overlap_observed',
-      'all_policy_denied', 'all_request_correlated'}
-  if not required.issubset(concurrency):
-    return 'inconclusive'
-  count = concurrency['case_count']
-  maximum = concurrency['max_concurrent_flows']
-  overlap = concurrency['overlap_observed']
-  if (type(count) is not int or count != 3
-      or type(maximum) is not int or not 2 <= maximum <= 3
-      or overlap is not True
-      or type(concurrency['all_policy_denied']) is not bool
-      or type(concurrency['all_request_correlated']) is not bool):
-    return 'inconclusive'
-  if concurrency['all_policy_denied'] is not True or concurrency['all_request_correlated'] is not True:
-    return 'fail'
-  cases = evidence.get('account_denial_cases')
-  expected_cases = {'unmapped-account', 'disabled-account', 'ambiguous-account'}
-  if not isinstance(cases, dict) or set(cases) != expected_cases:
-    return 'inconclusive'
-  required_case_facts = (
-      'local_account_mapping_decision_observed', 'request_correlated_denial',
-      'status_pending', 'no_acceptance_or_callback', 'no_authorization_code',
-      'response_body_safe', 'headers_safe', 'location_safe', 'redirects_safe',
-  )
-  for case in cases.values():
-    if not isinstance(case, dict):
-      return 'inconclusive'
-    if any(field not in case for field in required_case_facts) or 'outcome' not in case:
-      return 'inconclusive'
-    if (case.get('outcome') != 'policy_denied'
-        or case.get('current_registry_proof_http') != 403
-        or any(case.get(field) is not True for field in required_case_facts)):
-      return 'fail'
-  return 'pass'
+  return keycloakctl_wallet_login.wallet_login_account_denial_gate_status(evidence)
 
 
 def wallet_login_runtime_provider_gate_status(evidence: object) -> str:
-  runtime = evidence.get('resolver_runtime') if isinstance(evidence, dict) else None
-  if not isinstance(runtime, dict):
-    return 'inconclusive'
-  if (runtime.get('runtime_qualification_status') != 'runtime_facts_verified'
-      or runtime.get('single_use_object_provider_path') != 'infinispan'
-      or runtime.get('single_use_object_provider_evidence') != 'request_correlated_consumed_transaction'
-      or type(runtime.get('transaction_consume_witness_count')) is not int
-      or not 1 <= runtime['transaction_consume_witness_count'] <= 2
-      or runtime.get('database_mode_effective') in (None, 'unavailable')
-      or runtime.get('cache_mode_effective') in (None, 'unavailable')):
-    return 'inconclusive'
-  if (runtime.get('database_mode_effective') != 'dev-file'
-      or runtime.get('cache_mode_effective') != 'local'):
-    return 'fail'
-  return 'pass'
+  return keycloakctl_wallet_login.wallet_login_runtime_provider_gate_status(evidence)
 
 
 def wallet_login_matrix_gate_statuses(evidence: object) -> dict[str, str]:
-  """Map the ordinary two-attempt Registry matrix to explicit receipt gates."""
-  matrix = evidence.get("registry_matrix") if isinstance(evidence, dict) else None
-  current_fields = {"direct_resolution", "exact_readback", "provider_http",
-      "status_http", "status_pending", "outcome"}
-  missing_fields = {"direct_resolution", "provider_http", "status_http", "status_pending",
-      "no_acceptance_or_callback", "no_authorization_code", "provider_identity_log_read",
-      "provider_identity_not_found_observed", "provider_identity_not_found_marker_count", "outcome"}
-  unavailable_fields = {"direct_resolution", "provider_http", "status_http", "status_pending",
-      "no_acceptance_or_callback", "no_authorization_code", "outcome"}
-  rotation_fields = {"direct_resolution", "exact_readback", "provider_http", "rotation_publish",
-      "current_sequence", "stale_key_proof_http", "current_key_proof_http",
-      "stale_transaction_remains_pending", "current_transaction_accepted", "outcome"}
-  current = _wallet_login_two_attempt_status(evidence, "current_identity", current_fields,
-      lambda attempt: attempt["direct_resolution"] == "resolved"
-          and attempt["exact_readback"] is True and attempt["provider_http"] == 202
-          and attempt["status_http"] == 200 and attempt["status_pending"] is False
-          and attempt["outcome"] == "current_accepted")
-  missing = _wallet_login_two_attempt_status(evidence, "missing_identity", missing_fields,
-      lambda attempt: attempt["direct_resolution"] == "not_found"
-          and attempt["provider_http"] == 401 and attempt["status_http"] == 200
-          and attempt["status_pending"] is True
-          and attempt["no_acceptance_or_callback"] is True
-          and attempt["no_authorization_code"] is True
-          and attempt["provider_identity_log_read"] is True
-          and attempt["provider_identity_not_found_observed"] is True
-          and attempt["provider_identity_not_found_marker_count"] == 1
-          and attempt["outcome"] == "provider_not_found")
-  unavailable = _wallet_login_two_attempt_status(evidence, "unavailable_registry", unavailable_fields,
-      lambda attempt: attempt["direct_resolution"] == "unavailable"
-          and attempt["provider_http"] == 503 and attempt["status_http"] == 200
-          and attempt["status_pending"] is True
-          and attempt["no_acceptance_or_callback"] is True
-          and attempt["no_authorization_code"] is True
-          and attempt["outcome"] == "registry_unavailable")
-  unavailable_case = matrix.get("unavailable_registry") if isinstance(matrix, dict) else None
-  if unavailable == "pass":
-    if not isinstance(unavailable_case, dict) or any(
-        field not in unavailable_case for field in
-            ("bootstrap_override_readback", "bootstrap_restore_readback")):
-      unavailable = "inconclusive"
-    elif any(unavailable_case[field] is not True for field in
-        ("bootstrap_override_readback", "bootstrap_restore_readback")):
-      unavailable = "fail"
-  rotation = _wallet_login_two_attempt_status(evidence, "rotation", rotation_fields,
-      lambda attempt: attempt["direct_resolution"] == "resolved"
-          and attempt["exact_readback"] is True and attempt["provider_http"] == 202
-          and attempt["rotation_publish"] == "passed"
-          and attempt["stale_key_proof_http"] == 401
-          and attempt["current_key_proof_http"] == 202
-          and attempt["stale_transaction_remains_pending"] is True
-          and attempt["current_transaction_accepted"] is True
-          and attempt["outcome"] == "current_accepted")
-  rotation_case = matrix.get("rotation") if isinstance(matrix, dict) else None
-  rotation_attempts = rotation_case.get("attempts") if isinstance(rotation_case, dict) else None
-  rotation_attempts = rotation_attempts if isinstance(rotation_attempts, list) else []
-  sequences = [attempt.get("current_sequence") if isinstance(attempt, dict) else None
-      for attempt in rotation_attempts]
-  independent_readback = _wallet_login_two_attempt_status(evidence, "rotation",
-      {"rotation_publish", "current_sequence", "independent_rotation_readback"},
-      lambda attempt: attempt["rotation_publish"] == "passed"
-          and type(attempt["current_sequence"]) is int
-          and attempt["independent_rotation_readback"] is True)
-  if (independent_readback == "pass" and sequences != [2, 3]):
-    independent_readback = "fail"
-  rotated_identity = evidence.get("rotated_identity_case") if isinstance(evidence, dict) else None
-  owner_rotation = rotation
-  if rotation == "pass":
-    if independent_readback != "pass":
-      owner_rotation = "inconclusive" if independent_readback == "inconclusive" else "fail"
-    elif not isinstance(rotated_identity, dict) or "local_mapping_persisted" not in rotated_identity:
-      owner_rotation = "inconclusive"
-    elif rotated_identity["local_mapping_persisted"] is not True:
-      owner_rotation = "fail"
-  runtime_provider = wallet_login_runtime_provider_gate_status(evidence)
-  account_denial = wallet_login_account_denial_gate_status(evidence)
-  return {
-      "current_identity": current,
-      "exact_missing_identity": missing,
-      "registry_unavailable": unavailable,
-      "valid_current_key_proof": rotation,
-      "stale_key_denial": rotation,
-      "owner_key_rotation": owner_rotation,
-      "independent_rotation_readback": independent_readback,
-      "account_denial_concurrency": account_denial,
-      "runtime_provider": runtime_provider,
-  }
+  return keycloakctl_wallet_login.classify_matrix(evidence)
 
 
 PYTHON_TEST_MODULES = tuple(name.rsplit(".", 1)[-1] for name in PYTHON_TESTS)
@@ -303,7 +105,23 @@ def core_test_stages() -> list[tuple[str, list[str] | None]]:
   ]
 
 
-def plan(profile: str, *, retain_image: bool = False) -> dict:
+def plan(profile: str, *, retain_image: bool = False,
+         pull_base_images: bool = False) -> dict:
+  if profile in {"offline", "ci"}:
+    return keycloakctl_cli.acceptance_plan(profile, pull_base_images=pull_base_images)
+  return _legacy_plan(profile, retain_image=retain_image)
+
+
+def _legacy_plan(profile: str, *, retain_image: bool = False) -> dict:
+  profile_details = PROFILES.get(profile, {})
+  if not profile_details.get("enabled", True):
+    return {
+        "profile": profile,
+        "enabled": False,
+        "replacement": profile_details["replacement"],
+        "steps": [],
+        "retain_image_requested": retain_image,
+    }
   steps: list[dict] = [
     {"name": "preflight", "command": [sys.executable, "scripts/lifecycle.py", "preflight"]},
   ]
@@ -428,27 +246,11 @@ def preflight(*, live: bool = False, remote_test_host: bool = False) -> int:
   return 0
 
 
-def remote_test_host_preflight(run_id: str | None = None) -> tuple[int, Mapping[str, bool | str]]:
-  """Run the reusable target-side read-only readiness checks over Tailscale SSH."""
-  safe_run_id = run_id if isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{32}", run_id) else "0" * 32
-  image_id = "sha256:" + "0" * 64
-  try:
-    checks = remote_test_host.run_target(REMOTE_TEST_TARGET, "preflight", safe_run_id,
-        image_id, host=REMOTE_TEST_HOST)
-  except remote_test_host.TargetOperationRejected as error:
-    return 2, {"ssh_available": True, "target_ready": False,
-        "failure_category": error.category}
-  except ValueError:
-    return 2, {"ssh_available": False, "target_configured": False}
-  except (OSError, RuntimeError, subprocess.SubprocessError):
-    return 2, {"ssh_available": False}
-  required = {"host_matches", "rootless_podman", "port_free", "serve_unused",
-      "run_image_tags_available"}
-  facts = {key: checks.get(key) is True for key in required}
-  facts["ssh_available"] = True
-  if checks.get("ok") is not True or not all(facts[key] for key in required):
-    return 2, facts
-  return 0, facts
+def remote_test_host_preflight(run_id: str | None = None) -> tuple[int, dict[str, bool | str]]:
+  del run_id
+  print("legacy remote-test-host preflight is retired; use ./keycloakctl verify readiness",
+      file=sys.stderr)
+  return 2, {}
 
 
 def verify_surefire() -> int:
@@ -828,16 +630,16 @@ def local_source_provenance(root: Path | None = None) -> dict:
   return keycloakctl_source.local_source_provenance(ROOT if root is None else root)
 
 
-def run_profile(profile: str, *, pull_base: bool = False, retain_image: bool = False) -> int:
-  if profile == "wallet-login-qualification":
-    print("legacy wallet-login-qualification is disabled; use the run-intent-bound "
-        "./keycloakctl wallet-login-qualification command", file=sys.stderr)
+def _run_legacy_profile(profile: str, *, pull_base: bool = False, retain_image: bool = False) -> int:
+  profile_details = PROFILES.get(profile, {})
+  if not profile_details.get("enabled", True):
+    print(f"legacy {profile} is disabled; use {profile_details['replacement']}", file=sys.stderr)
     return 2
   run_id = uuid.uuid4().hex
   preflight_status = (preflight(live=True, remote_test_host=True)
       if profile == "remote-test-host" else preflight(live=profile == "wallet-login-qualification"))
   receipt_path = ROOT / "target/lifecycle/evidence" / f"{run_id}.json"
-  profile_steps = [step["name"] for step in plan(profile, retain_image=retain_image)["steps"]]
+  profile_steps = [step["name"] for step in _legacy_plan(profile, retain_image=retain_image)["steps"]]
   receipt = {
     "schema_version": 1,
     "run_id": run_id,
@@ -1245,269 +1047,6 @@ def run_profile(profile: str, *, pull_base: bool = False, retain_image: bool = F
       raise SystemExit(cleanup_code)
 
 
-def promotion_source_from_receipt(receipt: object) -> tuple[str, str, str, str]:
-  """Require a complete successful wallet-login qualification receipt and its retained immutable image."""
-  if not isinstance(receipt, dict) or receipt.get("profile") != "wallet-login-qualification" or receipt.get("exit_code") != 0:
-    raise ValueError("promotion requires a successful wallet-login-qualification receipt")
-  gates = receipt.get("wallet_login_acceptance_gates")
-  if not isinstance(gates, dict) or set(gates) != set(WALLET_LOGIN_GATES):
-    raise ValueError("promotion receipt has incomplete acceptance gates")
-  expected_gates = {
-      name: ("unavailable" if name in WALLET_LOGIN_ADVERSARIAL_CASES else "pass")
-      for name in WALLET_LOGIN_GATES
-  }
-  if gates != expected_gates:
-    raise ValueError("promotion requires all wallet-login acceptance gates to pass")
-  cleanup = receipt.get("cleanup")
-  if not isinstance(cleanup, dict) or cleanup.get("status") != "pass":
-    raise ValueError("promotion receipt cleanup is not verified")
-  image = receipt.get("image")
-  if not isinstance(image, dict) or image.get("status") != "built":
-    raise ValueError("promotion receipt has no built image")
-  if image.get("retention_requested") is not True or image.get("retained") is not True:
-    raise ValueError("promotion requires explicit retention of the accepted local image")
-  engine = image.get("engine")
-  if engine not in {"podman", "docker"}:
-    raise ValueError("promotion receipt has an unsupported image engine")
-  image_id = normalize_image_id(image.get("immutable_id", ""))
-  tag = image.get("run_owned_tag")
-  if (not isinstance(tag, str) or tag != f"{IMAGE_NAME}:lifecycle-{receipt.get('run_id')}"):
-    raise ValueError("promotion receipt run-owned tag does not match its lifecycle run ID")
-  if image_id is None or not isinstance(tag, str) or not tag.startswith(
-      IMAGE_NAME + ":lifecycle-"):
-    raise ValueError("promotion receipt has invalid immutable image provenance")
-  if (cleanup.get("image_retained") is not True
-      or normalize_image_id(cleanup.get("retained_image_id", "")) != image_id):
-    raise ValueError("promotion receipt cleanup retention does not match the accepted image")
-  source = receipt.get("source")
-  if not isinstance(source, dict):
-    raise ValueError("promotion receipt lacks source provenance")
-  source_revision = source.get("source_revision")
-  source_hash = source.get("image_source_sha256")
-  source_file_count = source.get("image_source_file_count")
-  artifact_hash = source.get("image_artifacts_sha256")
-  artifact_file_count = source.get("image_artifact_file_count")
-  if (not isinstance(source_revision, str) or re.fullmatch(r"[0-9a-f]{40,64}", source_revision) is None
-      or not isinstance(source_hash, str) or re.fullmatch(r"[0-9a-f]{64}", source_hash) is None
-      or type(source_file_count) is not int or source_file_count < 1
-      or not isinstance(artifact_hash, str)
-      or re.fullmatch(r"[0-9a-f]{64}", artifact_hash) is None
-      or type(artifact_file_count) is not int or artifact_file_count != len(IMAGE_BUILD_ARTIFACT_FILES)):
-    raise ValueError("promotion receipt lacks complete image-input fingerprints")
-  revision_fingerprint = fingerprint_image_source_at_revision(source_revision)
-  if (revision_fingerprint["image_source_sha256"] != source_hash
-      or revision_fingerprint["image_source_file_count"] != source_file_count):
-    raise ValueError("promotion image source fingerprint does not match source revision")
-  return engine, tag, image_id, source_revision
-
-
-def promotion_image_provenance_matches(metadata: dict | None, receipt: object) -> bool:
-  if not isinstance(metadata, dict) or not isinstance(receipt, dict):
-    return False
-  image = receipt.get("image")
-  source = receipt.get("source")
-  if not isinstance(image, dict) or not isinstance(source, dict):
-    return False
-  labels = _image_labels(metadata)
-  return (
-      _normalize_image_metadata_id(metadata) == normalize_image_id(image.get("immutable_id", ""))
-      and labels.get("io.decent.image.repository") == "https://github.com/jetpen/decent-keycloak"
-      and labels.get("io.decent.image.component") == "decent-keycloak"
-      and labels.get("io.decent.image.role") == "wallet-provider"
-      and labels.get("io.decent.lifecycle.run-id") == receipt.get("run_id")
-      and labels.get("io.decent.image.source-revision") == source.get("source_revision")
-      and labels.get("io.decent.image.source-sha256") == source.get("image_source_sha256")
-      and labels.get("io.decent.image.artifacts-sha256") == source.get("image_artifacts_sha256"))
-
-
-def _normalize_image_metadata_id(metadata: dict) -> str | None:
-  return normalize_image_id(str(metadata.get("Id", "")))
-
-
-def is_trusted_promotion_revision(source_revision: str) -> bool:
-  if re.fullmatch(r"[0-9a-f]{40,64}", source_revision) is None:
-    return False
-  fetch = capture_command([
-      "git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"])
-  if fetch.returncode != 0:
-    return False
-  result = capture_command(["git", "merge-base", "--is-ancestor", source_revision, "origin/main"])
-  return result.returncode == 0
-
-
-def manifest_identity(raw_manifest: bytes, expected_image_id: str) -> tuple[str, str]:
-  try:
-    manifest = json.loads(raw_manifest)
-  except (json.JSONDecodeError, UnicodeDecodeError) as error:
-    raise ValueError("registry manifest is invalid") from error
-  config = manifest.get("config") if isinstance(manifest, dict) else None
-  config_digest = config.get("digest") if isinstance(config, dict) else None
-  if not isinstance(config_digest, str) or config_digest != expected_image_id:
-    raise ValueError("manifest image identity does not match accepted immutable ID")
-  return "sha256:" + hashlib.sha256(raw_manifest).hexdigest(), config_digest
-
-
-def validate_release_candidate_destination(destination: str) -> str:
-  if not isinstance(destination, str) or not destination.startswith("docker://"):
-    raise ValueError("destination must use the docker:// registry transport")
-  reference = destination[len("docker://"):]
-  pattern = (r"[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/"
-      r"[a-z0-9]+(?:[._/-][a-z0-9]+)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
-  if re.fullmatch(pattern, reference) is None or "@" in reference:
-    raise ValueError("destination must be a registry repository with an explicit tag and no credentials")
-  tag = reference.rsplit(":", 1)[1]
-  if "rc" not in tag.casefold() and "candidate" not in tag.casefold():
-    raise ValueError("destination tag must identify a release candidate")
-  return destination
-
-
-def immutable_registry_reference(destination: str, manifest_digest: str) -> str:
-  destination = validate_release_candidate_destination(destination)
-  if not isinstance(manifest_digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest) is None:
-    raise ValueError("registry manifest digest is invalid")
-  return destination[len("docker://"):] + "@" + manifest_digest
-
-
-def capture_binary_command(command: list[str]) -> subprocess.CompletedProcess[bytes]:
-  print("+ " + shlex.join(command), flush=True)
-  return subprocess.run(command, cwd=ROOT, capture_output=True, check=False)
-
-
-def run_promotion(receipt_path: str, destination: str, *, allow_publish: bool) -> int:
-  if not allow_publish:
-    print("promotion requires explicit --allow-publish authorization", file=sys.stderr)
-    return 2
-  try:
-    destination = validate_release_candidate_destination(destination)
-    path = Path(receipt_path).expanduser()
-    if not path.is_absolute():
-      path = ROOT / path
-    raw_receipt = path.read_bytes()
-    receipt = json.loads(raw_receipt)
-    engine, source_tag, image_id, source_revision = promotion_source_from_receipt(receipt)
-  except (OSError, json.JSONDecodeError, ValueError) as error:
-    print(f"promotion preflight failed: {type(error).__name__}: {error}", file=sys.stderr)
-    return 2
-  if not is_trusted_promotion_revision(source_revision):
-    print("promotion requires an image built from a commit already merged into origin/main", file=sys.stderr)
-    return 2
-  if not check_tool("container engine", [engine, "--version"], "version"):
-    return 2
-  if not check_tool("Skopeo", ["skopeo", "--version"], "skopeo version"):
-    return 2
-  info_command = ([engine, "info", "--format", "{{json .}}"] if engine == "docker"
-      else [engine, "info", "--format", "json"])
-  info = subprocess.run(info_command, cwd=ROOT, text=True, capture_output=True, check=False)
-  if info.returncode:
-    print("promotion preflight failed: container engine daemon is unavailable", file=sys.stderr)
-    return 2
-
-  promotion_id = uuid.uuid4().hex
-  temporary_tag = f"{IMAGE_NAME}:promotion-{promotion_id}"
-  promotion_path = ROOT / "target/lifecycle/promotions" / f"{promotion_id}.json"
-  promotion = {
-      "schema_version": 1,
-      "promotion_id": promotion_id,
-      "status": "failed",
-      "source_receipt_sha256": hashlib.sha256(raw_receipt).hexdigest(),
-      "source_image_id": image_id,
-      "source_run_tag": source_tag,
-      "destination": destination,
-      "steps": {"local_tag": "not_run", "local_manifest": "not_run",
-          "registry_copy": "not_run", "registry_readback": "not_run",
-          "temporary_tag_cleanup": "not_run"},
-  }
-  failure_code = 1
-  local_tag_created = False
-  try:
-    existing = capture_command(_image_inspect_command(engine, temporary_tag))
-    if existing.returncode == 0:
-      promotion["failure_category"] = "temporary_tag_collision"
-      failure_code = 2
-      return failure_code
-    source_check = capture_command(_image_inspect_command(engine, source_tag))
-    if source_check.returncode or normalize_image_id(source_check.stdout) != image_id:
-      promotion["failure_category"] = "retained_source_image_mismatch"
-      failure_code = 2
-      return failure_code
-    metadata = _image_metadata(engine, image_id)
-    if not promotion_image_provenance_matches(metadata, receipt):
-      promotion["failure_category"] = "retained_image_provenance_mismatch"
-      failure_code = 2
-      return failure_code
-    tag_command = _image_tag_command(engine, source_tag, temporary_tag)
-    if run(tag_command):
-      promotion["failure_category"] = "local_tag_failed"
-      failure_code = 1
-      return failure_code
-    local_tag_created = True
-    tagged = capture_command(_image_inspect_command(engine, temporary_tag))
-    if tagged.returncode or normalize_image_id(tagged.stdout) != image_id:
-      promotion["failure_category"] = "temporary_tag_identity_mismatch"
-      failure_code = 2
-      return failure_code
-    promotion["steps"]["local_tag"] = "pass"
-    transport = "containers-storage" if engine == "podman" else "docker-daemon"
-    local_manifest_result = capture_binary_command([
-        "skopeo", "inspect", "--raw", f"{transport}:{temporary_tag}"])
-    if local_manifest_result.returncode:
-      promotion["failure_category"] = "local_manifest_unavailable"
-      failure_code = 1
-      return failure_code
-    try:
-      source_manifest_digest, _ = manifest_identity(local_manifest_result.stdout, image_id)
-    except ValueError:
-      promotion["failure_category"] = "local_manifest_identity_mismatch"
-      failure_code = 2
-      return failure_code
-    promotion["source_manifest_digest"] = source_manifest_digest
-    promotion["steps"]["local_manifest"] = "pass"
-    if run(["skopeo", "copy", "--preserve-digests",
-        f"{transport}:{temporary_tag}", destination]):
-      promotion["failure_category"] = "registry_copy_failed"
-      failure_code = 1
-      return failure_code
-    promotion["steps"]["registry_copy"] = "pass"
-    manifest_result = capture_binary_command(["skopeo", "inspect", "--raw", destination])
-    if manifest_result.returncode:
-      promotion["failure_category"] = "registry_readback_failed"
-      failure_code = 1
-      return failure_code
-    try:
-      manifest_digest, config_digest = manifest_identity(manifest_result.stdout, image_id)
-    except ValueError:
-      promotion["failure_category"] = "registry_image_identity_mismatch"
-      failure_code = 2
-      return failure_code
-    if manifest_digest != promotion["source_manifest_digest"]:
-      promotion["failure_category"] = "registry_manifest_digest_mismatch"
-      failure_code = 2
-      return failure_code
-    promotion["registry_manifest_digest"] = manifest_digest
-    promotion["remote_config_digest"] = config_digest
-    promotion["steps"]["registry_readback"] = "pass"
-    promotion["status"] = "pass"
-    failure_code = 0
-  finally:
-    if local_tag_created:
-      cleanup = _image_remove(engine, temporary_tag, image_id)
-      promotion["steps"]["temporary_tag_cleanup"] = "pass" if cleanup == 0 else "fail"
-      if cleanup:
-        promotion["status"] = "fail"
-        promotion["failure_category"] = "temporary_tag_cleanup_failed"
-        failure_code = 2
-    else:
-      promotion["steps"]["temporary_tag_cleanup"] = "not_needed"
-    if failure_code and "failure_category" not in promotion:
-      promotion["failure_category"] = "promotion_failed"
-    write_receipt(promotion_path, promotion)
-    print(f"promotion receipt: {promotion_path}")
-    if failure_code == 0:
-      print("promotion immutable reference: " + immutable_registry_reference(
-          destination, promotion["registry_manifest_digest"]))
-  return failure_code
-
-
 def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   subparsers = parser.add_subparsers(dest="action", required=True)
@@ -1519,7 +1058,10 @@ def main(argv: list[str] | None = None) -> int:
   subparsers.add_parser("verify-surefire", help="require nonempty passing Surefire reports")
   subparsers.add_parser("verify-provider", help="verify production provider SPI registration")
   subparsers.add_parser("diff-check", help="validate committed-base, staged, unstaged and untracked whitespace")
-  run_parser = subparsers.add_parser("run", help="run a named lifecycle profile")
+  run_parser = subparsers.add_parser(
+      "run",
+      help="legacy profile entrypoint; offline/ci delegate to keycloakctl acceptance",
+      description="legacy profile entrypoint; offline/ci delegate to keycloakctl acceptance")
   run_parser.add_argument("profile", choices=sorted(PROFILES))
   run_parser.add_argument("--plan", action="store_true", help="print the plan without running it")
   run_parser.add_argument("--json", action="store_true", help="emit plan as JSON")
@@ -1528,8 +1070,8 @@ def main(argv: list[str] | None = None) -> int:
                           help="allow the Podman engine to pull pinned base images")
   run_parser.add_argument("--retain-image", action="store_true",
                           help="explicitly retain this run's immutable local image after receipt finalization")
-  promote_parser = subparsers.add_parser("promote", help="promote an accepted image built from a commit merged into origin/main")
-  promote_parser.add_argument("--receipt", required=True, help="successful wallet-login-qualification lifecycle receipt")
+  promote_parser = subparsers.add_parser("promote", help="compatibility alias for ./keycloakctl promote")
+  promote_parser.add_argument("--receipt", required=True, help="successful keycloakctl wallet-login qualification receipt")
   promote_parser.add_argument("--destination", required=True, help="explicit docker:// registry/repository:rc-tag")
   promote_parser.add_argument("--allow-publish", action="store_true", required=True,
                               help="authorize publishing this exact accepted image digest")
@@ -1552,13 +1094,21 @@ def main(argv: list[str] | None = None) -> int:
   if args.action == "diff-check":
     return diff_check()
   if args.action == "promote":
-    return run_promotion(args.receipt, args.destination, allow_publish=args.allow_publish)
+    return keycloakctl_cli.main([
+        "promote", "--receipt", args.receipt, "--destination", args.destination,
+        "--allow-publish"])
+  if args.profile == "remote-test-host" and not PROFILES[args.profile].get("enabled", True):
+    parser.error(f"legacy {args.profile} is disabled; use {PROFILES[args.profile]['replacement']}")
   if args.profile in {"wallet-login-qualification", "remote-test-host"} and not args.allow_live:
     parser.error(f"{args.profile} requires explicit --allow-live authorization")
   if args.profile == "wallet-login-qualification":
     parser.error("legacy wallet-login-qualification is disabled; use the run-intent-bound "
         "./keycloakctl wallet-login-qualification command")
-  execution_plan = plan(args.profile, retain_image=args.retain_image)
+  try:
+    execution_plan = plan(args.profile, retain_image=args.retain_image,
+        pull_base_images=args.pull_base_images if args.profile in {"offline", "ci"} else False)
+  except ValueError as exc:
+    parser.error(str(exc))
   if args.plan:
     print(json.dumps(execution_plan, sort_keys=True) if args.json else "\n".join(
       f"{step['name']}: {shlex.join(step['command']) if 'command' in step else step['action']}"
@@ -1568,6 +1118,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.error("--json is only valid with --plan")
   return run_profile(args.profile, pull_base=args.pull_base_images,
       retain_image=args.retain_image)
+
+
+def run_profile(profile: str, *, pull_base: bool = False, retain_image: bool = False) -> int:
+  """Preserve the direct-call seam while delegating supported profiles to keycloakctl."""
+  if profile in {"offline", "ci"}:
+    arguments = ["acceptance", "--profile", profile]
+    if pull_base:
+      arguments.append("--pull-base-images")
+    return keycloakctl_cli.main(arguments)
+  return _run_legacy_profile(profile, pull_base=pull_base, retain_image=retain_image)
 
 
 if __name__ == "__main__":

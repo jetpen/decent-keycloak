@@ -1,4 +1,4 @@
-"""Tailnet-only transfer and target-side lifecycle for remote Keycloak smoke runs."""
+"""Retired tailnet lifecycle implementation kept for offline characterization only."""
 
 import base64
 import json
@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import NoReturn
 
 RUN_ID_RE = re.compile(r"[0-9a-f]{32}")
 IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
@@ -99,7 +100,7 @@ def target_helper_command(target: str, operation: str, run_id: str,
       shlex.join(["python3", "-c", command, *arguments])]
 
 
-def run_target(target: str, operation: str, run_id: str, image_id: str,
+def _legacy_run_target(target: str, operation: str, run_id: str, image_id: str,
     *, host: str, source_ref: str | None = None, input_stream=None) -> dict:
   command = target_helper_command(target, operation, run_id, image_id,
       host=host, source_ref=source_ref)
@@ -123,7 +124,7 @@ def run_target(target: str, operation: str, run_id: str, image_id: str,
   return value
 
 
-def transfer_image(target: str, host: str, image_id: str, run_id: str) -> dict:
+def _legacy_transfer_image(target: str, host: str, image_id: str, run_id: str) -> dict:
   validate_identity(run_id, image_id)
   validate_target(target, host)
   source_ref = source_tag(run_id)
@@ -165,7 +166,7 @@ def transfer_image(target: str, host: str, image_id: str, run_id: str) -> dict:
       save.wait()
 
 
-def probe_discovery(host: str, *, attempts: int = 40, interval: float = 3.0) -> dict:
+def _legacy_probe_discovery(host: str, *, attempts: int = 40, interval: float = 3.0) -> dict:
   validate_host(host)
   host = host.rstrip(".")
   if type(attempts) is not int or attempts < 1 or attempts > 120:
@@ -423,7 +424,7 @@ def _target_operation(operation: str, run_id: str, image_id: str,
   raise RuntimeError("unknown_target_operation")
 
 
-def target_main(argv=None) -> int:
+def _legacy_target_main(argv=None) -> int:
   args = sys.argv[1:] if argv is None else argv
   try:
     if len(args) not in (4, 5):
@@ -443,7 +444,7 @@ def target_main(argv=None) -> int:
     return 2
 
 
-def remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
+def _legacy_remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
     *, on_step=None) -> dict:
   validate_identity(run_id, image_id)
   validate_target(target, host)
@@ -452,20 +453,20 @@ def remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
   failure = None
   current_step = "remote-image-transfer"
   try:
-    transfer_image(target, host, image_id, run_id)
+    _legacy_transfer_image(target, host, image_id, run_id)
     transferred = True
     facts["transfer"] = {"status": "pass"}
     if on_step:
       on_step(current_step, "pass", None)
 
     current_step = "remote-deploy"
-    run_target(target, "deploy", run_id, image_id, host=host)
+    _legacy_run_target(target, "deploy", run_id, image_id, host=host)
     facts["deploy"] = {"status": "pass"}
     if on_step:
       on_step(current_step, "pass", None)
 
     current_step = "remote-oidc-discovery"
-    facts["discovery"] = probe_discovery(host)
+    facts["discovery"] = _legacy_probe_discovery(host)
     if on_step:
       on_step(current_step, "pass", None)
   except Exception as error:
@@ -481,7 +482,7 @@ def remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
   finally:
     if transferred:
       try:
-        run_target(target, "teardown", run_id, image_id, host=host)
+        _legacy_run_target(target, "teardown", run_id, image_id, host=host)
         facts["teardown"] = {"status": "pass"}
         if on_step:
           on_step("remote-teardown", "pass", None)
@@ -493,6 +494,38 @@ def remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
         if failure is None:
           raise RuntimeError("remote_teardown_unverified") from cleanup_error
   return facts
+
+
+def _retired_operation() -> NoReturn:
+  raise RuntimeError("legacy remote-test-host operation is retired")
+
+
+def run_target(target: str, operation: str, run_id: str, image_id: str,
+    *, host: str, source_ref: str | None = None, input_stream=None) -> dict:
+  """Fail closed instead of starting the retired remote target helper."""
+  _retired_operation()
+
+
+def transfer_image(target: str, host: str, image_id: str, run_id: str) -> dict:
+  """Fail closed instead of transferring through the retired helper."""
+  _retired_operation()
+
+
+def probe_discovery(host: str, *, attempts: int = 40, interval: float = 3.0) -> dict:
+  """Retire the old-origin probe; use keycloakctl's run-intent-bound readiness check."""
+  _retired_operation()
+
+
+def remote_lifecycle(target: str, host: str, run_id: str, image_id: str,
+    *, on_step=None) -> dict:
+  """Fail closed instead of running the retired transfer/deploy/probe sequence."""
+  _retired_operation()
+
+
+def target_main(argv=None) -> int:
+  """Return a fixed non-operational response to embedded legacy target calls."""
+  print(json.dumps({"ok": False, "category": "legacy_remote_test_host_retired"}), flush=True)
+  return 2
 
 
 if __name__ == "__main__":

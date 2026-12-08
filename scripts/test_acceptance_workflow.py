@@ -34,7 +34,7 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     self.assertEqual([
         "python -m pip install --require-hashes -r requirements/issue8-oidc.lock",
         "mvn --batch-mode --no-transfer-progress package",
-        "./keycloakctl acceptance --profile offline",
+        "./keycloakctl acceptance --profile ci",
         "|",
     ], run_commands)
     diagnostic, upload = workflow.split("      - name: Diagnose local preflight failure (sanitized)\n", 1)[1].split(
@@ -98,11 +98,11 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     self.assertNotIn("CONTAINER_ENGINE:", workflow)
     self.assertIn("- name: Run keycloakctl acceptance stages", workflow)
 
-  def test_acceptance_workflow_uses_the_shared_offline_profile(self):
+  def test_acceptance_workflow_uses_the_shared_ci_profile(self):
     workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
     local_gates = (ROOT / "scripts/keycloakctl_local_gates.py").read_text()
 
-    self.assertIn("run: ./keycloakctl acceptance --profile offline", workflow)
+    self.assertIn("run: ./keycloakctl acceptance --profile ci", workflow)
     self.assertIn('"scripts.test_keycloakctl"', local_gates)
     self.assertIn('"scripts.test_keycloakctl_promote"', local_gates)
     self.assertIn('"scripts.test_lifecycle"', local_gates)

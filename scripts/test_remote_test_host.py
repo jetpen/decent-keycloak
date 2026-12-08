@@ -3,12 +3,42 @@
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest import mock
 
 from scripts import remote_test_host
 
 
 class RemoteTestHostContractTests(unittest.TestCase):
+  def test_public_remote_operations_refuse_before_network_or_subprocess(self):
+    run_id = "a" * 32
+    image_id = "sha256:" + "b" * 64
+    with mock.patch.object(remote_test_host.subprocess, "run") as run, \
+        mock.patch.object(remote_test_host.subprocess, "Popen") as popen, \
+        mock.patch.object(remote_test_host.urllib.request, "urlopen") as urlopen:
+      for operation in (
+          lambda: remote_test_host.run_target("ben@host.tailnet.invalid", "deploy",
+              run_id, image_id, host="host.tailnet.invalid"),
+          lambda: remote_test_host.transfer_image(
+              "ben@host.tailnet.invalid", "host.tailnet.invalid", image_id, run_id),
+          lambda: remote_test_host.probe_discovery("host.tailnet.invalid", attempts=1),
+          lambda: remote_test_host.remote_lifecycle(
+              "ben@host.tailnet.invalid", "host.tailnet.invalid", run_id, image_id)):
+        with self.subTest(operation=operation):
+          with self.assertRaisesRegex(RuntimeError, "legacy remote-test-host operation is retired"):
+            operation()
+      stdout = StringIO()
+      with redirect_stdout(stdout):
+        target_status = remote_test_host.target_main([
+            "deploy", run_id, image_id, "host.tailnet.invalid"])
+      self.assertEqual(2, target_status)
+      self.assertEqual({"ok": False, "category": "legacy_remote_test_host_retired"},
+          remote_test_host.json.loads(stdout.getvalue()))
+    run.assert_not_called()
+    popen.assert_not_called()
+    urlopen.assert_not_called()
+
   def test_run_scoped_target_tag_never_overwrites_latest(self):
     tag = remote_test_host.target_tag("a" * 32)
     self.assertEqual("decent-keycloak:lifecycle-" + "a" * 32, tag)
@@ -34,7 +64,7 @@ class RemoteTestHostContractTests(unittest.TestCase):
     result = subprocess.run([sys.executable, *remote_args[1:]],
         text=True, capture_output=True, check=False)
     self.assertEqual(2, result.returncode)
-    self.assertEqual({"ok": False, "category": "unknown_target_operation"},
+    self.assertEqual({"ok": False, "category": "legacy_remote_test_host_retired"},
         remote_test_host.json.loads(result.stdout))
     self.assertNotIn("Traceback", result.stderr)
 
@@ -68,14 +98,14 @@ class RemoteTestHostContractTests(unittest.TestCase):
       if isinstance(result, Exception):
         raise result
       return result
-    with unittest.mock.patch.object(remote_test_host, "transfer_image",
+    with mock.patch.object(remote_test_host, "_legacy_transfer_image",
         side_effect=lambda *_args: record("transfer")), \
-        unittest.mock.patch.object(remote_test_host, "run_target",
+        mock.patch.object(remote_test_host, "_legacy_run_target",
             side_effect=lambda _target, operation, *_args, **_kwargs: record(operation)), \
-        unittest.mock.patch.object(remote_test_host, "probe_discovery",
+        mock.patch.object(remote_test_host, "_legacy_probe_discovery",
             side_effect=lambda _host: record("probe", RuntimeError("probe failed"))):
       with self.assertRaisesRegex(RuntimeError, "probe failed"):
-        remote_test_host.remote_lifecycle("ben@host", "host", "a" * 32,
+        remote_test_host._legacy_remote_lifecycle("ben@host", "host", "a" * 32,
             "sha256:" + "b" * 64)
     self.assertEqual(["transfer", "deploy", "probe", "teardown"], calls)
 
@@ -85,11 +115,11 @@ class RemoteTestHostContractTests(unittest.TestCase):
       calls.append((name, status))
       if name == "remote-image-transfer" and status == "pass":
         raise OSError("receipt write failed")
-    with mock.patch.object(remote_test_host, "transfer_image", return_value={}), \
-        mock.patch.object(remote_test_host, "run_target",
+    with mock.patch.object(remote_test_host, "_legacy_transfer_image", return_value={}), \
+        mock.patch.object(remote_test_host, "_legacy_run_target",
             side_effect=lambda _target, operation, *_args, **_kwargs: calls.append((operation, "called"))):
       with self.assertRaisesRegex(OSError, "receipt write failed"):
-        remote_test_host.remote_lifecycle("ben@host.tailnet.invalid", "host.tailnet.invalid",
+        remote_test_host._legacy_remote_lifecycle("ben@host.tailnet.invalid", "host.tailnet.invalid",
             "a" * 32, "sha256:" + "b" * 64, on_step=record_step)
     self.assertIn(("teardown", "called"), calls)
     self.assertIn(("remote-teardown", "pass"), calls)
@@ -153,7 +183,7 @@ class RemoteTestHostContractTests(unittest.TestCase):
     with mock.patch.object(remote_test_host.urllib.request, "urlopen",
         side_effect=[OSError("not ready"), Response()]) as open_url, \
         mock.patch("time.sleep") as sleep:
-      result = remote_test_host.probe_discovery(host, attempts=2)
+      result = remote_test_host._legacy_probe_discovery(host, attempts=2)
     self.assertEqual({"http_status": 200, "issuer_matches": True}, result)
     self.assertEqual(2, open_url.call_count)
     sleep.assert_called_once()
@@ -227,7 +257,7 @@ class RemoteTestHostContractTests(unittest.TestCase):
     result = remote_test_host.subprocess.CompletedProcess([], 0, output, b"")
     with mock.patch.object(remote_test_host.subprocess, "run", return_value=result):
       with self.assertRaisesRegex(RuntimeError, "readback_incomplete"):
-        remote_test_host.run_target("ben@host.tailnet.invalid", "teardown",
+        remote_test_host._legacy_run_target("ben@host.tailnet.invalid", "teardown",
             "a" * 32, "sha256:" + "b" * 64, host="host.tailnet.invalid")
 
   def test_target_identity_mismatch_prevents_any_teardown_inspection(self):

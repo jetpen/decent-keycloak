@@ -1,14 +1,12 @@
 """Public contract tests for the repository lifecycle CLI."""
 
 import hashlib
-import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -19,8 +17,6 @@ from scripts import keycloakctl_local_gates
 from scripts import lifecycle
 from scripts import keycloakctl_cli
 from scripts import wallet_login_live_e2e as probe
-from scripts.lifecycle import _engine_command, image_smoke_command, normalize_image_id
-
 
 ROOT = Path(__file__).parents[1]
 CLI = ROOT / "scripts" / "lifecycle.py"
@@ -35,6 +31,45 @@ class LifecycleCliTest(unittest.TestCase):
         capture_output=True,
         check=False,
     )
+
+  def test_legacy_run_help_identifies_acceptance_delegation(self):
+    result = self.run_cli("run", "--help")
+    self.assertEqual(0, result.returncode, result.stderr)
+    self.assertIn("legacy profile entrypoint; offline/ci delegate to keycloakctl acceptance", result.stdout)
+
+  def test_legacy_offline_cli_dispatches_to_keycloakctl_acceptance(self):
+    with mock.patch.object(keycloakctl_cli, "main", return_value=0) as owner:
+      self.assertEqual(0, lifecycle.main(["run", "offline", "--retain-image"]))
+    owner.assert_called_once_with(["acceptance", "--profile", "offline"])
+
+  def test_legacy_direct_offline_runner_dispatches_to_keycloakctl_acceptance(self):
+    with tempfile.TemporaryDirectory() as temporary, \
+        mock.patch.object(lifecycle, "ROOT", Path(temporary)), \
+        mock.patch.object(lifecycle, "fingerprint_source", return_value={}), \
+        mock.patch.object(lifecycle, "local_source_provenance", return_value={}), \
+        mock.patch.object(lifecycle, "preflight", return_value=2), \
+        mock.patch.object(keycloakctl_cli, "main", return_value=0) as owner:
+      self.assertEqual(0, lifecycle.run_profile("offline"))
+    owner.assert_called_once_with(["acceptance", "--profile", "offline"])
+
+  def test_legacy_ci_cli_dispatches_to_keycloakctl_acceptance(self):
+    with mock.patch.object(keycloakctl_cli, "main", return_value=0) as owner:
+      self.assertEqual(0, lifecycle.main(["run", "ci"]))
+    owner.assert_called_once_with(["acceptance", "--profile", "ci"])
+
+  def test_legacy_pull_base_option_keeps_its_compatibility_runner(self):
+    with mock.patch.object(lifecycle, "run_profile", return_value=0) as legacy_runner, \
+        mock.patch.object(keycloakctl_cli, "main") as owner:
+      self.assertEqual(0, lifecycle.main(["run", "offline", "--pull-base-images"]))
+    legacy_runner.assert_called_once_with("offline", pull_base=True, retain_image=False)
+    owner.assert_not_called()
+
+  def test_legacy_pull_base_option_dispatches_to_keycloakctl_acceptance(self):
+    with mock.patch.object(keycloakctl_cli, "main", return_value=0) as owner, \
+        mock.patch.object(lifecycle, "_run_legacy_profile") as legacy_runner:
+      self.assertEqual(0, lifecycle.run_profile("offline", pull_base=True))
+    owner.assert_called_once_with(["acceptance", "--profile", "offline", "--pull-base-images"])
+    legacy_runner.assert_not_called()
 
   def test_wallet_login_legacy_profile_refuses_before_lifecycle_adapters(self):
     stderr = StringIO()
@@ -85,282 +120,6 @@ class LifecycleCliTest(unittest.TestCase):
     legacy_tool_check.assert_not_called()
     legacy_java_check.assert_not_called()
 
-  def test_local_provenance_failure_writes_a_preflight_failure_receipt(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      with mock.patch.object(lifecycle, "ROOT", root), \
-          mock.patch.object(lifecycle, "preflight", return_value=0), \
-          mock.patch.object(lifecycle, "fingerprint_source", return_value={"image_source_sha256": "a" * 64,
-              "image_source_file_count": 12}), \
-          mock.patch.object(lifecycle, "local_source_provenance",
-              side_effect=RuntimeError("local source provenance unavailable")), \
-          mock.patch.object(lifecycle, "container_engine", return_value="podman"), \
-          redirect_stdout(StringIO()):
-        self.assertEqual(2, lifecycle.run_profile("ci"))
-      receipts = list((root / "target/lifecycle/evidence").glob("*.json"))
-      self.assertEqual(1, len(receipts))
-      receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
-      self.assertEqual(2, receipt["exit_code"])
-      self.assertEqual("fail", receipt["steps"]["preflight"]["status"])
-      self.assertEqual("source_provenance_unavailable", receipt["steps"]["preflight"]["detail"])
-      self.assertEqual("unavailable", receipt["source"]["provenance_status"])
-      self.assertEqual("pass", receipt["steps"]["teardown"]["status"])
-
-  def test_local_source_provenance_preserves_git_execution_errors(self):
-    with mock.patch("scripts.keycloakctl_source.subprocess.run",
-        side_effect=FileNotFoundError("git")):
-      with self.assertRaisesRegex(RuntimeError, "provenance unavailable"):
-        lifecycle.local_source_provenance()
-
-  def test_wheelhouse_extract_rejects_nonflat_members_without_writing_outside_destination(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      valid_archive = root / "valid.tar.gz"
-      source = root / "resolver-1.0-py3-none-any.whl"
-      source.write_bytes(b"wheel bytes")
-      source_distribution = root / "resolver-src-1.0.tar.gz"
-      source_distribution.write_bytes(b"source distribution")
-      with tarfile.open(valid_archive, "w:gz") as archive:
-        archive.add(source, arcname=source.name)
-        archive.add(source_distribution, arcname=source_distribution.name)
-      extracted = root / "extracted"
-      self.assertEqual(0, lifecycle.extract_verified_wheelhouse(valid_archive, extracted))
-      self.assertEqual(b"wheel bytes", (extracted / source.name).read_bytes())
-      self.assertEqual(b"source distribution", (extracted / source_distribution.name).read_bytes())
-
-      malicious_archive = root / "malicious.tar.gz"
-      with tarfile.open(malicious_archive, "w:gz") as archive:
-        member = tarfile.TarInfo("../escape.whl")
-        member.size = 4
-        archive.addfile(member, io.BytesIO(b"evil"))
-      rejected = root / "rejected"
-      self.assertEqual(2, lifecycle.extract_verified_wheelhouse(malicious_archive, rejected))
-      self.assertFalse(rejected.exists())
-      self.assertFalse((root.parent / "escape.whl").exists())
-
-  def test_issue61_native_role_contract_is_in_canonical_python_suite(self):
-    self.assertIn("scripts.test_issue61_native_roles", lifecycle.PYTHON_TESTS)
-    self.assertIn("scripts.test_keycloakctl_publish", lifecycle.PYTHON_TESTS)
-
-  def test_python_suite_fetches_hash_locked_wheels_then_installs_offline(self):
-    self.assertEqual(lifecycle.PYTHON_TESTS, keycloakctl_local_gates.PYTHON_TESTS)
-    with mock.patch.object(keycloakctl_local_gates, "run", return_value=0) as run, \
-        mock.patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0) as extract, \
-        mock.patch.object(keycloakctl_local_gates.subprocess, "run", return_value=subprocess.CompletedProcess(
-            [], 0, "Ran 21 tests in 0.5s\\n", "")) as suite_run:
-      self.assertEqual(0, keycloakctl_local_gates.run_python_tests())
-
-    self.assertEqual([sys.executable, "-m", "unittest", *keycloakctl_local_gates.PYTHON_TESTS, "-q"],
-                     suite_run.call_args.args[0])
-    calls = run.call_args_list
-    commands = [call.args[0] for call in calls]
-    source_fetch = next(command for command in commands if "--materialize-sources" in command)
-    binary_fetch = next(command for command in commands if "--materialize-binary-dependencies" in command)
-    verify = next(command for command in commands if "container/verify_resolver_runtime_inputs.py" in command)
-    oidc_download = next(command for command in commands if command[1:3] == ["-m", "pip"]
-                         and "download" in command)
-    oidc_install = next(command for command in commands if command[1:3] == ["-m", "pip"]
-                         and "install" in command and command[-1:] == ["requirements/issue8-oidc.lock"])
-    resolver_install = next(command for command in commands if command[1:3] == ["-m", "pip"]
-                            and "install" in command
-                            and command[-1:] == ["container/resolver-requirements.lock.txt"])
-
-    self.assertIn("--dependencies", verify)
-    self.assertIn("--require-hashes", oidc_download)
-    self.assertIn("--only-binary=:all:", oidc_download)
-    self.assertIn("https://pypi.org/simple", oidc_download)
-    for install in (resolver_install, oidc_install):
-      self.assertIn("--no-index", install)
-      self.assertIn("--find-links", install)
-      self.assertIn("--require-hashes", install)
-    self.assertLess(commands.index(source_fetch), commands.index(binary_fetch))
-    self.assertLess(commands.index(binary_fetch), commands.index(oidc_download))
-    self.assertLess(commands.index(oidc_download), commands.index(oidc_install))
-    self.assertEqual(1, extract.call_count)
-    self.assertFalse(any("resolver-wheelhouse.tar.gz" in str(path) for path in ROOT.rglob("resolver-wheelhouse.tar.gz")))
-
-  def test_python_suite_timeout_fails_closed_and_cleans_temp(self):
-    created = []
-    timeout_values = []
-    original_temporary_directory = tempfile.TemporaryDirectory
-
-    def track_temporary_directory(*args, **kwargs):
-      temporary = original_temporary_directory(*args, **kwargs)
-      created.append(Path(temporary.name))
-      return temporary
-
-    def timeout_suite(command, **kwargs):
-      timeout_values.append(kwargs.get("timeout"))
-      raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
-
-    with (
-        mock.patch.object(keycloakctl_local_gates, "run", return_value=0),
-        mock.patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0),
-        mock.patch.object(keycloakctl_local_gates.tempfile, "TemporaryDirectory", side_effect=track_temporary_directory),
-        mock.patch.object(keycloakctl_local_gates.subprocess, "run", side_effect=timeout_suite),
-    ):
-      try:
-        result = lifecycle.run_python_tests()
-      except subprocess.TimeoutExpired:
-        result = "raised"
-
-    self.assertEqual(124, result)
-    self.assertEqual([900], timeout_values)
-    self.assertEqual(1, len(created))
-    self.assertFalse(created[0].exists())
-
-  def test_java_21_detection_accepts_any_java_21_patch_and_rejects_other_majors(self):
-    self.assertTrue(lifecycle.java_21_runtime("openjdk version \"21.0.13\" 2026-10-20\n"))
-    self.assertTrue(lifecycle.java_21_runtime("openjdk version \"21\" 2026-10-20\n"))
-    self.assertTrue(lifecycle.java_21_runtime("Keycloak 26.8.0\nJVM: 21.0.13+9-LTS\n"))
-    self.assertFalse(lifecycle.java_21_runtime("openjdk version \"17.0.13\" 2026-10-20\n"))
-    self.assertFalse(lifecycle.java_21_runtime("openjdk version \"27.0.1\" 2026-10-21\n"))
-    self.assertFalse(lifecycle.java_21_runtime("Keycloak 26.8.0\nJVM: 17.0.13\n"))
-
-  def test_podman_and_docker_image_ids_are_normalized(self):
-    raw_id = "a" * 64
-    self.assertEqual(f"sha256:{raw_id}", normalize_image_id(raw_id))
-    image_id = normalize_image_id(f"sha256:{raw_id}")
-    self.assertIsNotNone(image_id)
-    assert image_id is not None
-    self.assertEqual(f"sha256:{raw_id}", image_id)
-    self.assertIsNone(normalize_image_id("short-id"))
-    self.assertEqual(
-        ["podman", "run", "--rm", "--entrypoint", "/opt/keycloak/bin/kc.sh",
-         f"sha256:{raw_id}", "--version"],
-        image_smoke_command("podman", image_id),
-    )
-
-  def test_both_container_engines_receive_the_run_scoped_dependency_context(self):
-    sources = Path("/run/source-checkouts")
-    dependencies = Path("/run/binary-dependencies")
-    for engine in ("docker", "podman"):
-      command = _engine_command(engine, "candidate", sources, dependencies, run_id="e" * 32)
-      self.assertIn(f"binary-dependencies={dependencies}", command)
-      self.assertIn(f"identity-src={sources / 'identity'}", command)
-      self.assertIn(f"registry-src={sources / 'registry'}", command)
-
-  def test_both_build_engines_label_every_build_stage_with_the_run_owner(self):
-    sources = Path("/run/source-checkouts")
-    dependencies = Path("/run/binary-dependencies")
-    run_id = "e" * 32
-    for engine in ("docker", "podman"):
-      command = _engine_command(engine, "candidate", sources, dependencies, run_id=run_id,
-          source_revision="f" * 40, source_sha256="a" * 64, artifacts_sha256="b" * 64)
-      self.assertIn(f"LIFECYCLE_RUN_ID={run_id}", command)
-      self.assertIn("SOURCE_REVISION=" + "f" * 40, command)
-      self.assertIn("IMAGE_SOURCE_SHA256=" + "a" * 64, command)
-      self.assertIn("IMAGE_ARTIFACTS_SHA256=" + "b" * 64, command)
-      self.assertIn("--build-arg", command)
-      self.assertEqual([engine, "image", "rm", "sha256:" + "a" * 64],
-          lifecycle._image_remove_command(engine, "sha256:" + "a" * 64))
-      self.assertEqual([engine, "image", "rm", "tag"],
-          lifecycle._image_remove_tag_command(engine, "tag"))
-      self.assertEqual([engine, "image", "tag", "source", "target"],
-          lifecycle._image_tag_command(engine, "source", "target"))
-      self.assertEqual([engine, "image", "ls", "--all", "--no-trunc", "--quiet"],
-          lifecycle._image_inventory_command(engine))
-
-    dockerfile = (ROOT / "container/Dockerfile").read_text()
-    stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
-    labels = [line for line in dockerfile.splitlines()
-              if "io.decent.lifecycle.run-id" in line]
-    self.assertEqual(len(stages), len(labels), "every Dockerfile stage must carry the run owner label")
-    for argument in ("ARG SOURCE_REVISION", "ARG IMAGE_SOURCE_SHA256", "ARG IMAGE_ARTIFACTS_SHA256"):
-      self.assertEqual(len(stages), dockerfile.count(argument),
-          f"every Dockerfile stage must require {argument}")
-    self.assertEqual(len(stages), dockerfile.count('case "$IMAGE_SOURCE_SHA256"'))
-    self.assertEqual(len(stages), dockerfile.count('case "$IMAGE_ARTIFACTS_SHA256"'))
-    self.assertNotIn("IMAGE_SOURCE_SHA256=unknown", dockerfile)
-    self.assertNotIn("IMAGE_ARTIFACTS_SHA256=unknown", dockerfile)
-
-  def test_fingerprint_source_ignores_docs_lifecycle_and_project_configuration(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      source = root / "src/main/java/example/Provider.java"
-      for relative in lifecycle.IMAGE_SOURCE_FILES:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("image input\n")
-      source.parent.mkdir(parents=True, exist_ok=True)
-      source.write_text("source code\n")
-      excluded = (root / "README.md", root / "scripts/lifecycle.py", root / "pom.xml",
-          root / "container/resolver-runtime.lock.json")
-      for path in excluded:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("excluded input\n")
-      with mock.patch.object(lifecycle, "ROOT", root):
-        baseline = lifecycle.fingerprint_source()
-        self.assertEqual({"image_source_sha256", "image_source_file_count"}, set(baseline))
-        self.assertEqual(12, baseline["image_source_file_count"])
-        for path in excluded:
-          path.write_text("changed but excluded\n")
-        self.assertEqual(baseline, lifecycle.fingerprint_source())
-        source.write_text("changed image input\n")
-        self.assertNotEqual(baseline["image_source_sha256"],
-            lifecycle.fingerprint_source()["image_source_sha256"])
-
-  def test_fingerprint_source_includes_target_specific_artifacts_and_cli_reports_hashes(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      for relative in lifecycle.IMAGE_SOURCE_FILES:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("source input" + chr(10))
-      artifact_files = sorted({relative for files in lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET.values()
-          for relative in files})
-      for relative in artifact_files:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("compiled jar" + chr(10))
-      config_schema = root / "config/keycloakctl/config.schema.json"
-      config_schema.parent.mkdir(parents=True, exist_ok=True)
-      config_schema.write_bytes((ROOT / "config/keycloakctl/config.schema.json").read_bytes())
-      with mock.patch.object(lifecycle, "ROOT", root), \
-          mock.patch.object(keycloakctl_cli, "ROOT", root):
-        before_build = lifecycle.fingerprint_source()
-        runtime = lifecycle.fingerprint_source(include_build_artifacts=True)
-        issue6 = lifecycle.fingerprint_source(include_build_artifacts=True,
-            image_target="issue6-postconsume-test-runtime")
-        issue7 = lifecycle.fingerprint_source(include_build_artifacts=True,
-            image_target="issue7-store-recovery-test-runtime")
-        self.assertEqual(3, runtime["image_artifact_file_count"])
-        self.assertEqual(4, issue6["image_artifact_file_count"])
-        self.assertEqual(4, issue7["image_artifact_file_count"])
-        self.assertNotIn("image_artifacts_sha256", before_build)
-        test_artifact = root / lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET[
-            "issue6-postconsume-test-runtime"][-1]
-        test_artifact.write_text("different compiled injector jar" + chr(10))
-        changed_issue6 = lifecycle.fingerprint_source(include_build_artifacts=True,
-            image_target="issue6-postconsume-test-runtime")
-        unchanged_runtime = lifecycle.fingerprint_source(include_build_artifacts=True)
-        self.assertNotEqual(issue6["image_artifacts_sha256"],
-            changed_issue6["image_artifacts_sha256"])
-        self.assertEqual(runtime["image_artifacts_sha256"],
-            unchanged_runtime["image_artifacts_sha256"])
-        for target in lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET:
-          output = StringIO()
-          with redirect_stdout(output):
-            self.assertEqual(0, keycloakctl_cli.main([
-                "image-fingerprints", "--target", target, "--field", "image_artifacts_sha256"]))
-          self.assertRegex(output.getvalue().strip(), r"^[0-9a-f]{64}$")
-
-  def test_image_fingerprint_fails_closed_when_target_artifact_is_missing(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      for relative in lifecycle.IMAGE_SOURCE_FILES:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("source input" + chr(10))
-      for relative in lifecycle.IMAGE_BUILD_ARTIFACTS_BY_TARGET["runtime"]:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("runtime artifact" + chr(10))
-      with mock.patch.object(lifecycle, "ROOT", root):
-        with self.assertRaisesRegex(RuntimeError, "required container image artifact"):
-          lifecycle.fingerprint_source(include_build_artifacts=True,
-              image_target="issue6-postconsume-test-runtime")
-
   def test_preflight_runs_before_evidence_directory_is_created(self):
     with tempfile.TemporaryDirectory() as temporary:
       root = Path(temporary)
@@ -375,7 +134,7 @@ class LifecycleCliTest(unittest.TestCase):
           mock.patch.object(lifecycle, "fingerprint_source", return_value={}), \
           mock.patch.object(lifecycle, "local_source_provenance",
               return_value={"source_revision": "c" * 40, "worktree_clean": False}):
-        result = lifecycle.run_profile("offline")
+        result = lifecycle._run_legacy_profile("offline")
 
       self.assertEqual(2, result)
       receipts = list(evidence.glob("*.json"))
@@ -393,7 +152,7 @@ class LifecycleCliTest(unittest.TestCase):
               return_value={"source_revision": "c" * 40, "worktree_clean": False}), \
           mock.patch.object(lifecycle, "container_engine", return_value="docker"), \
           mock.patch.object(lifecycle, "run", side_effect=KeyboardInterrupt):
-        result = lifecycle.run_profile("offline")
+        result = lifecycle._run_legacy_profile("offline")
 
       self.assertEqual(130, result)
       receipt = json.loads(next((root / "target/lifecycle/evidence").glob("*.json")).read_text())
@@ -415,7 +174,7 @@ class LifecycleCliTest(unittest.TestCase):
           mock.patch.object(lifecycle, "verify_surefire", return_value=0), \
           mock.patch.object(lifecycle, "run_python_tests", return_value=0), \
           mock.patch.object(lifecycle, "compile_sources", return_value=0):
-        result = lifecycle.run_profile("offline")
+        result = lifecycle._run_legacy_profile("offline")
 
       self.assertEqual(130, result)
       receipt = json.loads(next((root / "target/lifecycle/evidence").glob("*.json")).read_text())
@@ -471,7 +230,7 @@ class LifecycleCliTest(unittest.TestCase):
               "status": "pass", "image_retained": True, "removed_image_count": 0,
               "removed_image_ids": [], "unowned_new_image_count": 0,
               "inconclusive_image_count": 0}) as cleanup:
-        result = lifecycle.run_profile("offline", retain_image=True)
+        result = lifecycle._run_legacy_profile("offline", retain_image=True)
 
       receipt = json.loads(next((root / "target/lifecycle/evidence").glob("*.json")).read_text())
       self.assertEqual(0, result)
@@ -594,7 +353,7 @@ class LifecycleCliTest(unittest.TestCase):
           mock.patch.object(lifecycle, "diff_check", return_value=0), \
           mock.patch.object(lifecycle, "capture_command", side_effect=capture):
         try:
-          result = lifecycle.run_profile("offline", retain_image=retain)
+          result = lifecycle._run_legacy_profile("offline", retain_image=retain)
         except SystemExit as error:
           result = 0 if error.code is None else int(error.code)
       receipt = json.loads(next((root / "target/lifecycle/evidence").glob("*.json")).read_text())
@@ -760,136 +519,15 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertEqual(1, receipt["cleanup"]["unowned_new_image_count"])
     self.assertEqual("pass", receipt["cleanup"]["status"])
 
-  def test_git_revision_fingerprint_uses_committed_image_sources_not_dirty_worktree(self):
-    with tempfile.TemporaryDirectory(prefix="image-source-revision-") as temporary:
-      root = Path(temporary)
-      for relative in lifecycle.IMAGE_SOURCE_FILES:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(f"committed:{relative}".encode())
-      for relative in lifecycle.IMAGE_SOURCE_DIRECTORIES:
-        path = root / relative / "fingerprint-fixture.txt"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(f"committed:{relative}".encode())
-      for command in (
-          ["git", "init", "--quiet"],
-          ["git", "config", "user.email", "fixture@example.invalid"],
-          ["git", "config", "user.name", "Fingerprint Fixture"],
-          ["git", "add", "--all"],
-          ["git", "commit", "--quiet", "-m", "image-source fixture"]):
-        subprocess.run(command, cwd=root, check=True, capture_output=True)
-      revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-      with mock.patch.object(lifecycle, "ROOT", root):
-        committed = lifecycle.fingerprint_image_source_at_revision(revision)
-        self.assertEqual(lifecycle.fingerprint_source(), committed)
-        changed_path = root / "container/Dockerfile"
-        changed_path.write_bytes(b"dirty source")
-        self.assertNotEqual(lifecycle.fingerprint_source(), committed)
-        self.assertEqual(committed, lifecycle.fingerprint_image_source_at_revision(revision))
+  def test_legacy_promote_dispatches_through_keycloakctl_owner(self):
+    destination = "docker://registry.example.invalid/team/provider:v1.0.0-rc.1"
+    arguments = ["promote", "--receipt", "receipt.json", "--destination", destination,
+                 "--allow-publish"]
+    with mock.patch.object(keycloakctl_cli, "main", return_value=17) as owned_main:
+      result = lifecycle.main(arguments)
 
-  def test_promotion_requires_complete_live_receipt_and_explicit_image_retention(self):
-    image_id = "sha256:" + "a" * 64
-    gates = {
-        name: ("unavailable" if name in lifecycle.WALLET_LOGIN_ADVERSARIAL_CASES else "pass")
-        for name in lifecycle.WALLET_LOGIN_GATES
-    }
-    receipt = {
-        "profile": "wallet-login-qualification", "exit_code": 0, "run_id": "abc",
-        "source": {"source_revision": "f" * 40, "image_source_sha256": "d" * 64,
-            "image_source_file_count": 11, "image_artifacts_sha256": "e" * 64,
-            "image_artifact_file_count": 3},
-        "wallet_login_acceptance_gates": gates,
-        "image": {"status": "built", "engine": "podman",
-            "run_owned_tag": f"{lifecycle.IMAGE_NAME}:lifecycle-abc",
-            "immutable_id": image_id, "retention_requested": True, "retained": True},
-        "cleanup": {"status": "pass", "image_retained": True, "retained_image_id": image_id},
-    }
-    metadata = {"Id": image_id, "Config": {"Labels": {
-        "io.decent.image.repository": "https://github.com/jetpen/decent-keycloak",
-        "io.decent.image.component": "decent-keycloak", "io.decent.image.role": "wallet-provider",
-        "io.decent.lifecycle.run-id": "abc", "io.decent.image.source-revision": "f" * 40,
-        "io.decent.image.source-sha256": "d" * 64, "io.decent.image.artifacts-sha256": "e" * 64}}}
-    self.assertTrue(lifecycle.promotion_image_provenance_matches(metadata, receipt))
-    metadata["Config"]["Labels"]["io.decent.image.source-revision"] = "a" * 40
-    self.assertFalse(lifecycle.promotion_image_provenance_matches(metadata, receipt))
-    metadata["Config"]["Labels"]["io.decent.image.source-revision"] = "f" * 40
-    metadata["Id"] = "sha256:" + "b" * 64
-    self.assertFalse(lifecycle.promotion_image_provenance_matches(metadata, receipt))
-
-    with mock.patch.object(lifecycle, "fingerprint_image_source_at_revision",
-        return_value={"image_source_sha256": "d" * 64, "image_source_file_count": 11}):
-      self.assertEqual(("podman", f"{lifecycle.IMAGE_NAME}:lifecycle-abc", image_id, "f" * 40),
-          lifecycle.promotion_source_from_receipt(receipt))
-    recorded_source = receipt["source"]
-    receipt["source"] = {**recorded_source,
-        "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"],
-            cwd=ROOT, text=True).strip(),
-        "image_source_sha256": "0" * 64}
-    with self.assertRaisesRegex(ValueError, "source fingerprint does not match source revision"):
-      lifecycle.promotion_source_from_receipt(receipt)
-    receipt["source"] = recorded_source
-    receipt["cleanup"]["image_retained"] = False
-    with self.assertRaisesRegex(ValueError, "cleanup retention does not match"):
-      lifecycle.promotion_source_from_receipt(receipt)
-    receipt["cleanup"]["image_retained"] = True
-    receipt["cleanup"]["retained_image_id"] = "sha256:" + "b" * 64
-    with self.assertRaisesRegex(ValueError, "cleanup retention does not match"):
-      lifecycle.promotion_source_from_receipt(receipt)
-    receipt["cleanup"]["retained_image_id"] = image_id
-    receipt["image"]["run_owned_tag"] = f"{lifecycle.IMAGE_NAME}:lifecycle-other"
-    with self.assertRaisesRegex(ValueError, "tag does not match"):
-      lifecycle.promotion_source_from_receipt(receipt)
-    receipt["image"]["run_owned_tag"] = f"{lifecycle.IMAGE_NAME}:lifecycle-abc"
-    receipt["wallet_login_acceptance_gates"]["exact_missing_identity"] = "not_run"
-    with self.assertRaisesRegex(ValueError, "acceptance gates"):
-      lifecycle.promotion_source_from_receipt(receipt)
-
-  def test_promotion_only_accepts_source_commits_on_fresh_trusted_main(self):
-    trusted = subprocess.CompletedProcess([], 0, "", "")
-    unmerged = subprocess.CompletedProcess([], 1, "", "")
-    with mock.patch.object(lifecycle, "capture_command", side_effect=[trusted, trusted]) as capture:
-      self.assertTrue(lifecycle.is_trusted_promotion_revision("a" * 40))
-    self.assertEqual([
-        mock.call([
-            "git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]),
-        mock.call(["git", "merge-base", "--is-ancestor", "a" * 40, "origin/main"]),
-    ], capture.call_args_list)
-    with mock.patch.object(lifecycle, "capture_command", side_effect=[trusted, unmerged]):
-      self.assertFalse(lifecycle.is_trusted_promotion_revision("b" * 40))
-    with mock.patch.object(lifecycle, "capture_command", return_value=unmerged) as capture:
-      self.assertFalse(lifecycle.is_trusted_promotion_revision("c" * 40))
-    capture.assert_called_once_with([
-        "git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"])
-    self.assertFalse(lifecycle.is_trusted_promotion_revision("not-a-commit"))
-
-  def test_promotion_manifest_witness_binds_manifest_and_config_to_accepted_image_id(self):
-    image_id = "sha256:" + "a" * 64
-    manifest = json.dumps({"schemaVersion": 2, "config": {"digest": image_id},
-        "layers": []}, separators=(",", ":")).encode()
-
-    digest, config_digest = lifecycle.manifest_identity(manifest, image_id)
-
-    self.assertEqual("sha256:" + hashlib.sha256(manifest).hexdigest(), digest)
-    self.assertEqual(image_id, config_digest)
-    altered = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "b" * 64},
-        "layers": []}, separators=(",", ":")).encode()
-    with self.assertRaisesRegex(ValueError, "image identity"):
-      lifecycle.manifest_identity(altered, image_id)
-
-  def test_release_candidate_destination_rejects_credentials_and_non_rc_tags(self):
-    valid = "docker://registry.example.invalid/team/provider:v1.0.0-rc.1"
-    self.assertEqual(valid, lifecycle.validate_release_candidate_destination(valid))
-    digest = "sha256:" + "a" * 64
-    self.assertEqual("registry.example.invalid/team/provider:v1.0.0-rc.1@" + digest,
-        lifecycle.immutable_registry_reference(valid, digest))
-    with self.assertRaisesRegex(ValueError, "digest"):
-      lifecycle.immutable_registry_reference(valid, "latest")
-    for invalid in (
-        "docker://user@registry.example.invalid/team/provider:v1.0.0-rc.1",
-        "docker://registry.example.invalid/team/provider:latest",
-    ):
-      with self.assertRaises(ValueError):
-        lifecycle.validate_release_candidate_destination(invalid)
+    self.assertEqual(17, result)
+    owned_main.assert_called_once_with(arguments)
 
   def test_promotion_requires_explicit_publish_opt_in_before_reading_receipt(self):
     result = self.run_cli("promote", "--receipt", "missing.json", "--destination",
@@ -940,17 +578,89 @@ class LifecycleCliTest(unittest.TestCase):
     profiles = json.loads(result.stdout)
     self.assertEqual({"offline", "ci", "wallet-login-qualification", "remote-test-host"}, set(profiles))
     self.assertFalse(profiles["offline"]["live"])
+    self.assertIn("cleanup=not_run", profiles["offline"]["description"])
+    self.assertNotIn("teardown", profiles["offline"]["description"].lower())
+    self.assertIn("retain", profiles["offline"]["description"].lower())
     self.assertFalse(profiles["wallet-login-qualification"]["live"])
     self.assertFalse(profiles["wallet-login-qualification"]["enabled"])
     self.assertEqual("./keycloakctl wallet-login-qualification",
         profiles["wallet-login-qualification"]["replacement"])
     self.assertTrue(profiles["remote-test-host"]["live"])
+    self.assertFalse(profiles["remote-test-host"]["enabled"])
+    self.assertEqual("./keycloakctl verify readiness --run-id RUN_ID --config FILE --allow-live",
+        profiles["remote-test-host"]["replacement"])
+
+  def test_retired_remote_test_host_profile_plan_is_non_operational(self):
+    plan = lifecycle.plan("remote-test-host")
+
+    self.assertFalse(plan["enabled"])
+    self.assertEqual("./keycloakctl verify readiness --run-id RUN_ID --config FILE --allow-live",
+        plan["replacement"])
+    self.assertEqual([], plan["steps"])
+
+  def test_retired_remote_test_host_public_dispatch_refuses_before_adapters(self):
+    stderr = StringIO()
+    with mock.patch.object(lifecycle, "run_profile") as run_profile, \
+         mock.patch.object(lifecycle, "plan") as plan, \
+         redirect_stderr(stderr):
+      with self.assertRaises(SystemExit) as raised:
+        lifecycle.main(["run", "remote-test-host", "--allow-live"])
+
+    self.assertEqual(2, raised.exception.code)
+    self.assertIn("./keycloakctl verify readiness", stderr.getvalue())
+    run_profile.assert_not_called()
+    plan.assert_not_called()
+
+  def test_retired_remote_test_host_run_profile_refuses_before_preflight_and_remote_adapters(self):
+    stderr = StringIO()
+    with tempfile.TemporaryDirectory() as temporary:
+      with mock.patch.object(lifecycle, "ROOT", Path(temporary)), \
+           mock.patch.object(lifecycle, "preflight", return_value=1) as preflight, \
+           mock.patch.object(lifecycle, "fingerprint_source", return_value={}), \
+           mock.patch.object(lifecycle, "write_receipt"), \
+           mock.patch.object(lifecycle, "container_engine", return_value="podman"), \
+           mock.patch.object(lifecycle, "remote_test_host_preflight") as remote_preflight, \
+           mock.patch.object(lifecycle.remote_test_host, "remote_lifecycle") as remote_lifecycle, \
+           redirect_stderr(stderr):
+        result = lifecycle.run_profile("remote-test-host")
+
+    self.assertEqual(2, result)
+    self.assertIn("./keycloakctl verify readiness", stderr.getvalue())
+    preflight.assert_not_called()
+    remote_preflight.assert_not_called()
+    remote_lifecycle.assert_not_called()
 
   def test_live_profile_refuses_to_start_without_explicit_opt_in(self):
     result = self.run_cli("run", "wallet-login-qualification", "--plan")
 
     self.assertNotEqual(0, result.returncode)
     self.assertIn("--allow-live", result.stderr)
+
+  def test_offline_and_ci_plans_describe_keycloakctl_acceptance_stages(self):
+    expected = [
+        "preflight", "java-tests", "surefire", "provider-service-registration",
+        "python-tests", "python-compile", "provider-image-build",
+        "rp-fixture-image-build", "image-smoke", "rp-fixture-smoke",
+        "diff-check", "cleanup",
+    ]
+    for profile in ("offline", "ci"):
+      with self.subTest(profile=profile):
+        result = self.run_cli("run", profile, "--plan", "--json")
+        self.assertEqual(0, result.returncode, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(expected, [step["name"] for step in plan["steps"]])
+        self.assertEqual(profile, plan["profile"])
+        self.assertNotIn("teardown", [step["name"] for step in plan["steps"]])
+
+  def test_plan_reports_offline_only_base_image_pulling(self):
+    offline = self.run_cli("run", "offline", "--plan", "--json", "--pull-base-images")
+    self.assertEqual(0, offline.returncode, offline.stderr)
+    names = [step["name"] for step in json.loads(offline.stdout)["steps"]]
+    self.assertEqual("base-image-pull", names[names.index("python-compile") + 1])
+
+    ci = self.run_cli("run", "ci", "--plan", "--json", "--pull-base-images")
+    self.assertNotEqual(0, ci.returncode)
+    self.assertIn("supported only for the offline profile", ci.stderr)
 
   def test_plan_is_json_and_uses_the_canonical_python_suite(self):
     stages = dict(lifecycle.core_test_stages())
@@ -960,6 +670,9 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertEqual(module_prefix + ["python-compile"], stages["python-compile"])
     plan_steps = {step["name"]: step["command"] for step in lifecycle.plan("offline")["steps"]
                   if "command" in step}
+    self.assertEqual(module_prefix + ["verify-surefire"], plan_steps["surefire"])
+    self.assertEqual(module_prefix + ["python-tests"], plan_steps["python-tests"])
+    self.assertEqual(module_prefix + ["python-compile"], plan_steps["python-compile"])
     self.assertEqual(module_prefix + ["verify-provider"], plan_steps["provider-service-registration"])
     self.assertEqual(module_prefix + ["diff-check"], plan_steps["diff-check"])
     self.assertTrue(all("scripts/lifecycle.py" not in command for command in stages.values()
@@ -985,13 +698,12 @@ class LifecycleCliTest(unittest.TestCase):
     plan = json.loads(result.stdout)
     self.assertEqual("offline", plan["profile"])
     names = [step["name"] for step in plan["steps"]]
-    self.assertIn("java-tests", names)
-    self.assertIn("python-tests", names)
-    self.assertIn("provider-image", names)
-    self.assertIn("resolver-sources", names)
-    self.assertIn("resolver-dependencies", names)
-    self.assertIn("evidence", names)
-    self.assertIn("teardown", names)
+    self.assertEqual([
+        "preflight", "java-tests", "surefire", "provider-service-registration",
+        "python-tests", "python-compile", "provider-image-build",
+        "rp-fixture-image-build", "image-smoke", "rp-fixture-smoke",
+        "diff-check", "cleanup",
+    ], names)
     suite = next(step for step in plan["steps"] if step["name"] == "python-tests")
     self.assertEqual("python-tests", suite["command"][-1])
 
@@ -1003,92 +715,27 @@ class LifecycleCliTest(unittest.TestCase):
     self.assertEqual(0, ci.returncode, ci.stderr)
     self.assertEqual(json.loads(local.stdout)["steps"], json.loads(ci.stdout)["steps"])
 
-  def test_remote_test_host_profile_requires_explicit_live_opt_in(self):
+  def test_remote_test_host_profile_is_retired_before_authorization_check(self):
     result = self.run_cli("run", "remote-test-host", "--plan")
 
     self.assertNotEqual(0, result.returncode)
-    self.assertIn("--allow-live", result.stderr)
+    self.assertIn("legacy remote-test-host is disabled", result.stderr)
+    self.assertIn("./keycloakctl verify readiness", result.stderr)
 
-  def test_remote_test_host_uses_strict_local_container_prerequisites(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      observed = {}
-      def fail_preflight(**kwargs):
-        observed.update(kwargs)
-        return 2
-      with mock.patch.object(lifecycle, "ROOT", Path(temporary)), \
-          mock.patch.object(lifecycle, "preflight", side_effect=fail_preflight), \
-          mock.patch.object(lifecycle, "fingerprint_source", return_value={}), \
-          mock.patch.object(lifecycle, "core_test_stages", return_value=[]):
-        result = lifecycle.run_profile("remote-test-host")
-      self.assertEqual(2, result)
-      self.assertEqual({"live": True, "remote_test_host": True}, observed)
-
-  def test_remote_preflight_requires_a_complete_sanitized_readiness_record(self):
-    complete = {"ok": True, "host_matches": True, "rootless_podman": True,
-        "port_free": True, "serve_unused": True,
-        "run_image_tags_available": True}
-    with mock.patch.object(lifecycle.remote_test_host, "run_target", return_value=complete) as run:
+  def test_remote_preflight_callable_refuses_before_legacy_adapter_access(self):
+    with mock.patch.object(lifecycle.remote_test_host, "run_target") as run:
       status, facts = lifecycle.remote_test_host_preflight("a" * 32)
-    self.assertEqual(0, status)
-    self.assertTrue(facts["ssh_available"])
-    self.assertEqual(set(complete) - {"ok"} | {"ssh_available"}, set(facts))
-    self.assertEqual("preflight", run.call_args.args[1])
-    self.assertEqual("a" * 32, run.call_args.args[2])
-    self.assertEqual(lifecycle.REMOTE_TEST_HOST, run.call_args.kwargs["host"])
 
-  def test_remote_preflight_records_sanitized_target_rejection_without_claiming_ssh_failed(self):
-    with mock.patch.object(lifecycle.remote_test_host, "run_target",
-        side_effect=lifecycle.remote_test_host.TargetOperationRejected("target_serve_in_use")):
-      status, facts = lifecycle.remote_test_host_preflight("a" * 32)
     self.assertEqual(2, status)
-    self.assertEqual({"ssh_available": True, "target_ready": False,
-        "failure_category": "target_serve_in_use"}, facts)
+    self.assertEqual({}, facts)
+    run.assert_not_called()
 
-  def test_remote_preflight_redacts_target_failures_from_receipt_facts(self):
-    with mock.patch.object(lifecycle.remote_test_host, "run_target",
-        side_effect=RuntimeError("private diagnostic text")):
-      status, facts = lifecycle.remote_test_host_preflight("a" * 32)
-    self.assertEqual(2, status)
-    self.assertEqual({"ssh_available": False}, facts)
-    self.assertNotIn("private diagnostic text", json.dumps(facts))
-
-  def test_remote_test_host_preflight_failure_stops_before_build_stages(self):
-    with tempfile.TemporaryDirectory() as temporary:
-      root = Path(temporary)
-      with mock.patch.object(lifecycle, "ROOT", root), \
-          mock.patch.object(lifecycle, "preflight", return_value=0), \
-          mock.patch.object(lifecycle, "fingerprint_source", return_value={}), \
-          mock.patch.object(lifecycle, "container_engine", return_value="podman"), \
-          mock.patch.object(lifecycle, "remote_test_host_preflight", create=True,
-              return_value=(2, {"reason": "ssh_unavailable"})) as remote_preflight, \
-          mock.patch.object(lifecycle, "core_test_stages", side_effect=[[],
-              AssertionError("local build/test stages must not start")]):
-        result = lifecycle.run_profile("remote-test-host")
-
-      receipt = json.loads(next((root / "target/lifecycle/evidence").glob("*.json")).read_text())
-      self.assertEqual(2, result)
-      remote_preflight.assert_called_once()
-      self.assertEqual("fail", receipt["steps"]["remote-preflight"]["status"])
-      self.assertEqual("not_built", receipt["image"]["status"])
-
-  def test_remote_test_host_plan_contains_tailnet_only_remote_lifecycle_steps(self):
+  def test_remote_test_host_plan_is_retired_in_favor_of_readiness_verification(self):
     result = self.run_cli("run", "remote-test-host", "--plan", "--json", "--allow-live")
 
-    self.assertEqual(0, result.returncode, result.stderr)
-    plan = json.loads(result.stdout)
-    steps = {step["name"]: step for step in plan["steps"]}
-    for name in ("remote-setup", "remote-preflight", "remote-image-transfer",
-        "remote-deploy", "remote-oidc-discovery", "remote-teardown"):
-      self.assertIn(name, steps)
-    self.assertIn("tailnet-only", steps["remote-setup"]["action"])
-    self.assertIn("configured remote test-host identity", steps["remote-preflight"]["action"])
-    self.assertIn("--allow-live", steps["remote-deploy"]["requires"])
-    self.assertIn("run-scoped", steps["remote-image-transfer"]["action"])
-    self.assertIn("without changing decent-keycloak:latest", steps["remote-image-transfer"]["action"])
-    plan_json = json.dumps(plan).lower()
-    self.assertNotIn("tailscale funnel", plan_json)
-    self.assertNotIn("--funnel", plan_json)
-    self.assertNotIn("ben-x260", plan_json)
+    self.assertNotEqual(0, result.returncode)
+    self.assertIn("legacy remote-test-host is disabled", result.stderr)
+    self.assertIn("./keycloakctl verify readiness", result.stderr)
 
   def test_live_profile_plan_is_retired_in_favor_of_intent_bound_keycloakctl(self):
     result = self.run_cli("run", "wallet-login-qualification", "--plan", "--json", "--allow-live")
