@@ -664,7 +664,7 @@ class AcceptanceLedgerTest(unittest.TestCase):
     self.assertIn("synthetic", text)
     self.assertIn("or qualify a real issuer, client, device, browser, or relying party", text)
     self.assertIn("No live gate is promoted from APK configuration, synthetic tests, or offline receipts.", text)
-    self.assertIn("canonical offline lifecycle", text)
+    self.assertIn("keycloakctl-owned offline acceptance", text)
     self.assertIn("`./keycloakctl acceptance --profile offline`", text)
     self.assertIn("`target/keycloakctl/acceptance/`", text)
     self.assertNotIn("`scripts/lifecycle.py` and `scripts/test_lifecycle.py`", text)

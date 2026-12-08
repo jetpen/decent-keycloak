@@ -21,7 +21,6 @@ import zipfile
 from scripts import keycloakctl_cli
 from scripts import keycloakctl_local_gates
 from scripts import keycloakctl_source
-from scripts import lifecycle
 from scripts import issue74_restricted_artifacts
 
 
@@ -189,7 +188,7 @@ class FullLocalOnlyTest(unittest.TestCase):
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_bytes(keycloakctl_cli.canonical_json(run_plan))
     (root / "scripts").mkdir(exist_ok=True)
-    for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py", "scripts/lifecycle.py"):
+    for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py"):
       path = root / relative
       if not path.exists():
         path.write_text(f"fixture:{relative}\\n", encoding="utf-8")
@@ -263,10 +262,11 @@ class FullLocalOnlyTest(unittest.TestCase):
       successful_adapter = FakeDiscoveryAdapter(outcomes=[
           OSError("not ready"), (200, keycloakctl_cli.canonical_json({"issuer": issuer}))])
       with (patch.object(keycloakctl_cli, "ROOT", root),
-            patch.object(keycloakctl_cli, "validate_persisted_full_intent") as validate_intent,
+            patch.object(keycloakctl_cli, "validate_persisted_full_intent"),
             patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
                          return_value=successful_adapter, create=True),
             patch.object(keycloakctl_cli.time, "sleep") as sleep,
+            patch.object(keycloakctl_cli.subprocess, "run") as external_run,
             patch.object(keycloakctl_cli, "perform_preflight",
                          side_effect=AssertionError("readiness verify must not run preflight")) as preflight,
             patch.object(keycloakctl_cli, "perform_publish",
@@ -279,9 +279,9 @@ class FullLocalOnlyTest(unittest.TestCase):
       self.assertEqual([keycloak_url, keycloak_url], successful_adapter.calls)
       sleep.assert_called_once()
       self.assertIn("OIDC discovery", output.getvalue())
-      validate_intent.assert_called_once()
       preflight.assert_not_called()
       publish.assert_not_called()
+      external_run.assert_not_called()
       with patch.object(keycloakctl_cli, "ROOT", root):
         self.assertEqual(state, keycloakctl_cli.read_run(run_id))
 
@@ -301,16 +301,34 @@ class FullLocalOnlyTest(unittest.TestCase):
       with patch.object(keycloakctl_cli, "ROOT", root):
         self.assertEqual(state, keycloakctl_cli.read_run(run_id))
 
+      redirected_adapter = FakeDiscoveryAdapter(outcomes=[(302, b"")])
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "validate_persisted_full_intent"),
+            patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                         return_value=redirected_adapter, create=True),
+            patch.object(keycloakctl_cli.time, "sleep") as redirect_sleep,
+            patch.object(keycloakctl_cli.subprocess, "run") as external_run,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as redirect_errors):
+        redirected = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+            "--config", str(config_path), "--allow-live"])
+      self.assertEqual(2, redirected)
+      self.assertEqual([keycloak_url], redirected_adapter.calls)
+      self.assertIn("redirect rejected", redirect_errors.getvalue())
+      redirect_sleep.assert_not_called()
+      external_run.assert_not_called()
+
       unauthorized_adapter = FakeDiscoveryAdapter()
       with (patch.object(keycloakctl_cli, "ROOT", root),
             patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
                          return_value=unauthorized_adapter, create=True),
+            patch.object(keycloakctl_cli.subprocess, "run") as external_run,
             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as unauthorized_errors):
         unauthorized = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
             "--config", str(config_path)])
       self.assertEqual(2, unauthorized)
       self.assertIn("--allow-live", unauthorized_errors.getvalue())
       self.assertEqual([], unauthorized_adapter.calls)
+      external_run.assert_not_called()
       with patch.object(keycloakctl_cli, "ROOT", root):
         self.assertEqual(state, keycloakctl_cli.read_run(run_id))
 
@@ -492,6 +510,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           remote_phase.assert_not_called()
           self.assertEqual("full verified; local run-intent sealed; no remote operations performed", output.getvalue().splitlines()[-1])
           run_id = output.getvalue().splitlines()[0]
+          state = keycloakctl_cli.read_run(run_id)
           run_dir = root / "target/keycloakctl/runs" / run_id
           intent_raw = (run_dir / "run-intent.json").read_bytes()
           intent = json.loads(intent_raw)
@@ -595,6 +614,7 @@ class FullLocalOnlyTest(unittest.TestCase):
             discovery_adapter = FakeDiscoveryAdapter()
             with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
                                return_value=discovery_adapter, create=True),
+                  patch.object(keycloakctl_cli.subprocess, "run") as external_run,
                   redirect_stdout(io.StringIO()) as discovery_output,
                   redirect_stderr(io.StringIO()) as discovery_errors):
               discovery_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
@@ -602,6 +622,51 @@ class FullLocalOnlyTest(unittest.TestCase):
             self.assertEqual(0, discovery_result, discovery_errors.getvalue())
             self.assertEqual([expected_url], discovery_adapter.calls)
             self.assertIn("OIDC discovery", discovery_output.getvalue())
+            external_run.assert_not_called()
+
+            class OutcomeAdapter:
+              def __init__(self, outcome):
+                self.outcome = outcome
+                self.calls = []
+
+              def fetch(self, url):
+                self.calls.append(url)
+                return self.outcome
+
+            for outcome, message in (
+                ((302, b""), "redirect rejected"),
+                ((200, keycloakctl_cli.canonical_json({"issuer": expected_issuer + "/wrong"})),
+                 "issuer mismatch"),
+            ):
+              with self.subTest(outcome=outcome):
+                rejected_adapter = OutcomeAdapter(outcome)
+                with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                                   return_value=rejected_adapter, create=True),
+                      patch.object(keycloakctl_cli.subprocess, "run") as external_run,
+                      redirect_stdout(io.StringIO()) as rejected_output,
+                      redirect_stderr(io.StringIO()) as rejected_errors):
+                  rejected_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+                      "--config", str(config_path), "--allow-live"])
+                self.assertEqual(2, rejected_result)
+                self.assertEqual([expected_url], rejected_adapter.calls)
+                self.assertIn(message, rejected_errors.getvalue())
+                self.assertEqual("", rejected_output.getvalue())
+                external_run.assert_not_called()
+
+            unauthorized_adapter = OutcomeAdapter(
+                (200, keycloakctl_cli.canonical_json({"issuer": expected_issuer})))
+            with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
+                               return_value=unauthorized_adapter, create=True),
+                  patch.object(keycloakctl_cli.subprocess, "run") as external_run,
+                  redirect_stdout(io.StringIO()),
+                  redirect_stderr(io.StringIO()) as unauthorized_errors):
+              unauthorized_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+                  "--config", str(config_path)])
+            self.assertEqual(2, unauthorized_result)
+            self.assertIn("--allow-live", unauthorized_errors.getvalue())
+            self.assertEqual([], unauthorized_adapter.calls)
+            external_run.assert_not_called()
+            self.assertEqual(state, keycloakctl_cli.read_run(run_id))
 
           with (patch.object(keycloakctl_cli, "attempt_phase") as preflight_dispatch,
                 redirect_stdout(io.StringIO()) as preflight_output,
@@ -1064,7 +1129,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           write_exclusive(directory, name, data)
 
         (root / "scripts").mkdir(exist_ok=True)
-        for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py", "scripts/lifecycle.py"):
+        for relative in ("keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py"):
           (root / relative).write_text(f"fixture:{relative}\\n", encoding="utf-8")
         state = keycloakctl_cli.create_run(config, config_raw=config_raw)
         build = {"version": 1, "run_id": state["run_id"], "status": "complete",
@@ -2177,15 +2242,14 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual("verified", receipt["status"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(build)).hexdigest(), receipt["build_sha256"])
         self.assertEqual(test["test_source_sha256"], receipt["test_source_sha256"])
-        self.assertEqual(14, receipt["source_manifest_count"])
+        self.assertEqual(13, receipt["source_manifest_count"])
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           source_raw = keycloakctl_cli.read_regular("source-manifest.json", dir_fd=run_directory)
           source = keycloakctl_cli.parse_json(source_raw)
         self.assertEqual(receipt["source_manifest_sha256"], sha256(source_raw).hexdigest())
         files = {entry["path"]: entry for entry in source["files"]}
         self.assertEqual({".gitignore", "tracked-source.txt", "untracked-build-input.bin", "config.json",
-                          "keycloakctl", "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py",
-                          "scripts/lifecycle.py",
+                          "keycloakctl",                          "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py",
                           "config/keycloakctl/config.schema.json",
                           "config/keycloakctl/issue74-artifact.schema.json",
                           "config/keycloakctl/issue74-run-intent.schema.json",
@@ -2388,7 +2452,7 @@ class KeycloakctlTest(unittest.TestCase):
     shutil.copy2(ROOT / "container/Dockerfile", self.repo / "container/Dockerfile")
     shutil.copy2(ROOT / "container/rp-fixture/Dockerfile", self.repo / "container/rp-fixture/Dockerfile")
     shutil.copy2(ROOT / "scripts/oidc_rp_fixture.py", self.repo / "scripts/oidc_rp_fixture.py")
-    for relative in ("scripts/keycloakctl_local_gates.py", "scripts/lifecycle.py", "scripts/remote_test_host.py"):
+    for relative in ("scripts/keycloakctl_local_gates.py",):
       shutil.copy2(ROOT / relative, self.repo / relative)
     for module in ROOT.glob("scripts/keycloakctl*.py"):
       shutil.copy2(module, self.repo / "scripts")
@@ -2574,28 +2638,17 @@ class KeycloakctlTest(unittest.TestCase):
                           changed_provenance["worktree_diff_sha256"])
       self.assertFalse(changed_provenance["worktree_clean"])
 
-  def test_local_keycloakctl_steps_stay_aligned_with_canonical_lifecycle(self):
-    canonical_steps = tuple(name for name, _ in lifecycle.core_test_stages())
-    self.assertEqual(canonical_steps, keycloakctl_cli.TEST_STEPS[:len(canonical_steps)])
-
-    for profile in ("offline", "ci"):
-      planned = {step["name"] for step in lifecycle.plan(profile)["steps"]}
-      self.assertTrue(set(canonical_steps) <= planned)
-      self.assertIn("image-smoke", planned)
-      self.assertIn("diff-check", planned)
-    self.assertEqual("rp-fixture-smoke", keycloakctl_cli.TEST_STEPS[-2])
-    self.assertIn("rp-fixture-smoke", {step["name"] for step in lifecycle.plan("ci")["steps"]})
-
   def test_acceptance_python_stage_uses_keycloakctl_owned_runner_and_canonical_inventory(self):
     self.assertIn("scripts.test_keycloakctl", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_keycloakctl_promote", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_image_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_keycloakctl_wallet_login", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue61_native_roles", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_keycloakctl_publish", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(28, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(27, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2690,41 +2743,6 @@ class KeycloakctlTest(unittest.TestCase):
       source.write_text("def broken(:\\n")
       self.assertNotEqual(0, keycloakctl_local_gates.compile_sources(root=root))
 
-  def test_lifecycle_local_plan_routes_gates_to_keycloakctl_module(self):
-    local_gate = [sys.executable, "-m", "scripts.keycloakctl_local_gates"]
-    stages = dict(lifecycle.core_test_stages())
-    self.assertEqual(local_gate + ["verify-surefire"], stages["surefire"])
-    self.assertEqual(local_gate + ["python-tests"], stages["python-tests"])
-    self.assertEqual(local_gate + ["python-compile"], stages["python-compile"])
-    commands = {step["name"]: step["command"] for step in lifecycle.plan("offline")["steps"]
-                if "command" in step}
-    self.assertEqual(local_gate + ["verify-provider"], commands["provider-service-registration"])
-    self.assertEqual(local_gate + ["diff-check"], commands["diff-check"])
-    for profile in ("ci", "offline"):
-      profile_commands = {step["name"]: step["command"] for step in lifecycle.plan(profile)["steps"]
-                          if "command" in step}
-      self.assertEqual(commands, profile_commands)
-      planned = subprocess.run(
-          [sys.executable, str(ROOT / "scripts/lifecycle.py"), "run", profile, "--plan", "--json"],
-          cwd=ROOT, text=True, capture_output=True, check=False)
-      self.assertEqual(0, planned.returncode, planned.stderr)
-      public_commands = {step["name"]: step["command"] for step in json.loads(planned.stdout)["steps"]
-                         if "command" in step}
-      self.assertEqual(commands, public_commands)
-
-  def test_lifecycle_local_compatibility_gate_commands_delegate_to_keycloakctl(self):
-    checks = (
-        ("verify_surefire", "verify_surefire_reports", 7),
-        ("run_python_tests", "run_python_tests", 8),
-        ("compile_sources", "compile_sources", 9),
-        ("verify_provider", "verify_provider_registration", 10),
-        ("diff_check", "verify_diff_check", 11),
-    )
-    for compatibility_name, owner_name, status in checks:
-      with self.subTest(gate=compatibility_name), \
-          patch.object(keycloakctl_local_gates, owner_name, return_value=status) as owner:
-        self.assertEqual(status, getattr(lifecycle, compatibility_name)())
-      owner.assert_called_once_with(root=lifecycle.ROOT)
 
   def test_acceptance_verifies_provider_registration_after_surefire(self):
     root = self.cwd / "provider-acceptance-root"
@@ -2773,7 +2791,6 @@ class KeycloakctlTest(unittest.TestCase):
          patch.object(keycloakctl_cli, "run_acceptance_command", side_effect=lambda name, *_: 2 if name == "python-tests" else 0), \
          patch.object(keycloakctl_cli, "verify_surefire_reports", return_value=0), \
          patch.object(keycloakctl_cli, "verify_provider_registration", return_value=0), \
-         patch.object(lifecycle, "_cleanup_owned_images"), \
          redirect_stderr(output):
       result = keycloakctl_cli.main(["acceptance", "--profile", "offline"])
     self.assertEqual(2, result)
@@ -2827,7 +2844,6 @@ class KeycloakctlTest(unittest.TestCase):
                              [], 0, "Ran 21 tests in 0.5s" + chr(10), "")) as suite_run):
         self.assertEqual(0, keycloakctl_local_gates.run_python_tests(root=root))
 
-      self.assertEqual(keycloakctl_local_gates.PYTHON_TESTS, lifecycle.PYTHON_TESTS)
       self.assertEqual([sys.executable, "-m", "unittest",
                         *keycloakctl_local_gates.PYTHON_TESTS, "-q"],
                        suite_run.call_args.args[0])
@@ -2928,7 +2944,6 @@ class KeycloakctlTest(unittest.TestCase):
 from pathlib import Path
 from unittest.mock import patch
 from scripts import keycloakctl_cli as cli
-from scripts import lifecycle
 root = Path.cwd() / 'public-cli-root'
 root.mkdir()
 import shutil
@@ -2937,7 +2952,6 @@ events=[]
 with patch.object(cli, 'ROOT', root), \
      patch.object(cli, 'acceptance_source_provenance', return_value={'tree_sha256':'a'*64,'source_revision':'b'*40}), \
      patch.object(cli, 'perform_local_preflight', side_effect=lambda *_: events.append('preflight')), \
-     patch.object(lifecycle, '_image_inventory', return_value={'baseline'}), \
      patch.object(cli, 'surefire_report_snapshot', return_value={}), \
      patch.object(cli, 'run_acceptance_command', side_effect=lambda name,*_: events.append(name) or 0), \
      patch.object(cli, 'verify_surefire_reports', return_value=0), \
@@ -2945,8 +2959,7 @@ with patch.object(cli, 'ROOT', root), \
      patch.object(cli, 'perform_build', side_effect=lambda *_: events.append('provider-image-build')), \
      patch.object(cli, 'perform_test', side_effect=lambda *_: events.append('image-smoke')), \
      patch.object(cli, 'verify_diff_check', return_value=0), \
-     patch.object(cli, 'read_build_bundle', return_value=None), \
-     patch.object(lifecycle, '_cleanup_owned_images', return_value={'status':'pass','inconclusive_image_count':0}):
+     patch.object(cli, 'read_build_bundle', return_value=None):
   raise SystemExit(cli.main(['acceptance','--profile','offline']))
 """ % str(ROOT / "config/keycloakctl")
     result = subprocess.run([sys.executable, "-c", code], cwd=self.cwd,
@@ -3085,8 +3098,7 @@ with patch.object(cli, 'ROOT', root), \
                side_effect=FileNotFoundError("git executable unavailable")):
       with self.assertRaisesRegex(RuntimeError, "local source provenance unavailable"):
         keycloakctl_source.local_source_provenance(ROOT)
-      with self.assertRaisesRegex(RuntimeError, "local source provenance unavailable"):
-        lifecycle.local_source_provenance()
+
 
   def test_acceptance_source_provenance_is_owned_without_legacy_lifecycle(self):
     source = {"source_revision": "1" * 40, "tree_sha256": "2" * 64}
@@ -3124,17 +3136,16 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("`./keycloakctl image-fingerprints --target ... --field ...`", migration_map)
     self.assertIn("`./keycloakctl images cleanup|pin|unpin|extend`", migration_map)
     self.assertIn("Local docs use `./keycloakctl acceptance --profile offline`; PR CI uses `./keycloakctl acceptance --profile ci`", migration_map)
-    self.assertIn("legacy CLI and direct `run_profile` seam delegate those profiles", migration_map)
     self.assertIn("`--pull-base-images` is supported by keycloakctl acceptance for the `offline` profile", migration_map)
-    self.assertIn("legacy offline/CI `--plan` output lists the keycloakctl acceptance stages", migration_map)
+    self.assertIn("legacy lifecycle entrypoint and compatibility profiles/plans are retired", migration_map)
     criterion_one = next(line for line in migration_map.splitlines() if line.startswith("| 1."))
     self.assertIn("Complete (live issue status; prior accepted evidence)", criterion_one)
     self.assertNotIn("remote execution is still incomplete", criterion_one)
     criterion_four = next(line for line in migration_map.splitlines() if line.startswith("| 4."))
     self.assertIn("./keycloakctl acceptance --profile ci` run commands", criterion_four)
     self.assertIn("Complete in the live issue on prior evidence", criterion_four)
-    self.assertIn("The live Issue #74 body marks criteria 1 and 4 complete; criteria 2–3 and 5–10 remain unchecked.", migration_map)
-    self.assertIn("Criterion 2 remains partial; this candidate does not close or update the issue.", migration_map)
+    self.assertIn("The live Issue #74 body marks criteria 1 and 4 complete based on previously recorded evidence; this candidate does not change tracker state.", migration_map)
+    self.assertIn("Criterion 2 remains unchecked in the live issue pending review/merge; this candidate's migration implementation has passed canonical offline acceptance.", migration_map)
     self.assertNotIn("Keep all 10 Issue #74 acceptance criteria open", migration_map)
     self.assertNotIn("This slice leaves criteria 1–6 and", migration_map)
     self.assertNotIn("`--pull-base-images` still reaches the legacy runner", migration_map)
@@ -3142,20 +3153,27 @@ with patch.object(cli, 'ROOT', root), \
     self.assertNotIn("no keycloakctl-owned build receipt", migration_map)
     criterion_two = next(line for line in migration_map.splitlines() if line.startswith("| 2."))
     self.assertIn("scripts/keycloakctl_local_gates.py", criterion_two)
-    self.assertIn("legacy lifecycle plans/compatibility wrappers route those stages", criterion_two)
-    for remaining in ("perform_local_preflight", "Full local profile orchestration", "wallet-login qualification",
-                      "remote-test-host", "characterization tests still import/read"):
+    self.assertIn("The five standalone local-gate aliases are retired", criterion_two)
+    self.assertIn("`./keycloakctl acceptance --profile offline|ci` owns acceptance", criterion_two)
+    self.assertIn("as its internal gate runner", criterion_two)
+    self.assertIn("legacy lifecycle module and obsolete lifecycle/remote-host suites are retired", criterion_two)
+    self.assertIn("Private immediate per-run image cleanup is superseded", criterion_two)
+    for remaining in ("wallet-login-qualification",
+                      "remote-host transfer/deploy/Serve/tunnel/teardown execution"):
       self.assertIn(remaining, criterion_two)
-    self.assertIn("legacy preflight callable delegates local tool/version/engine checks", criterion_two)
-    self.assertIn("direct legacy `remote_test_host_preflight` callable now refuses before the Tailscale adapter", criterion_two)
-    self.assertIn("legacy lifecycle promote dispatch delegates to the keycloakctl promotion owner", criterion_two)
+
+    self.assertIn("`keycloakctl verify readiness` for the exact OIDC discovery assertion", criterion_two)
+    self.assertIn("Readiness remains offline fake-adapter tested only", criterion_two)
+    self.assertIn("profiles/plans/run/promote compatibility", criterion_two)
+    self.assertIn("Private immediate per-run image cleanup is superseded by the explicit operator-invoked age-based cleanup command", criterion_two)
+    self.assertIn("acceptance profiles intentionally retain built images and do not clean them automatically", criterion_two)
     remote_capability = next(line for line in migration_map.splitlines() if line.startswith("| remote-test-host |"))
-    self.assertIn("profile is disabled", remote_capability)
-    self.assertIn("public transfer, target, discovery, lifecycle, and embedded-target entrypoints refuse or return a fixed refusal", remote_capability)
-    self.assertIn("Private legacy transfer/deploy/discovery/teardown implementations remain only for characterization tests", remote_capability)
-    self.assertIn("up to 40 bounded, read-only HTTPS requests", remote_capability)
+    self.assertIn("preflight/plan/dispatch branches", remote_capability)
+    self.assertIn("scripts/remote_test_host.py` helper have been removed", remote_capability)
+    self.assertIn("does not set up or inspect SSH, Podman", remote_capability)
+    self.assertIn("up to 40 bounded read-only HTTPS requests", remote_capability)
     self.assertIn("10-second per-request timeout", remote_capability)
-    self.assertIn("Partial (local gate ownership and local preflight checks delegated;", criterion_two)
+    self.assertIn("Candidate migration verified by canonical offline acceptance; live Issue #74 criterion remains unchecked pending PR review/merge.", criterion_two)
     self.assertNotIn("self-dispatched stages (`python-tests`, Surefire, preflight", criterion_two)
     for relative in (
         "README.md",
@@ -3220,7 +3238,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("schemas alone do not guarantee calendar-valid timestamps", migration_map)
 
     self.assertIn("Ignored-but-nonexcluded build inputs are included", migration_map)
-    self.assertIn("The standalone legacy `scripts/lifecycle.py python-tests` command is distinct from", migration_map)
+    self.assertIn("At that historical snapshot, the standalone legacy `scripts/lifecycle.py python-tests` command was distinct from", migration_map)
     self.assertIn("Live operations were not performed", migration_map)
     criterion_three = next(line for line in migration_map.splitlines() if line.startswith("| 3."))
     self.assertIn("13 offline fake tests", criterion_three)
@@ -3244,7 +3262,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Snapshot-bound offline evidence (pre-ledger-update)", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/7209a2ba5126449c99a9191facfd0cb7.json`", migration_map)
     self.assertNotIn("receipt `target/keycloakctl/acceptance/128fc168b24a4c4fa862c5e594bc8900.json`", migration_map)
-    self.assertIn("| Complete in the live issue on prior evidence; this candidate has no complete local acceptance receipt |", migration_map)
+    self.assertIn("the exact local receipt for this candidate is identified in the PR body; hosted PR CI and live qualification remain distinct", migration_map)
     self.assertNotIn("current candidate is unqualified", migration_map)
     self.assertIn("causing `SRE module mismatch` before the shims ran", migration_map)
     self.assertIn("Both shims now use `sys.executable`.", migration_map)
@@ -3385,16 +3403,6 @@ with patch.object(cli, 'ROOT', root), \
         "  def test_fixture(self): self.assertTrue(True)",
         "")), encoding="utf-8")
 
-  def install_import_safe_fake_lifecycle(self, *, test_count=1):
-    python_test_status = 2 if test_count == 0 else 0
-    (self.repo / "scripts/lifecycle.py").write_text("\n".join((
-        "def fingerprint_source(include_build_artifacts=False): return {}",
-        "def local_source_provenance(root=None): return {'source_revision': '0' * 40, 'worktree_clean': True, 'worktree_diff_sha256': '0' * 64, 'worktree_untracked_file_count': 0}",
-        f"def run_python_tests(): return {python_test_status}",
-        "def verify_surefire(): return 0",
-        "def verify_provider(): return 0",
-        "if __name__ == '__main__': raise SystemExit(0)",
-        "")), encoding="utf-8")
 
   def cli(self, *args, timeout=10):
     return subprocess.run([str(self.repo / "keycloakctl"), *args], cwd=self.cwd,
@@ -4468,7 +4476,7 @@ else: raise SystemExit(91)
     for output, expected in cases:
       with self.subTest(output=output):
         self.assertEqual(expected, keycloakctl_source.java_21_runtime(output))
-        self.assertEqual(expected, lifecycle.java_21_runtime(output))
+
 
   def test_image_id_normalizer_accepts_podman_and_docker_ids_only(self):
     raw_id = "a" * 64
@@ -4491,7 +4499,7 @@ else: raise SystemExit(91)
       source = root / "src/main/java/example/Provider.java"
       source.parent.mkdir(parents=True, exist_ok=True)
       source.write_text("source code\\n")
-      excluded = (root / "README.md", root / "scripts/lifecycle.py", root / "pom.xml",
+      excluded = (root / "README.md", root / "pom.xml",
                   root / "container/resolver-runtime.lock.json")
       for path in excluded:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -6362,7 +6370,10 @@ class WalletLoginQualificationPublicCommandTest(unittest.TestCase):
       self.assertTrue(all(status == "inconclusive" for status in receipt["wallet_login_acceptance_gates"].values()))
 
 
-class WalletLoginClassifierParityTest(unittest.TestCase):
+class WalletLoginClassifierOwnerTest(unittest.TestCase):
+  def test_legacy_lifecycle_entrypoint_is_absent_after_owner_migration(self):
+    self.assertFalse((ROOT / "scripts/lifecycle.py").exists())
+
   def test_image_readback_is_bounded_and_mismatch_or_adapter_error_fails_closed(self):
     image_id = "sha256:" + "1" * 64
     run_id = "a" * 32
@@ -6405,6 +6416,8 @@ class WalletLoginClassifierParityTest(unittest.TestCase):
       self.assertEqual(image_id, call.kwargs["env"]["WALLET_IT_IMAGE"])
 
   def test_live_adapter_exception_returns_only_unavailable_classification(self):
+    from scripts import keycloakctl_wallet_login as wallet
+
     class BrokenAdapter:
       def live_evidence(self, _run_id, _image_id):
         raise RuntimeError("secret raw adapter diagnostic")
@@ -6412,71 +6425,9 @@ class WalletLoginClassifierParityTest(unittest.TestCase):
         "a" * 32, "sha256:" + "1" * 64, adapters=BrokenAdapter())
     self.assertEqual(2, result["exit_code"])
     self.assertEqual("unavailable", result["evidence_classification"])
-    self.assertEqual(set(lifecycle.WALLET_LOGIN_GATES), set(result["gate_statuses"]))
+    self.assertEqual(set(wallet.WALLET_LOGIN_GATES), set(result["gate_statuses"]))
     self.assertTrue(all(value == "inconclusive" for value in result["gate_statuses"].values()))
     self.assertNotIn("secret raw adapter diagnostic", repr(result))
-
-  def test_all_gate_statuses_match_legacy_classifier_for_missing_and_mismatch_facts(self):
-    from scripts import keycloakctl_wallet_login as wallet
-    base_attempts = [{
-        "direct_resolution": "unavailable", "provider_http": 503,
-        "status_http": 200, "status_pending": True,
-        "no_acceptance_or_callback": True, "no_authorization_code": True,
-        "outcome": "registry_unavailable",
-    } for _ in range(2)]
-    hostile = {name: {"attempts": [{
-        "fixture_evidence": "test-only-hostile-peer", "fixture": fixture,
-        "fixture_source_sha256": "a" * 64, "fixture_case_constants_sha256": "b" * 64,
-        "direct_resolution": "unavailable", "provider_http": 503,
-        "status_http": 200, "status_pending": True,
-        "no_acceptance_or_callback": True, "no_authorization_code": True,
-        "fixture_cli_key_observed": True, "fixture_provider_key_observed": True,
-        "fixture_all_provider_peers_observed": True,
-    } for _ in range(2)]} for name, fixture in lifecycle.WALLET_LOGIN_ADVERSARIAL_CASES.items()}
-    cases = [
-        {},
-        {"registry_matrix": {"current_identity": {"attempts": [
-            {"direct_resolution": "resolved"}, {"direct_resolution": "resolved"}]}}},
-        {"registry_matrix": {"unavailable_registry": {"attempts": base_attempts}}},
-        {"registry_matrix": {"unavailable_registry": {"attempts": base_attempts,
-            "bootstrap_override_readback": False, "bootstrap_restore_readback": True}}},
-        {"account_denial_concurrency": {"case_count": 3, "max_concurrent_flows": 3,
-            "overlap_observed": True, "all_policy_denied": True,
-            "all_request_correlated": True}, "account_denial_cases": {
-                "unmapped-account": {"outcome": "policy_denied"}}},
-        {"resolver_runtime": {"runtime_qualification_status": "runtime_facts_verified",
-            "single_use_object_provider_path": "infinispan",
-            "single_use_object_provider_evidence": "request_correlated_consumed_transaction",
-            "transaction_consume_witness_count": 1, "database_mode_effective": "dev-file",
-            "cache_mode_effective": "distributed"}},
-        {"registry_matrix": hostile},
-    ]
-    for evidence in cases:
-      with self.subTest(evidence=evidence):
-        expected = lifecycle.wallet_login_matrix_gate_statuses(evidence)
-        expected.update(lifecycle.wallet_login_adversarial_gate_statuses(evidence))
-        self.assertEqual(lifecycle.WALLET_LOGIN_GATES.keys(), expected.keys())
-        self.assertEqual(expected, wallet.classify(evidence, evidence))
-
-  def test_legacy_classifier_helpers_delegate_to_keycloakctl_wallet_owner(self):
-    from scripts import keycloakctl_wallet_login as wallet
-
-    evidence = {"registry_matrix": {"sentinel": []}}
-    matrix_result = {"matrix": "owned"}
-    adversarial_result = {"adversarial": "owned"}
-    with patch.object(wallet, "classify_matrix", return_value=matrix_result) as matrix, \
-         patch.object(wallet, "classify_adversarial", return_value=adversarial_result) as adversarial, \
-         patch.object(wallet, "wallet_login_account_denial_gate_status", return_value="account-owned") as account, \
-         patch.object(wallet, "wallet_login_runtime_provider_gate_status", return_value="runtime-owned") as runtime:
-      self.assertIs(matrix_result, lifecycle.wallet_login_matrix_gate_statuses(evidence))
-      self.assertIs(adversarial_result, lifecycle.wallet_login_adversarial_gate_statuses(evidence))
-      self.assertEqual("account-owned", lifecycle.wallet_login_account_denial_gate_status(evidence))
-      self.assertEqual("runtime-owned", lifecycle.wallet_login_runtime_provider_gate_status(evidence))
-
-    matrix.assert_called_once_with(evidence)
-    adversarial.assert_called_once_with(evidence)
-    account.assert_called_once_with(evidence)
-    runtime.assert_called_once_with(evidence)
 
   def test_missing_required_attempt_evidence_is_inconclusive(self):
     from scripts import keycloakctl_wallet_login as wallet

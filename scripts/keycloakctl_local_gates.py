@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# This inventory is the canonical suite for keycloakctl and lifecycle compatibility.
+# This inventory is the canonical keycloakctl Python acceptance suite.
 PYTHON_TESTS = (
   "scripts.test_wallet_login_result",
   "scripts.test_issue8_oidc",
@@ -30,6 +30,7 @@ PYTHON_TESTS = (
   "scripts.test_acceptance_ledger",
   "scripts.test_acceptance_workflow",
   "scripts.test_keycloakctl",
+  "scripts.test_keycloakctl_wallet_login",
   "scripts.test_issue74_deployment_record",
   "scripts.test_issue74_observed_deployment",
   "scripts.test_issue74_deploy_plan",
@@ -40,10 +41,8 @@ PYTHON_TESTS = (
   "scripts.test_issue74_restricted_artifacts",
   "scripts.test_oidc_rp_fixture",
   "scripts.test_issue6_single_node_profile",
-  "scripts.test_lifecycle",
   "scripts.test_image_lifecycle",
   "scripts.test_issue61_native_roles",
-  "scripts.test_remote_test_host",
 )
 
 

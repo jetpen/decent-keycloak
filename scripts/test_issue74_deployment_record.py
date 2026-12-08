@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from scripts import issue74_deployment_record as ownership
-from scripts import keycloakctl_local_gates, lifecycle
+from scripts import keycloakctl_local_gates
 
 
 RUN = "a" * 32
@@ -171,7 +171,9 @@ class OwnershipRecordTest(unittest.TestCase):
   def test_acceptance_inventories_and_map_include_offline_scope(self):
     module = "scripts.test_issue74_deployment_record"
     self.assertIn("scripts.test_issue74_observed_deployment", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(keycloakctl_local_gates.PYTHON_TESTS, lifecycle.PYTHON_TESTS)
+    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(len(keycloakctl_local_gates.PYTHON_TESTS),
+                     len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
     criteria = [line for line in migration_map.splitlines() if line.startswith(tuple(f"| {number}." for number in range(1, 11)))]
     self.assertEqual(10, len(criteria))

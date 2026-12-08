@@ -1,6 +1,6 @@
 # Historical remote test-host lifecycle
 
-> **Historical reference only — do not use these notes to operate a target.** The legacy `remote-test-host` flow has not been migrated to the current keycloakctl contract. No target-side setup or operation is authorized or performed by this document. Any future remote use must go through an implementation that enforces the current Issue #74 contract and requires fresh exact-scope authorization.
+> **Historical reference only — do not use these notes to operate a target.** The legacy `remote-test-host` execution implementation and public profile have been removed. The current `keycloakctl verify readiness` assertion preserves only the old OIDC discovery outcome; it is not a migration of the old transfer/deploy/Serve/tunnel/teardown flow. No target-side setup or operation is authorized or performed by this document.
 
 The former `remote-test-host` profile was documented as a tailnet-only integration flow. Its source combined the normal local build/test/image-smoke lifecycle with image transfer over Tailscale SSH, temporary Keycloak startup, and HTTPS master-realm OIDC discovery/issuer checks. It did not qualify browser, Android, wallet, or production behavior. This description is historical, not an invocation guide or evidence that a run succeeded.
 
@@ -14,12 +14,12 @@ The legacy preflight expected an unused Serve configuration and free port 8080. 
 
 ## Migration status
 
-This procedure is historical legacy documentation. The `remote-test-host` flow has not been migrated to the current keycloakctl contract and must not be invoked; `scripts/lifecycle.py` is retained only until command/caller parity is demonstrated. In particular, the command formerly shown here did not bind to the adopted #73 baseline/run-intent/approval contract. No target-side operation is authorized or performed by this document. Future remote operations would require an implementation that enforces the current Issue #74 contract and fresh, exact-scope authorization.
+This procedure is historical legacy documentation. The former `remote-test-host` CLI profile and its helper module were removed. The separate `./keycloakctl verify readiness --run-id RUN_ID --config FILE --allow-live` route validates the same-run run-intent/config binding and checks only the exact OIDC discovery issuer over the configured public origin. It makes bounded, read-only HTTPS requests; it does not set up or inspect SSH, Podman, proxy, Serve, Funnel, tunnels, containers, or teardown. Fake-adapter tests are not live public-route evidence. No target-side operation is authorized or performed by this document.
 
 The legacy design did not enable Tailscale Funnel, publish a registry image, or expose Keycloak directly on a network interface. The old source bound Keycloak to `127.0.0.1:8080` and used Tailscale Serve for a private tailnet HTTPS route. Its bootstrap password handling was designed to use a private process environment rather than a command argument, local lifecycle variable, log, or receipt. This summary does not qualify that behavior.
 
 ## Historical image and cleanup design (not current instructions)
 
-The old source streamed an image archive from local Podman to target Podman over Tailscale SSH and inspected it by immutable image ID. It used run-scoped aliases rather than retagging or removing `decent-keycloak:latest`, and associated container identity/labels/image ID with a lifecycle run ID. The teardown code was designed to verify and remove only resources matching those values, then read back absence. These are descriptions of retained legacy code, not current verified behavior or an authorized cleanup procedure.
+The former source streamed an image archive from local Podman to target Podman over Tailscale SSH and inspected it by immutable image ID. Those source implementations have been removed; the description above is historical only, not retained callable code, current behavior, or an authorized cleanup procedure.
 
 Legacy receipts used `target/lifecycle/evidence/`. They are not evidence of current keycloakctl contract compliance. No failed or partial remote run should be resumed from this historical procedure.

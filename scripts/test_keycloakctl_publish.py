@@ -80,7 +80,6 @@ class PublishDispatchTest(unittest.TestCase):
     shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.root / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "scripts/keycloakctl_source.py", self.root / "scripts/keycloakctl_source.py")
     shutil.copy2(ROOT / "scripts/issue74_deploy_plan.py", self.root / "scripts/issue74_deploy_plan.py")
-    shutil.copy2(ROOT / "scripts/lifecycle.py", self.root / "scripts/lifecycle.py")
     (self.root / ".gitignore").write_text("target/\n.keycloakctl/\n")
     import subprocess
     for command in (["git", "init", "-q", str(self.root)],
@@ -773,7 +772,7 @@ class PublishDispatchTest(unittest.TestCase):
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
     self.assertIn("`publish` has a candidate-only transfer adapter and synthetic-boundary tests, but no live transfer/readback has been exercised", contributing)
-    self.assertIn("The remaining remote lifecycle verbs are unavailable or incomplete because their adapters and verified readbacks are incomplete", contributing)
+    self.assertIn("No live/remote operation was performed.", contributing)
     self.assertIn("--allow-live` is the operator's explicit per-invocation authorization", contributing)
     self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
