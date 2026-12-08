@@ -105,8 +105,8 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     self.assertIn("run: ./keycloakctl acceptance --profile ci", workflow)
     self.assertIn('"scripts.test_keycloakctl"', local_gates)
     self.assertIn('"scripts.test_keycloakctl_promote"', local_gates)
-    self.assertIn('"scripts.test_lifecycle"', local_gates)
-    self.assertIn('"scripts.test_remote_test_host"', local_gates)
+    self.assertNotIn('"scripts.test_lifecycle"', local_gates)
+    self.assertNotIn('"scripts.test_remote_test_host"', local_gates)
     self.assertIn('"python-tests"', local_gates)
 
   def test_acceptance_workflow_requests_java_21_without_a_patch_pin(self):
