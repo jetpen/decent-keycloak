@@ -43,6 +43,8 @@ FULL_PROFILES = (*LOCAL_PROFILES, *LIVE_PROFILES)
 PROFILES = FULL_PROFILES
 MAX_JSON_BYTES = 8192
 MAX_REMOTE_OUTPUT_BYTES = 65536
+READINESS_DISCOVERY_ATTEMPTS = 40
+READINESS_DISCOVERY_INTERVAL_SECONDS = 3.0
 RESERVATIONS = (".keycloakctl", "run-ids")
 RUNS = ("target", "keycloakctl", "runs")
 PREPARE = ("setup", "preflight", "build", "test", "publish", "deploy", "configure")
@@ -54,6 +56,36 @@ PLANS = {
 }
 LIVE_PHASES = {"publish", "deploy", "configure", "integration-test", "verify readiness", "verify qualification", "teardown"}
 TEST_STEPS = ("java-tests", "surefire", "python-tests", "python-compile", "image-smoke", "rp-fixture-smoke", "diff-check")
+
+
+def acceptance_plan(profile: str, *, pull_base_images: bool = False) -> dict:
+  """Describe the ordered stages actually executed by local acceptance."""
+  if profile not in ("offline", "ci"):
+    raise ValueError("acceptance plan supports only offline and ci profiles")
+  if pull_base_images and profile != "offline":
+    raise ValueError("--pull-base-images is supported only for the offline profile")
+  local_gate = [sys.executable, "-m", "scripts.keycloakctl_local_gates"]
+  steps = [
+      {"name": "preflight", "action": "check local tools, versions, and selected container engine"},
+      {"name": "java-tests", "command": ["mvn", "--batch-mode", "--no-transfer-progress", "package"]},
+      {"name": "surefire", "command": local_gate + ["verify-surefire"]},
+      {"name": "provider-service-registration", "command": local_gate + ["verify-provider"]},
+      {"name": "python-tests", "command": local_gate + ["python-tests"]},
+      {"name": "python-compile", "command": local_gate + ["python-compile"]},
+  ]
+  if pull_base_images:
+    steps.append({"name": "base-image-pull", "action": "pull digest-pinned base images with the selected local engine"})
+  steps.extend([
+      {"name": "provider-image-build", "action": "build and record the provider image"},
+      {"name": "rp-fixture-image-build", "action": "build the test-only RP fixture image"},
+      {"name": "image-smoke", "action": "smoke the provider image"},
+      {"name": "rp-fixture-smoke", "action": "smoke the RP fixture image offline"},
+      {"name": "diff-check", "command": local_gate + ["diff-check"]},
+      {"name": "cleanup", "action": "record cleanup=not_run; retain built images"},
+  ])
+  return {"profile": profile, "steps": steps}
+
+
 IMAGE_FINGERPRINT_TARGETS = tuple(sorted(IMAGE_BUILD_ARTIFACTS_BY_TARGET))
 PHASE_HELP = {
   "preflight": "check local toolchain/engine prerequisites; readiness/qualification also have read-only remote target probes",
@@ -1220,19 +1252,33 @@ def verify_readiness_discovery(public_origin: str, adapter=None) -> None:
   issuer = public_origin + "/keycloak/realms/master"
   url = issuer + "/.well-known/openid-configuration"
   adapter = ReadinessDiscoveryAdapter() if adapter is None else adapter
-  try:
-    status, body = adapter.fetch(url)
-    if type(status) is not int or status != 200:
-      raise Rejected("readiness OIDC discovery HTTP failure")
-    if type(body) is not bytes or len(body) > MAX_REMOTE_OUTPUT_BYTES:
-      raise Rejected("readiness OIDC discovery response is invalid")
-    document = parse_json(body)
-    if type(document) is not dict or document.get("issuer") != issuer:
-      raise Rejected("readiness OIDC discovery issuer mismatch")
-  except Rejected:
-    raise
-  except (OSError, TimeoutError, UnicodeError, ValueError, TypeError, RecursionError):
-    raise Rejected("readiness OIDC discovery unavailable") from None
+  last_error = "readiness OIDC discovery unavailable"
+  for attempt in range(READINESS_DISCOVERY_ATTEMPTS):
+    try:
+      status, body = adapter.fetch(url)
+    except (OSError, TimeoutError, UnicodeError, ValueError, TypeError, RecursionError):
+      last_error = "readiness OIDC discovery unavailable"
+    else:
+      if type(status) is not int:
+        raise Rejected("readiness OIDC discovery response is invalid")
+      if 300 <= status < 400:
+        raise Rejected("readiness OIDC discovery redirect rejected")
+      if status != 200:
+        last_error = "readiness OIDC discovery HTTP failure"
+      else:
+        if type(body) is not bytes or len(body) > MAX_REMOTE_OUTPUT_BYTES:
+          raise Rejected("readiness OIDC discovery response is invalid")
+        try:
+          document = parse_json(body)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+          last_error = "readiness OIDC discovery unavailable"
+        else:
+          if type(document) is not dict or document.get("issuer") != issuer:
+            raise Rejected("readiness OIDC discovery issuer mismatch")
+          return
+    if attempt + 1 < READINESS_DISCOVERY_ATTEMPTS:
+      time.sleep(READINESS_DISCOVERY_INTERVAL_SECONDS)
+  raise Rejected(last_error)
 
 
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
@@ -2480,9 +2526,11 @@ those remote probes.
 
 Run-intent-bound remote operations are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-`verify readiness` makes one bounded, read-only HTTPS OIDC discovery request to
-`remote.public_origin`; it does not change Tailscale Serve, proxy, or tunnel
-configuration and does not advance phase state. Schema v4 uses distinct
+`verify readiness` makes up to 40 bounded, read-only HTTPS OIDC discovery requests to
+`remote.public_origin`, retrying I/O/timeout, malformed-JSON, and non-200 failures
+every 3 seconds, with a 10-second timeout per request. Redirects and issuer
+mismatches are rejected immediately. It does not change Tailscale Serve, proxy,
+or tunnel configuration and does not advance phase state. Schema v4 uses distinct
 normal-operation and cleanup-only teardown scopes, v3 binds no `window`, and
 v1/v2 remain historical formats. `--allow-live` on the current invocation is
 sufficient authorization to initiate its one run-intent-bound operation. This
@@ -2504,8 +2552,8 @@ matches the sealed run-intent.
 `promote --allow-publish` is a separate existing registry publication gate,
 unrelated to remote Keycloak actions.
 
-The offline acceptance profile runs provider and RP fixture image builds/smokes,
-retains local images, and records cleanup as not run.
+The offline and CI acceptance profiles run the same provider and RP fixture
+image builds/smokes, retain local images, and record cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
 invocation supplies `--allow-live`. `verify readiness` has an offline fake-tested,
 read-only public-origin OIDC discovery path; no live public endpoint, DNS/TLS,
@@ -2564,7 +2612,9 @@ unavailable or incomplete.
       command.add_argument("--projection", metavar="FILE",
                            help="exact adopted-design case-projection bytes; required for remote preflight")
     if name == "acceptance":
-      command.add_argument("--profile", choices=("offline",), required=True)
+      command.add_argument("--profile", choices=("offline", "ci"), required=True)
+      command.add_argument("--pull-base-images", action="store_true",
+                           help="pull digest-pinned Dockerfile bases before local image builds (offline profile only)")
     elif name in ("setup", "validate-config", "full"):
       profile_choices = config_fields()["profile"]["enum"] if name == "validate-config" else (
           FULL_PROFILES if name == "full" else PROFILES)
@@ -2649,20 +2699,36 @@ def write_acceptance_receipt(receipt: dict) -> Path:
   return path
 
 
-def run_acceptance(profile: str) -> int:
+def run_acceptance(profile: str, *, pull_base_images: bool = False) -> int:
   """Run the local offline acceptance profile and persist its outcome."""
-  if profile != "offline":
-    print("error: acceptance supports only the offline profile", file=sys.stderr)
+  if profile not in ("offline", "ci"):
+    print("error: acceptance supports only the offline and ci profiles", file=sys.stderr)
+    return 2
+  if pull_base_images and profile != "offline":
+    print("error: --pull-base-images is supported only for the offline profile", file=sys.stderr)
     return 2
   try:
     source = acceptance_source_provenance()
   except (OSError, UnicodeError, RuntimeError, ValueError):
-    print("error: acceptance source provenance unavailable", file=sys.stderr)
+    receipt = {"version": 2, "run_id": uuid4().hex, "profile": profile,
+               "status": "failed", "source": {"provenance_status": "unavailable"},
+               "stages": [{"name": "source-provenance", "status": "fail"},
+                          {"name": "cleanup", "status": "not_run"}]}
+    try:
+      path = write_acceptance_receipt(receipt)
+    except OSError:
+      print("error: acceptance source provenance unavailable; failure receipt could not be written",
+            file=sys.stderr)
+      return 2
+    print(f"error: acceptance source provenance unavailable; receipt: {path}", file=sys.stderr)
     return 2
   receipt = {"version": 2, "run_id": uuid4().hex, "profile": profile,
              "status": "running", "source": source, "stages": []}
   try:
-    status = acceptance_run_stages(profile, receipt)
+    if pull_base_images:
+      status = acceptance_run_stages(profile, receipt, pull_base_images=True)
+    else:
+      status = acceptance_run_stages(profile, receipt)
   except Exception:
     status = 2
   if status:
@@ -2694,7 +2760,56 @@ def run_acceptance(profile: str) -> int:
   return 0
 
 
-def acceptance_run_stages(profile: str, receipt: dict) -> int:
+def pinned_container_base_images(root: Path = ROOT) -> tuple[str, ...]:
+  """Return unique digest-pinned external bases from repository Dockerfiles."""
+  dockerfiles = (root / "container/Dockerfile", root / "container/rp-fixture/Dockerfile")
+  images = []
+  seen_images = set()
+  for dockerfile in dockerfiles:
+    stages = set()
+    try:
+      lines = dockerfile.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+      raise RuntimeError("container Dockerfile unavailable") from None
+    for line in lines:
+      words = line.partition("#")[0].split()
+      if not words or words[0].upper() != "FROM":
+        continue
+      image_index = 1
+      while image_index < len(words) and words[image_index].startswith("--"):
+        image_index += 1
+      if image_index >= len(words):
+        raise RuntimeError("container Dockerfile has an invalid FROM instruction")
+      image = words[image_index]
+      if image.lower() not in stages:
+        if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", image):
+          raise RuntimeError("container base images must be pinned by digest")
+        if image not in seen_images:
+          seen_images.add(image)
+          images.append(image)
+      alias_index = image_index + 1
+      if alias_index + 1 < len(words) and words[alias_index].upper() == "AS":
+        stages.add(words[alias_index + 1].lower())
+  if not images:
+    raise RuntimeError("no pinned container base images found")
+  return tuple(images)
+
+
+def pull_container_base_images(engine: str, *, root: Path = ROOT) -> None:
+  """Pull only digest-pinned external bases named by the local Dockerfiles."""
+  if engine not in ("docker", "podman"):
+    raise ValueError("unsupported local container engine")
+  for image in pinned_container_base_images(root):
+    try:
+      result = subprocess.run([engine, "pull", image], cwd=root, capture_output=True,
+                              text=True, check=False, timeout=900)
+    except (OSError, subprocess.TimeoutExpired):
+      raise RuntimeError("pinned container base image pull failed") from None
+    if result.returncode:
+      raise RuntimeError("pinned container base image pull failed")
+
+
+def acceptance_run_stages(profile: str, receipt: dict, *, pull_base_images: bool = False) -> int:
   """Execute offline local gates and retain their run-scoped images."""
   engine = "docker" if os.environ.get("CI", "").lower() == "true" else "podman"
   config = {"version": 1, "profile": "dev", "engine": engine}
@@ -2725,6 +2840,7 @@ def acceptance_run_stages(profile: str, receipt: dict) -> int:
     if not stage("provider-service-registration", lambda: require_zero(verify_provider_registration())): return 2
     if not stage("python-tests", lambda: require_zero(run_acceptance_command("python-tests"))): return 2
     if not stage("python-compile", lambda: require_zero(run_acceptance_command("python-compile"))): return 2
+    if pull_base_images and not stage("base-image-pull", lambda: pull_container_base_images(engine)): return 2
     if not stage("provider-image-build", lambda: perform_build(state, config)): return 2
     record("rp-fixture-image-build", "pass")
     if not stage("image-smoke", lambda: perform_test(state, config)): return 2
@@ -3669,6 +3785,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "images":
       return run_image_lifecycle(args)
     if args.command == "acceptance":
+      if args.pull_base_images:
+        return run_acceptance(args.profile, pull_base_images=True)
       return run_acceptance(args.profile)
     elif args.command == "validate-artifacts":
       validate_artifact_inputs(args.baseline, args.projection, args.config)

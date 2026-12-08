@@ -556,6 +556,57 @@ class PromotionMigrationTests(unittest.TestCase):
       self.assertEqual("failed", persisted["status"])
       self.assertEqual("fail", persisted["steps"]["temporary_tag_cleanup"])
 
+  def test_trusted_revision_refreshes_main_before_ancestry_check(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      adapters = keycloakctl_promote.PromotionAdapters(Path(temporary))
+      fetched = CompletedProcess([], 0, "", "")
+      ancestor = CompletedProcess([], 0, "", "")
+      with patch.object(adapters, "text", side_effect=(fetched, ancestor)) as text:
+        self.assertTrue(adapters.trusted_revision("a" * 40))
+      self.assertEqual([
+          (["git", "fetch", "--no-tags", "origin",
+            "+refs/heads/main:refs/remotes/origin/main"],),
+          (["git", "merge-base", "--is-ancestor", "a" * 40, "origin/main"],),
+      ], [call.args for call in text.call_args_list])
+
+      with patch.object(adapters, "text", return_value=CompletedProcess([], 1, "", "")) as text:
+        self.assertFalse(adapters.trusted_revision("b" * 40))
+      text.assert_called_once_with([
+          "git", "fetch", "--no-tags", "origin",
+          "+refs/heads/main:refs/remotes/origin/main"])
+
+      with patch.object(adapters, "text", side_effect=(fetched, CompletedProcess([], 1, "", ""))):
+        self.assertFalse(adapters.trusted_revision("c" * 40))
+
+  def test_manifest_identity_binds_config_digest_to_accepted_image_id(self):
+    image_id = "sha256:" + "a" * 64
+    manifest = json.dumps({"schemaVersion": 2, "config": {"digest": image_id},
+        "layers": []}, separators=(",", ":")).encode()
+
+    digest, config_digest = keycloakctl_promote.manifest_identity(manifest, image_id)
+
+    self.assertEqual("sha256:" + hashlib.sha256(manifest).hexdigest(), digest)
+    self.assertEqual(image_id, config_digest)
+    altered = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "b" * 64},
+        "layers": []}, separators=(",", ":")).encode()
+    with self.assertRaisesRegex(ValueError, "image identity"):
+      keycloakctl_promote.manifest_identity(altered, image_id)
+
+  def test_release_candidate_destination_rejects_credentials_and_non_rc_tags(self):
+    valid = "docker://registry.example.invalid/team/provider:v1.0.0-rc.1"
+    self.assertEqual(valid, keycloakctl_promote.validate_release_candidate_destination(valid))
+    digest = "sha256:" + "a" * 64
+    self.assertEqual("registry.example.invalid/team/provider:v1.0.0-rc.1@" + digest,
+        keycloakctl_promote.immutable_registry_reference(valid, digest))
+    with self.assertRaisesRegex(ValueError, "digest"):
+      keycloakctl_promote.immutable_registry_reference(valid, "latest")
+    for invalid in (
+        "docker://user@registry.example.invalid/team/provider:v1.0.0-rc.1",
+        "docker://registry.example.invalid/team/provider:latest",
+    ):
+      with self.assertRaises(ValueError):
+        keycloakctl_promote.validate_release_candidate_destination(invalid)
+
   def test_public_promote_requires_authorization_before_receipt_access(self):
     result = keycloakctl_cli.main([
         "promote", "--receipt", "/missing/receipt.json",

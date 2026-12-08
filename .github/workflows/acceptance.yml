@@ -44,7 +44,7 @@ jobs:
         id: acceptance
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: ./keycloakctl acceptance --profile offline
+        run: ./keycloakctl acceptance --profile ci
 
       - name: Diagnose local preflight failure (sanitized)
         if: failure() && steps.acceptance.outcome == 'failure'
