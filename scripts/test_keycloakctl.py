@@ -2643,10 +2643,11 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("scripts.test_issue61_native_roles", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_keycloakctl_publish", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(28, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(29, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(29, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
