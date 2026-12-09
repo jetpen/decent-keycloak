@@ -73,20 +73,23 @@ def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
   profile = intent.get("profile") if type(intent) is dict else None
   expected_v4_scope = (list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE[profile])
                        if profile in keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE else None)
-  cleanup_only_v4_scope = (version == 4 and scope == []
+  cleanup_only_v5_scope = (version in (4, 5) and scope == []
                             and intent.get("cleanup_operations") == ["teardown"])
-  expected_scope = expected_v4_scope if version == 4 else (["publish"] if version == 2 else ["publish", "deploy"])
+  expected_scope = expected_v4_scope if version in (4, 5) else (["publish"] if version == 2 else ["publish", "deploy"])
   if (type(intent) is not dict or intent.get("run_id") != run_id
-      or type(version) is not int or version not in (2, 3, 4)
+      or type(version) is not int or version not in (2, 3, 4, 5)
       or intent.get("profile") not in ("readiness", "qualification")
       or intent.get("scope") != "local-only" or intent.get("status") != "verified"
       or (version in (2, 3) and (scope != expected_scope
                                  or "remote_operations" in intent))
-      or (version == 4 and ((scope != expected_v4_scope and not cleanup_only_v4_scope)
+      or (version in (4, 5) and ((scope != expected_scope and not cleanup_only_v5_scope)
                             or intent.get("cleanup_operations") != ["teardown"]
                             or "window" in intent or "planned_remote_operations" in intent))
       or (version == 2 and "window" not in intent)
-      or (version in (3, 4) and "window" in intent)
+      or (version in (3, 4, 5) and "window" in intent)
+      or (version in (2, 3, 4) and "helper_jar_sha256" in intent)
+      or (version == 5 and (type(intent.get("helper_jar_sha256")) is not str
+                            or re.fullmatch(r"[0-9a-f]{64}", intent["helper_jar_sha256"]) is None))
       or intent.get("operations") != ["local-preflight", "local-build", "local-test"]
       or intent.get("config_sha256") != sha256(config_raw).hexdigest()
       or type(intent.get("target")) is not dict

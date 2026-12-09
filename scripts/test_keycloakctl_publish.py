@@ -154,31 +154,21 @@ class PublishDispatchTest(unittest.TestCase):
       helper.assert_not_called()
       self.assertEqual(before, self._state_files())
 
-  def test_public_deploy_command_records_and_reads_back_intent_only_plan_then_refuses_execution(self):
+  def test_public_deploy_rejects_legacy_intent_before_plan_write(self):
     from scripts import issue74_deploy_plan
     before = self._state_files()
-    now = __import__("datetime").datetime(2027, 1, 1, 0, 30,
-        tzinfo=__import__("datetime").timezone.utc)
-    with (patch.object(issue74_deploy_plan, "utc_now", return_value=now),
-          patch.object(cli, "transfer_publish_image", create=True,
+    with (patch.object(cli, "transfer_publish_image", create=True,
                        side_effect=AssertionError("deploy reached transfer")),
           patch.object(cli, "perform_preflight", side_effect=AssertionError("deploy reached preflight")),
-          redirect_stdout(io.StringIO()) as output, redirect_stderr(self.stderr)):
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
       result = cli.main(["deploy", "--run-id", self.run_id, "--config", str(self.config_path),
           "--allow-live"])
-    self.assertEqual(3, result, self.stderr.getvalue())
-    self.assertIn("remote resource adapter is not implemented", self.stderr.getvalue())
-    self.assertNotIn("audit-only", output.getvalue() + self.stderr.getvalue())
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    record = json.loads((run_dir / issue74_deploy_plan.FILENAME).read_bytes())
-    self.assertEqual("local-intent-only", record["status"])
-    self.assertEqual("keycloakctl-local-deploy-plan", record["document_type"])
-    self.assertNotEqual(before, self._state_files())
-    self.assertEqual(record, issue74_deploy_plan.read_plan(self.run_id,
-        (run_dir / "run-intent.json").read_bytes(), self.config_raw, root=self.root, now=now))
-    self.assertEqual(3, self._deploy("--allow-live", "--approval-ref", "audit-only",
-        "--approval-sha256", "a" * 64))
-    self.assertEqual(record, json.loads((run_dir / issue74_deploy_plan.FILENAME).read_bytes()))
+    self.assertEqual(2, result, self.stderr.getvalue())
+    self.assertIn("deploy requires a schema-v5 run-intent", self.stderr.getvalue())
+    self.assertNotIn("audit-only", self.stderr.getvalue())
+    self.assertEqual(before, self._state_files())
+    self.assertFalse((self.root / "target/keycloakctl/runs" / self.run_id /
+                      (issue74_deploy_plan.FILENAME or "deploy-plan.json")).exists())
 
   def test_deploy_scope_rejects_v2_publish_only_intent_and_leaves_bytes_unchanged(self):
     from scripts import issue74_deploy_plan
@@ -199,20 +189,21 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual([], calls)
     self.assertEqual(before, self._state_files())
 
-  def test_deploy_v3_plan_is_non_expiring_but_still_refuses_execution(self):
+  def test_deploy_v3_intent_is_rejected_without_plan_or_external_access(self):
     from scripts import issue74_deploy_plan
-    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
-    now = __import__("datetime").datetime(2030, 1, 1, 0, 0,
-        tzinfo=__import__("datetime").timezone.utc)
-    with (patch.object(issue74_deploy_plan, "utc_now", return_value=now),
+    before = self._state_files()
+    with (patch.object(issue74_deploy_plan, "persist_plan",
+                       side_effect=AssertionError("legacy plan write attempted")),
+          patch.object(cli, "transfer_publish_image", create=True,
+                       side_effect=AssertionError("deploy reached transfer")),
           redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
       result = self._deploy("--allow-live", "--approval-ref", "audit-only",
           "--approval-sha256", "a" * 64)
-    self.assertEqual(3, result)
-    self.assertIn("remote resource adapter is not implemented", self.stderr.getvalue())
-    record = json.loads((run_dir / issue74_deploy_plan.FILENAME).read_bytes())
-    self.assertEqual("local-intent-only", record["status"])
-    self.assertEqual(2, len(record["resources"]))
+    self.assertEqual(2, result)
+    self.assertIn("deploy requires a schema-v5 run-intent", self.stderr.getvalue())
+    self.assertEqual(before, self._state_files())
+    self.assertFalse((self.root / "target/keycloakctl/runs" / self.run_id /
+                      (issue74_deploy_plan.FILENAME or "deploy-plan.json")).exists())
 
   def test_deploy_rejects_missing_config_and_target_mismatch_before_plan_write(self):
     from scripts import issue74_deploy_plan
@@ -231,7 +222,7 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual(2, result)
     self.assertIn("run configuration readback conflict", self.stderr.getvalue())
     self.assertFalse((self.root / "target/keycloakctl/runs" / self.run_id /
-                      issue74_deploy_plan.FILENAME).exists())
+                      (issue74_deploy_plan.FILENAME or "deploy-plan.json")).exists())
 
   def _state_files(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
@@ -260,6 +251,139 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertIn("invalid local run plan", self.stderr.getvalue())
     self.assertEqual(before, intent_path.read_bytes())
     self.assertEqual(source_before, (run_dir / "source-manifest.json").read_bytes())
+
+  def test_full_generates_and_resumes_v5_locally_without_remote_dispatch(self):
+    plan_path = self.root / "target/keycloakctl-local-run-plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    plan["schema_version"] = 5
+    plan.pop("planned_remote_operations", None)
+    plan.pop("window", None)
+    plan["remote_operations"] = []
+    plan["cleanup_operations"] = ["teardown"]
+    plan["helper_jar_sha256"] = "d" * 64
+    plan_path.write_bytes(cli.canonical_json(plan))
+
+    self.stdout = io.StringIO()
+    self.stderr = io.StringIO()
+    self._seal_run()
+    run_id = self.run_id or ""
+    run_dir = self.root / "target/keycloakctl/runs" / run_id
+    intent_path = run_dir / "run-intent.json"
+    intent = json.loads(intent_path.read_bytes())
+    self.assertEqual(5, intent["schema_version"])
+    self.assertEqual("d" * 64, intent["helper_jar_sha256"])
+    self.assertEqual([], intent["remote_operations"])
+    self.assertEqual(["teardown"], intent["cleanup_operations"])
+
+    self.stdout = io.StringIO()
+    self.stderr = io.StringIO()
+    with (patch.object(cli, "perform_local_preflight"),
+          patch.object(cli, "perform_build"),
+          patch.object(cli, "perform_test"),
+          patch.object(cli, "perform_publish", side_effect=AssertionError("full dispatched publish")),
+          patch.object(cli, "perform_preflight", side_effect=AssertionError("full dispatched remote preflight")),
+          redirect_stdout(self.stdout), redirect_stderr(self.stderr)):
+      resumed = cli.main(["full", "--run-id", run_id, "--profile", "readiness",
+          "--config", str(self.config_path), "--baseline", str(self.baseline),
+          "--projection", str(self.projection), "--run-plan", str(plan_path)])
+    self.assertEqual(0, resumed, self.stderr.getvalue())
+    self.assertIn("no remote operations performed", self.stdout.getvalue())
+    self.assertEqual(intent, json.loads(intent_path.read_bytes()))
+    self.assertIn("binding only", __import__("json").loads(
+        (ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes()
+    )["properties"]["helper_jar_sha256"]["description"].lower())
+
+    sealed_bytes = intent_path.read_bytes()
+    original_plan_bytes = plan_path.read_bytes()
+    tampered = json.loads(original_plan_bytes)
+    tampered["helper_jar_sha256"] = "e" * 64
+    plan_path.write_bytes(cli.canonical_json(tampered))
+    side_effects = []
+    with (patch.object(cli, "perform_local_preflight", side_effect=lambda *_: side_effects.append("preflight")),
+          patch.object(cli, "perform_build", side_effect=lambda *_: side_effects.append("build")),
+          patch.object(cli, "perform_test", side_effect=lambda *_: side_effects.append("test")),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      rejected = cli.main(["full", "--run-id", run_id, "--profile", "readiness",
+          "--config", str(self.config_path), "--baseline", str(self.baseline),
+          "--projection", str(self.projection), "--run-plan", str(plan_path)])
+    self.assertEqual(2, rejected)
+    self.assertEqual([], side_effects)
+    self.assertEqual(sealed_bytes, intent_path.read_bytes())
+    self.assertNotEqual(original_plan_bytes, plan_path.read_bytes())
+
+    plan_path.write_bytes(original_plan_bytes)
+    tampered_plan_bytes = json.loads(original_plan_bytes)
+    tampered_plan_bytes["assigned_operators"]["scope_ref"] = "different-scope"
+    plan_path.write_bytes(cli.canonical_json(tampered_plan_bytes))
+    with (patch.object(cli, "perform_local_preflight", side_effect=lambda *_: side_effects.append("preflight")),
+          patch.object(cli, "perform_build", side_effect=lambda *_: side_effects.append("build")),
+          patch.object(cli, "perform_test", side_effect=lambda *_: side_effects.append("test")),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      rejected_plan_bytes = cli.main(["full", "--run-id", run_id, "--profile", "readiness",
+          "--config", str(self.config_path), "--baseline", str(self.baseline),
+          "--projection", str(self.projection), "--run-plan", str(plan_path)])
+    self.assertEqual(2, rejected_plan_bytes)
+    self.assertEqual([], side_effects)
+    self.assertEqual(sealed_bytes, intent_path.read_bytes())
+
+  def test_valid_v5_deploy_reads_back_local_plan_then_stops_at_adapter_boundary(self):
+    plan_path = self.root / "target/keycloakctl-local-run-plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    plan["schema_version"] = 5
+    plan.pop("planned_remote_operations", None)
+    plan.pop("window", None)
+    plan["remote_operations"] = list(cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+    plan["cleanup_operations"] = ["teardown"]
+    plan["helper_jar_sha256"] = "d" * 64
+    plan_path.write_bytes(cli.canonical_json(plan))
+    self.stdout = io.StringIO()
+    self.stderr = io.StringIO()
+    self._seal_run()
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent_raw = (run_dir / "run-intent.json").read_bytes()
+    adapters = []
+    with (patch.object(cli, "transfer_publish_image", side_effect=lambda *a, **k: adapters.append("transfer")),
+          patch.object(cli, "perform_preflight", side_effect=lambda *a, **k: adapters.append("preflight")),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._deploy("--allow-live")
+    self.assertEqual(3, result, self.stderr.getvalue())
+    self.assertIn("target adapter is not implemented", self.stderr.getvalue())
+    self.assertEqual([], adapters)
+    record = json.loads((run_dir / "deploy-plan.json").read_bytes())
+    self.assertEqual("local-intent-only", record["status"])
+    self.assertEqual(sha256(intent_raw).hexdigest(), record["intent_sha256"])
+    self.assertEqual("d" * 64, json.loads(intent_raw)["helper_jar_sha256"])
+
+  def test_configure_and_teardown_reject_v4_before_any_external_adapter(self):
+    plan_path = self.root / "target/keycloakctl-local-run-plan.json"
+    plan = json.loads(plan_path.read_bytes())
+    plan["schema_version"] = 4
+    plan.pop("planned_remote_operations", None)
+    plan.pop("window", None)
+    plan["remote_operations"] = list(cli.REMOTE_OPERATIONS_BY_PROFILE["readiness"])
+    plan["cleanup_operations"] = ["teardown"]
+    plan.pop("helper_jar_sha256", None)
+    plan_path.write_bytes(cli.canonical_json(plan))
+    self.stdout = io.StringIO()
+    self.stderr = io.StringIO()
+    self._seal_run()
+    run_id = self.run_id or ""
+    self.assertEqual(4, json.loads((self.root / "target/keycloakctl/runs" / run_id /
+                                   "run-intent.json").read_bytes())["schema_version"])
+    from scripts import issue74_deploy_plan
+    for command in ("deploy", "configure", "teardown"):
+      self.stderr = io.StringIO()
+      with (patch.object(issue74_deploy_plan, "persist_plan",
+                         side_effect=AssertionError(f"{command} wrote a deploy plan")),
+            patch.object(cli, "transfer_publish_image", create=True,
+                         side_effect=AssertionError(f"{command} reached transfer")),
+            patch.object(cli, "perform_preflight",
+                         side_effect=AssertionError(f"{command} reached preflight")),
+            redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+        result = cli.main([command, "--run-id", run_id, "--config", str(self.config_path),
+                           "--allow-live"])
+      self.assertEqual(2, result, self.stderr.getvalue())
+      self.assertIn(f"{command} requires a schema-v5 run-intent", self.stderr.getvalue())
 
   def test_v1_local_only_intent_cannot_authorize_publish(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id

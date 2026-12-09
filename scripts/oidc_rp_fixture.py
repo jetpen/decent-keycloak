@@ -113,14 +113,37 @@ class RPFixture:
       self._expire_sessions()
       return len(self._sessions)
 
-  def start(self, *, bind_host: str = "127.0.0.1", bind_port: int = 0) -> ThreadingHTTPServer:
+  def start(self, *, bind_host: str | None = None, bind_port: int = 0,
+      bind_mode: str | None = None, container_ip: str | None = None) -> ThreadingHTTPServer:
     if self._server is not None:
       raise RuntimeError("test RP fixture is already running")
+    if bind_mode is None:
+      if container_ip is not None:
+        raise ValueError("container IP requires a versioned RP bind mode")
+      selected_host = "127.0.0.1" if bind_host is None else bind_host
+    elif bind_mode == "container-private-ip-v1":
+      if bind_host is not None or container_ip is None:
+        raise ValueError("versioned private RP bind requires only one container IP")
+      try:
+        address = ipaddress.ip_address(container_ip)
+      except ValueError:
+        raise ValueError("versioned private RP bind requires an RFC1918 IPv4 address") from None
+      private_networks = tuple(ipaddress.ip_network(network) for network in
+          ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+      if (not isinstance(address, ipaddress.IPv4Address)
+          or not any(address in network for network in private_networks)
+          or str(address) != container_ip or bind_port != 18081):
+        raise ValueError("versioned private RP bind requires an exact RFC1918 IPv4 address on port 18081")
+      selected_host = container_ip
+    else:
+      raise ValueError("unsupported RP bind mode")
     try:
-      address = ipaddress.ip_address(bind_host)
+      address = ipaddress.ip_address(selected_host)
     except ValueError:
       raise ValueError("test RP listener must bind a literal address") from None
-    if address.is_loopback:
+    if bind_mode == "container-private-ip-v1":
+      pass
+    elif address.is_loopback:
       if type(bind_port) is not int or not 0 <= bind_port <= 65535:
         raise ValueError("invalid loopback RP listener port")
     elif (address.version != 4 or address not in ipaddress.ip_network("100.64.0.0/10")
@@ -411,13 +434,21 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--public-origin", help="exact external HTTPS origin, without a path")
   parser.add_argument("--route-prefix", help="fixed public RP path prefix, e.g. /rp")
   parser.add_argument("--bind-host", help="literal listener address; no wildcard or hostname")
+  parser.add_argument("--bind-mode", choices=("container-private-ip-v1",),
+      help="versioned listener mode; container-private-ip-v1 binds only the exact RFC1918 container IP")
+  parser.add_argument("--container-ip", help="exact RFC1918 IPv4 address assigned inside the RP container")
   parser.add_argument("--port", type=int, default=18081,
-      help="listener port (18081 for tailnet mode; zero is loopback-only)")
+      help="listener port (18081 for tailnet and container-private-ip-v1 modes; zero is loopback-only)")
   parser.add_argument("--session-ttl-seconds", type=int, default=60)
-  args = parser.parse_args(argv)
+  cli_args = list(sys.argv[1:] if argv is None else argv)
+  for option in ("--bind-mode", "--container-ip"):
+    occurrences = sum(1 for item in cli_args if item == option or item.startswith(option + "="))
+    if occurrences > 1:
+      parser.error(f"{option} may be specified only once")
+  args = parser.parse_args(cli_args)
   if args.smoke:
     if any((args.issuer, args.client_id, args.public_origin, args.route_prefix,
-            args.bind_host)) or args.port != 18081 or args.session_ttl_seconds != 60:
+            args.bind_host, args.bind_mode, args.container_ip)) or args.port != 18081 or args.session_ttl_seconds != 60:
       parser.error("--smoke does not accept serving configuration")
     fixture = RPFixture(FixtureConfig("http://127.0.0.1:1/issuer", "local-smoke"))
     try:
@@ -432,13 +463,22 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
   if (not args.issuer or not args.client_id or not args.public_origin
-      or args.route_prefix is None or not args.bind_host):
-    parser.error("--serve requires issuer, client ID, public origin, route prefix, and bind host")
+      or args.route_prefix is None):
+    parser.error("--serve requires issuer, client ID, public origin, and route prefix")
+  if args.bind_mode == "container-private-ip-v1":
+    if args.container_ip is None or args.bind_host is not None or args.port != 18081:
+      parser.error("container-private-ip-v1 requires one --container-ip, no --bind-host, and port 18081")
+  elif not args.bind_host or args.container_ip is not None:
+    parser.error("legacy --serve requires --bind-host and does not accept --container-ip")
   try:
     fixture = RPFixture(FixtureConfig(args.issuer, args.client_id,
         session_ttl_seconds=args.session_ttl_seconds,
         public_origin=args.public_origin, route_prefix=args.route_prefix))
-    server = fixture.start(bind_host=args.bind_host, bind_port=args.port)
+    if args.bind_mode == "container-private-ip-v1":
+      server = fixture.start(bind_mode=args.bind_mode, container_ip=args.container_ip,
+          bind_port=args.port)
+    else:
+      server = fixture.start(bind_host=args.bind_host, bind_port=args.port)
   except (OSError, ValueError):
     print("RP fixture configuration or listener failed", file=sys.stderr)
     return 2

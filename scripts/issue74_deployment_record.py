@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
@@ -64,6 +65,83 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
       if identifier in identifiers:
         raise ValueError
       identifiers.add(identifier)
+    if record["schema_version"] == 2:
+      intent = json.loads(intent_raw.decode("utf-8"))
+      if type(intent) is not dict:
+        raise ValueError
+      from scripts import keycloakctl_cli
+      keycloakctl_cli.validate_run_intent_document(intent)
+      if (type(intent.get("schema_version")) is not int
+          or intent["schema_version"] != 5
+          or intent.get("helper_jar_sha256") != record["helper_jar_sha256"]):
+        raise ValueError
+      sources = {entry["name"]: entry["sha256"] for entry in record["config_sources"]}
+      derived = {entry["kind"]: entry for entry in record["derived_configs"]}
+      locators = {entry["kind"]: entry for entry in record["pre_create_locators"]}
+      expected_derived_paths = {
+          "realm-marker-config": f"$HOME/.local/state/keycloakctl/runs/{run_id}/realm-marker-config.json",
+          "client-marker-config": f"$HOME/.local/state/keycloakctl/runs/{run_id}/client-marker-config.json",
+      }
+      if (set(sources) != {"realm-source", "client-source"}
+          or set(derived) != {"realm-marker-config", "client-marker-config"}
+          or set(locators) != {"realm", "client"}
+          or any(derived[kind].get("path") != path
+                 or derived[kind].get("file_mode") != 0o600
+                 or derived[kind].get("directory_mode") != 0o700
+                 for kind, path in expected_derived_paths.items())
+          or locators["realm"]["marker"] != run_id
+          or locators["client"]["marker"] != run_id
+          or locators["realm"]["source_sha256"] != sources["realm-source"]
+          or locators["client"]["source_sha256"] != sources["client-source"]
+          or locators["realm"]["config_sha256"] != derived["realm-marker-config"]["sha256"]
+          or locators["client"]["config_sha256"] != derived["client-marker-config"]["sha256"]):
+        raise ValueError
+      resources = record["resources"]
+      networks = [item for item in resources if item["kind"] == "network"]
+      containers = {item["kind"]: item for item in resources
+                    if item["kind"] in ("keycloak-container", "rp-container")}
+      realms = [item for item in resources if item["kind"] == "realm"]
+      clients = [item for item in resources if item["kind"] == "client"]
+      admin_accounts = [item for item in resources if item["kind"] == "temporary-admin-account"]
+      endpoints = [item for item in resources if item["kind"] == "published-endpoint"]
+      secrets = [item for item in resources if item["kind"] in ("podman-secret", "temporary-secret-file")]
+      podman_secrets = [item for item in secrets if item["kind"] == "podman-secret"]
+      secret_files = [item for item in secrets if item["kind"] == "temporary-secret-file"]
+      expected_secret_path = f"$HOME/.local/state/keycloakctl/runs/{run_id}/"
+      safe_secret_path = (type(secret_files[0].get("path")) is str
+                          and re.fullmatch(re.escape(expected_secret_path)
+                              + r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",
+                              secret_files[0]["path"]) is not None) if secret_files else False
+      target = intent.get("target")
+      expected_roles = Counter({
+          "network": 1, "keycloak-container": 1, "rp-container": 1,
+          "realm": 1, "client": 1, "temporary-admin-account": 1,
+          "published-endpoint": 2, "podman-secret": 1, "temporary-secret-file": 1})
+      if (type(target) is not dict or type(target.get("ip_address")) is not str
+          or Counter(item["kind"] for item in resources) != expected_roles
+          or len(networks) != 1
+          or set(containers) != {"keycloak-container", "rp-container"}
+          or any(item.get("resource_id") != item.get("container_id")
+                 or item.get("network_id") != networks[0]["resource_id"]
+                 or item.get("image_id") != (intent["provider_image_id"] if role == "keycloak-container"
+                                               else intent["rp_fixture_image_id"])
+                 for role, item in containers.items())
+          or len(realms) != 1 or len(clients) != 1 or len(admin_accounts) != 1
+          or realms[0]["resource_id"] == locators["realm"]["name"]
+          or clients[0]["resource_id"] == locators["client"]["name"]
+          or not admin_accounts[0]["resource_id"]
+          or {item["resource_id"]: item.get("port") for item in endpoints}
+             != {"public-keycloak": 18080, "public-rp": 18081}
+          or any(item.get("address") != target["ip_address"] for item in endpoints)
+          or len(podman_secrets) != 1
+          or podman_secrets[0].get("secret_name") != "issue74-bootstrap-admin"
+          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin"
+          or len(secret_files) != 1
+          or not safe_secret_path
+          or secret_files[0]["resource_id"] != secret_files[0]["path"]
+          or secret_files[0].get("file_mode") != 0o600
+          or secret_files[0].get("directory_mode") != 0o700):
+        raise ValueError
     return True
   except Exception:
     raise RecordRejected("deployment resource record rejected") from None
@@ -77,6 +155,8 @@ def _validated_resources(record: dict, run_id: str, intent_raw: bytes) -> list[d
 def teardown_targets(record: dict, run_id: str, intent_raw: bytes, adapter) -> list[tuple[str, str]]:
   """Return present exact-run-owned IDs after preflighting every recorded ID."""
   resources = _validated_resources(record, run_id, intent_raw)
+  if record["schema_version"] == 2:
+    raise RecordRejected("schema-v2 teardown requires the remote lifecycle adapter")
   targets = []
   try:
     for item in resources:
@@ -94,6 +174,8 @@ def teardown_targets(record: dict, run_id: str, intent_raw: bytes, adapter) -> l
 def verify_absent(record: dict, run_id: str, intent_raw: bytes, adapter) -> bool:
   """Verify every declared exact ID is absent; never inspect by wildcard."""
   resources = _validated_resources(record, run_id, intent_raw)
+  if record["schema_version"] == 2:
+    raise RecordRejected("schema-v2 teardown requires the remote lifecycle adapter")
   try:
     if any(adapter.read_owner(item["kind"], item["resource_id"]) is not None for item in resources):
       raise ValueError

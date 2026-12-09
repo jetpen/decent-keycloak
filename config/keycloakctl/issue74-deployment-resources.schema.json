@@ -1,34 +1,95 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:decent-keycloak:issue-74:deployment-resources:v1",
+  "$id": "urn:decent-keycloak:issue-74:deployment-resources:v2",
   "title": "Issue #74 local deployment resource ownership record",
-  "description": "Offline syntax and internal-consistency data only. A valid record is untrusted input and provides no deployment, owner authentication, proof of ownership, actual cleanup, approval, readiness, or qualification evidence. Resource identifiers are opaque, non-secret references whose exact syntax is component-owned and unverified here; never store credential contents.",
+  "description": "Offline syntax and internal-consistency data only. A valid record is untrusted local ownership/readback assertion data and provides no deployment, owner authentication, proof of ownership, actual cleanup, approval, readiness, or qualification evidence. Resource identifiers are bounded and non-secret; never store credential contents.",
   "type": "object",
   "additionalProperties": false,
   "required": ["document_type", "schema_version", "run_id", "intent_sha256", "resources"],
   "properties": {
     "document_type": {"const": "keycloakctl-local-deployment-resources"},
-    "schema_version": {"const": 1},
+    "schema_version": {"type": "integer", "enum": [1, 2]},
     "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "intent_sha256": {"$ref": "#/$defs/sha256"},
-    "resources": {
-      "type": "array",
-      "minItems": 1,
-      "maxItems": 128,
-      "items": {"$ref": "#/$defs/resource"}
-    }
+    "resources": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "object"}},
+    "helper_jar_sha256": {"$ref": "#/$defs/sha256"},
+    "config_sources": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/configSource"}},
+    "derived_configs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/derivedConfig"}},
+    "pre_create_locators": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/preCreateLocator"}}
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "resource": {
-      "type": "object",
-      "additionalProperties": false,
+    "identifier": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^*?\\[\\]{}\\u0000-\\u001f\\u007f]+$"},
+    "v1Resource": {
+      "type": "object", "additionalProperties": false,
       "required": ["kind", "resource_id", "owner_run_id"],
       "properties": {
         "kind": {"enum": ["container", "keycloak-container", "rp-container", "realm-data", "temporary-config", "temporary-credential", "proxy-process", "web-server-process", "funnel-config"]},
-        "resource_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^*?\\[\\]{}\\u0000-\\u001f\\u007f]+$"},
+        "resource_id": {"$ref": "#/$defs/identifier"},
         "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}
       }
+    },
+    "v2Resource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "resource_id", "owner_run_id"],
+      "properties": {
+        "kind": {"enum": ["network", "keycloak-container", "rp-container", "realm", "client", "temporary-admin-account", "temporary-config", "temporary-credential", "published-endpoint", "podman-secret", "temporary-secret-file"]},
+        "resource_id": {"$ref": "#/$defs/identifier"},
+        "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "image_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "network_id": {"$ref": "#/$defs/identifier"},
+        "container_id": {"$ref": "#/$defs/identifier"},
+        "address": {"type": "string", "maxLength": 128},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "secret_name": {"const": "issue74-bootstrap-admin"},
+        "path": {"type": "string", "maxLength": 128, "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "file_mode": {"const": 384},
+        "directory_mode": {"const": 448}
+      }
+    },
+    "configSource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "sha256"],
+      "properties": {"name": {"enum": ["realm-source", "client-source"]}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "derivedConfig": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "sha256", "path", "file_mode", "directory_mode"],
+      "properties": {
+        "kind": {"enum": ["realm-marker-config", "client-marker-config"]},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "path": {"type": "string", "maxLength": 160,
+          "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/(?:realm-marker-config|client-marker-config)\\.json$"},
+        "file_mode": {"const": 384},
+        "directory_mode": {"const": 448}
+      }
+    },
+    "preCreateLocator": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "name", "marker", "source_sha256", "config_sha256"],
+      "properties": {
+        "kind": {"enum": ["realm", "client"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$"},
+        "marker": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "source_sha256": {"$ref": "#/$defs/sha256"},
+        "config_sha256": {"$ref": "#/$defs/sha256"}
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
+      "then": {
+        "not": {"anyOf": [{"required": ["helper_jar_sha256"]}, {"required": ["config_sources"]}, {"required": ["derived_configs"]}, {"required": ["pre_create_locators"]}]},
+        "properties": {"resources": {"items": {"$ref": "#/$defs/v1Resource"}}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
+      "then": {
+        "required": ["helper_jar_sha256", "config_sources", "derived_configs", "pre_create_locators"],
+        "properties": {"resources": {"items": {"$ref": "#/$defs/v2Resource"}}}
+      }
+    }
+  ]
 }

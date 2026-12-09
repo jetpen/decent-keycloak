@@ -24,7 +24,8 @@
         1,
         2,
         3,
-        4
+        4,
+        5
       ]
     },
     "profile": {
@@ -89,6 +90,11 @@
         ]
       ],
       "description": "schema-v4: separate cleanup-only scope; not owner approval or resource readback"
+    },
+    "helper_jar_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Immutable helper JAR digest binding only; actual JAR build/readback is a later gate."
     }
   },
   "$defs": {
@@ -334,7 +340,7 @@
       "if": {
         "properties": {
           "schema_version": {
-            "const": 4
+            "enum": [4, 5]
           }
         },
         "required": [
@@ -399,7 +405,7 @@
       "if": {
         "properties": {
           "schema_version": {
-            "const": 4
+            "enum": [4, 5]
           },
           "profile": {
             "const": "readiness"
@@ -503,7 +509,7 @@
       "if": {
         "properties": {
           "schema_version": {
-            "const": 4
+            "enum": [4, 5]
           },
           "profile": {
             "const": "qualification"
@@ -539,6 +545,14 @@
           }
         }
       }
+    },
+    {
+      "if": {"properties": {"schema_version": {"enum": [1, 2, 3, 4]}}, "required": ["schema_version"]},
+      "then": {"not": {"required": ["helper_jar_sha256"]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 5}}, "required": ["schema_version"]},
+      "then": {"required": ["helper_jar_sha256"]}
     }
   ]
 }

@@ -2,17 +2,34 @@
 from __future__ import annotations
 
 import copy
+import json
 import unittest
 from hashlib import sha256
 from pathlib import Path
 
 from scripts import issue74_deployment_record as ownership
 from scripts import keycloakctl_local_gates
+from scripts.test_issue74_deploy_plan import intent_document as base_intent_document
 
 
 RUN = "a" * 32
 INTENT_RAW = b'{"run_id":"' + RUN.encode("ascii") + b'"}'
 INTENT = sha256(INTENT_RAW).hexdigest()
+def _v5_intent_bytes():
+  intent = base_intent_document()
+  intent["schema_version"] = 5
+  intent.pop("planned_remote_operations")
+  intent["remote_operations"] = []
+  intent["cleanup_operations"] = ["teardown"]
+  intent["helper_jar_sha256"] = "1" * 64
+  intent["provider_image_id"] = "sha256:" + "6" * 64
+  intent["rp_fixture_image_id"] = "sha256:" + "7" * 64
+  intent["target"]["ip_address"] = "100.64.0.2"
+  return json.dumps(intent, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+V5_INTENT_RAW = _v5_intent_bytes()
+V5_INTENT = sha256(V5_INTENT_RAW).hexdigest()
 RECORD = {
   "document_type": "keycloakctl-local-deployment-resources",
   "schema_version": 1,
@@ -168,13 +185,108 @@ class OwnershipRecordTest(unittest.TestCase):
       self.assertIn(disclaimer, schema["description"].lower())
     self.assertTrue(ownership.validate_record(RECORD, RUN, INTENT_RAW))
 
+  def test_v1_reader_is_unchanged_and_v2_binds_exact_observables_without_credentials(self):
+    self.assertEqual(1, RECORD["schema_version"])
+    self.assertTrue(ownership.validate_record(RECORD, RUN, INTENT_RAW))
+    v2 = {
+      "document_type": "keycloakctl-local-deployment-resources", "schema_version": 2,
+      "run_id": RUN, "intent_sha256": V5_INTENT,
+      "helper_jar_sha256": "1" * 64,
+      "config_sources": [{"name": "realm-source", "sha256": "2" * 64},
+                         {"name": "client-source", "sha256": "3" * 64}],
+      "derived_configs": [{"kind": "realm-marker-config", "sha256": "4" * 64,
+                           "path": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/realm-marker-config.json",
+                           "file_mode": 384, "directory_mode": 448},
+                          {"kind": "client-marker-config", "sha256": "5" * 64,
+                           "path": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/client-marker-config.json",
+                           "file_mode": 384, "directory_mode": 448}],
+      "pre_create_locators": [{"kind": "realm", "name": "r-" + RUN,
+                                "marker": RUN, "source_sha256": "2" * 64,
+                                "config_sha256": "4" * 64},
+                               {"kind": "client", "name": "c-" + RUN,
+                                "marker": RUN, "source_sha256": "3" * 64,
+                                "config_sha256": "5" * 64}],
+      "resources": [{"kind": "network", "resource_id": "net-immutable-01",
+                     "owner_run_id": RUN},
+                    {"kind": "keycloak-container", "resource_id": "ctr-immutable-01",
+                     "owner_run_id": RUN, "image_id": "sha256:" + "6" * 64,
+                     "network_id": "net-immutable-01", "container_id": "ctr-immutable-01"},
+                    {"kind": "rp-container", "resource_id": "ctr-immutable-02",
+                     "owner_run_id": RUN, "image_id": "sha256:" + "7" * 64,
+                     "network_id": "net-immutable-01", "container_id": "ctr-immutable-02"},
+                    {"kind": "realm", "resource_id": "realm-server-id-01", "owner_run_id": RUN},
+                    {"kind": "client", "resource_id": "client-server-id-02", "owner_run_id": RUN},
+                    {"kind": "temporary-admin-account", "resource_id": "admin-" + RUN,
+                     "owner_run_id": RUN},
+                    {"kind": "published-endpoint", "resource_id": "public-keycloak",
+                     "owner_run_id": RUN, "address": "100.64.0.2", "port": 18080},
+                    {"kind": "published-endpoint", "resource_id": "public-rp",
+                     "owner_run_id": RUN, "address": "100.64.0.2", "port": 18081},
+                    {"kind": "podman-secret", "resource_id": "issue74-bootstrap-admin",
+                     "owner_run_id": RUN, "secret_name": "issue74-bootstrap-admin"},
+                    {"kind": "temporary-secret-file",
+                     "resource_id": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/bootstrap-admin.secret",
+                     "path": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/bootstrap-admin.secret",
+                     "file_mode": 384, "directory_mode": 448, "owner_run_id": RUN}],
+    }
+    self.assertNotEqual(v2["pre_create_locators"][0]["name"],
+                        next(item["resource_id"] for item in v2["resources"] if item["kind"] == "realm"))
+    self.assertNotEqual(v2["pre_create_locators"][1]["name"],
+                        next(item["resource_id"] for item in v2["resources"] if item["kind"] == "client"))
+    self.assertTrue(ownership.validate_record(v2, RUN, V5_INTENT_RAW))
+
+    class NoV2AdapterAccess:
+      calls = []
+      def read_owner(self, *args): self.calls.append(("read", args))
+      def remove(self, *args): self.calls.append(("remove", args))
+
+    no_v2_access = NoV2AdapterAccess()
+    for operation in (ownership.teardown_targets, ownership.verify_absent, ownership.teardown_owned):
+      with self.subTest(operation=operation.__name__), self.assertRaises(ownership.RecordRejected):
+        operation(v2, RUN, V5_INTENT_RAW, no_v2_access)
+    self.assertEqual([], no_v2_access.calls)
+
+    for mutate in (
+      lambda doc: doc.update(unexpected="x"),
+      lambda doc: doc["derived_configs"][0].update(sha256="bad"),
+      lambda doc: doc["derived_configs"][0].update(sha256="8" * 64),
+      lambda doc: doc["derived_configs"][0].update(path="$HOME/.local/state/keycloakctl/runs/" + "b" * 32 + "/realm-marker-config.json"),
+      lambda doc: doc["derived_configs"][0].update(path="$HOME/.local/state/keycloakctl/runs/" + RUN + "/client-marker-config.json"),
+      lambda doc: doc["derived_configs"][0].update(file_mode=420),
+      lambda doc: doc["derived_configs"][0].update(directory_mode=493),
+      lambda doc: doc["derived_configs"].pop(),
+      lambda doc: doc["pre_create_locators"][0].update(source_sha256="0" * 64),
+      lambda doc: doc["resources"][1].update(image_id="sha256:" + "8" * 64),
+      lambda doc: doc["resources"][1].update(kind="rp-container"),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "realm").update(
+          resource_id=doc["pre_create_locators"][0]["name"]),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "client").update(
+          resource_id=doc["pre_create_locators"][1]["name"]),
+      lambda doc: doc["resources"].remove(next(item for item in doc["resources"] if item["kind"] == "realm")),
+      lambda doc: doc["resources"].remove(next(item for item in doc["resources"] if item["kind"] == "client")),
+      lambda doc: doc["resources"].append({"kind": "published-endpoint", "resource_id": "admin",
+          "owner_run_id": RUN, "address": "100.64.0.2", "port": 19000}),
+      lambda doc: doc["resources"][6].update(address="100.64.0.3"),
+      lambda doc: doc.update(helper_jar_sha256="9" * 64),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "podman-secret").update(secret_name="other-secret"),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "temporary-secret-file").update(path="/tmp/credential"),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "temporary-secret-file").update(file_mode=420),
+      lambda doc: doc.update(password="never"),
+    ):
+      candidate = copy.deepcopy(v2)
+      mutate(candidate)
+      with self.subTest(candidate=candidate), self.assertRaises(ownership.RecordRejected):
+        ownership.validate_record(candidate, RUN, V5_INTENT_RAW)
+
   def test_acceptance_inventories_and_map_include_offline_scope(self):
     module = "scripts.test_issue74_deployment_record"
     self.assertIn("scripts.test_issue74_observed_deployment", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
     self.assertEqual(len(keycloakctl_local_gates.PYTHON_TESTS),
                      len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
+    self.assertIn("Canonical 28-module selection", migration_map)
     criteria = [line for line in migration_map.splitlines() if line.startswith(tuple(f"| {number}." for number in range(1, 11)))]
     self.assertEqual(10, len(criteria))
     criterion_nine = next(line for line in criteria if line.startswith("| 9."))
