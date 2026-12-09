@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:decent-keycloak:issue-74:attempt-journal:v1",
   "title": "Issue #74 local attempt journal",
-  "description": "Versioned recovery metadata for incomplete fake-tested target lifecycle operations. It binds intent and plan but is not proof of target state, ownership, cleanup, readiness, or qualification. Never store credentials, secret values, tokens, or value-derived hashes.",
+  "description": "Versioned recovery metadata for incomplete run-scoped target lifecycle operations. It binds intent and plan but is not proof of target state, ownership, cleanup, readiness, or qualification. Never store credentials, secret values, tokens, or value-derived hashes.",
   "type": "object",
   "additionalProperties": false,
   "required": ["document_type", "schema_version", "run_id", "operation", "intent_sha256", "plan_sha256", "state", "resources"],
@@ -26,7 +26,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["kind", "owner_run_id", "state", "spec_sha256"],
       "properties": {
-        "kind": {"enum": ["network", "keycloak-container", "rp-container", "realm", "client", "temporary-admin-account", "published-endpoint", "podman-secret", "temporary-secret-file", "derived-config"]},
+        "kind": {"enum": ["network", "keycloak-data-volume", "keycloak-container", "rp-container", "realm", "client", "temporary-admin-account", "published-endpoint", "podman-secret", "temporary-secret-file", "derived-config"]},
         "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
         "state": {"enum": ["planned", "creating", "created", "verified", "uncertain", "removing", "absent"]},
         "resource_id": {"$ref": "#/$defs/identifier"},

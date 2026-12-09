@@ -33,15 +33,17 @@
       "type": "object", "additionalProperties": false,
       "required": ["kind", "resource_id", "owner_run_id"],
       "properties": {
-        "kind": {"enum": ["network", "keycloak-container", "rp-container", "realm", "client", "temporary-admin-account", "temporary-config", "temporary-credential", "published-endpoint", "podman-secret", "temporary-secret-file"]},
+        "kind": {"enum": ["network", "keycloak-data-volume", "keycloak-container", "rp-container", "realm", "client", "temporary-admin-account", "verifier-principal", "temporary-config", "temporary-credential", "published-endpoint", "podman-secret", "temporary-secret-file"]},
         "resource_id": {"$ref": "#/$defs/identifier"},
         "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
         "image_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "network_id": {"$ref": "#/$defs/identifier"},
+        "data_volume": {"$ref": "#/$defs/identifier"},
         "container_id": {"$ref": "#/$defs/identifier"},
         "address": {"type": "string", "maxLength": 128},
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "secret_name": {"const": "issue74-bootstrap-admin"},
+        "verifier_user_id": {"$ref": "#/$defs/identifier"},
         "path": {"type": "string", "maxLength": 128, "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "file_mode": {"const": 384},
         "directory_mode": {"const": 448}

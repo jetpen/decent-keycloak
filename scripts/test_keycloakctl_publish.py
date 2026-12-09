@@ -344,9 +344,11 @@ class PublishDispatchTest(unittest.TestCase):
     adapters = []
     with (patch.object(cli, "transfer_publish_image", side_effect=lambda *a, **k: adapters.append("transfer")),
           patch.object(cli, "perform_preflight", side_effect=lambda *a, **k: adapters.append("preflight")),
+          patch.object(cli, "TARGET_ADAPTER_FACTORY", return_value=None) as factory,
           redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
       result = self._deploy("--allow-live")
     self.assertEqual(3, result, self.stderr.getvalue())
+    factory.assert_called_once()
     self.assertIn("target adapter is not implemented", self.stderr.getvalue())
     self.assertEqual([], adapters)
     record = json.loads((run_dir / "deploy-plan.json").read_bytes())
@@ -380,8 +382,10 @@ class PublishDispatchTest(unittest.TestCase):
             patch.object(cli, "perform_preflight",
                          side_effect=AssertionError(f"{command} reached preflight")),
             redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
-        result = cli.main([command, "--run-id", run_id, "--config", str(self.config_path),
-                           "--allow-live"])
+        args = [command, "--run-id", run_id, "--config", str(self.config_path), "--allow-live"]
+        if command == "configure":
+          args.extend(("--baseline", "baseline.json", "--projection", "projection.json"))
+        result = cli.main(args)
       self.assertEqual(2, result, self.stderr.getvalue())
       self.assertIn(f"{command} requires a schema-v5 run-intent", self.stderr.getvalue())
 

@@ -208,29 +208,31 @@ class OwnershipRecordTest(unittest.TestCase):
                                 "config_sha256": "5" * 64}],
       "resources": [{"kind": "network", "resource_id": "net-immutable-01",
                      "owner_run_id": RUN},
+                    {"kind": "keycloak-data-volume",
+                     "resource_id": "issue74-keycloak-data-" + RUN,
+                     "owner_run_id": RUN},
                     {"kind": "keycloak-container", "resource_id": "ctr-immutable-01",
                      "owner_run_id": RUN, "image_id": "sha256:" + "6" * 64,
-                     "network_id": "net-immutable-01", "container_id": "ctr-immutable-01"},
+                     "network_id": "net-immutable-01", "container_id": "ctr-immutable-01",
+                     "data_volume": "issue74-keycloak-data-" + RUN},
                     {"kind": "rp-container", "resource_id": "ctr-immutable-02",
                      "owner_run_id": RUN, "image_id": "sha256:" + "7" * 64,
                      "network_id": "net-immutable-01", "container_id": "ctr-immutable-02"},
-                    {"kind": "realm", "resource_id": "realm-server-id-01", "owner_run_id": RUN},
+                    {"kind": "realm", "resource_id": "r-" + RUN, "owner_run_id": RUN},
                     {"kind": "client", "resource_id": "client-server-id-02", "owner_run_id": RUN},
                     {"kind": "temporary-admin-account", "resource_id": "admin-" + RUN,
                      "owner_run_id": RUN},
+                    {"kind": "verifier-principal", "resource_id": "verifier-client-id",
+                     "verifier_user_id": "verifier-user-id", "owner_run_id": RUN},
                     {"kind": "published-endpoint", "resource_id": "public-keycloak",
                      "owner_run_id": RUN, "address": "100.64.0.2", "port": 18080},
                     {"kind": "published-endpoint", "resource_id": "public-rp",
                      "owner_run_id": RUN, "address": "100.64.0.2", "port": 18081},
                     {"kind": "podman-secret", "resource_id": "issue74-bootstrap-admin",
-                     "owner_run_id": RUN, "secret_name": "issue74-bootstrap-admin"},
-                    {"kind": "temporary-secret-file",
-                     "resource_id": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/bootstrap-admin.secret",
-                     "path": "$HOME/.local/state/keycloakctl/runs/" + RUN + "/bootstrap-admin.secret",
-                     "file_mode": 384, "directory_mode": 448, "owner_run_id": RUN}],
+                     "owner_run_id": RUN, "secret_name": "issue74-bootstrap-admin"}],
     }
-    self.assertNotEqual(v2["pre_create_locators"][0]["name"],
-                        next(item["resource_id"] for item in v2["resources"] if item["kind"] == "realm"))
+    self.assertEqual(v2["pre_create_locators"][0]["name"],
+                     next(item["resource_id"] for item in v2["resources"] if item["kind"] == "realm"))
     self.assertNotEqual(v2["pre_create_locators"][1]["name"],
                         next(item["resource_id"] for item in v2["resources"] if item["kind"] == "client"))
     self.assertTrue(ownership.validate_record(v2, RUN, V5_INTENT_RAW))
@@ -259,18 +261,21 @@ class OwnershipRecordTest(unittest.TestCase):
       lambda doc: doc["resources"][1].update(image_id="sha256:" + "8" * 64),
       lambda doc: doc["resources"][1].update(kind="rp-container"),
       lambda doc: next(item for item in doc["resources"] if item["kind"] == "realm").update(
-          resource_id=doc["pre_create_locators"][0]["name"]),
+          resource_id="r-" + "b" * 32),
       lambda doc: next(item for item in doc["resources"] if item["kind"] == "client").update(
           resource_id=doc["pre_create_locators"][1]["name"]),
       lambda doc: doc["resources"].remove(next(item for item in doc["resources"] if item["kind"] == "realm")),
       lambda doc: doc["resources"].remove(next(item for item in doc["resources"] if item["kind"] == "client")),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "keycloak-data-volume").update(
+          resource_id="issue74-keycloak-data-" + "b" * 32),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "keycloak-container").update(
+          data_volume="foreign-volume"),
       lambda doc: doc["resources"].append({"kind": "published-endpoint", "resource_id": "admin",
           "owner_run_id": RUN, "address": "100.64.0.2", "port": 19000}),
-      lambda doc: doc["resources"][6].update(address="100.64.0.3"),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "published-endpoint" and item["resource_id"] == "public-keycloak").update(address="100.64.0.3"),
       lambda doc: doc.update(helper_jar_sha256="9" * 64),
       lambda doc: next(item for item in doc["resources"] if item["kind"] == "podman-secret").update(secret_name="other-secret"),
-      lambda doc: next(item for item in doc["resources"] if item["kind"] == "temporary-secret-file").update(path="/tmp/credential"),
-      lambda doc: next(item for item in doc["resources"] if item["kind"] == "temporary-secret-file").update(file_mode=420),
+      lambda doc: next(item for item in doc["resources"] if item["kind"] == "verifier-principal").update(verifier_user_id=""),
       lambda doc: doc.update(password="never"),
     ):
       candidate = copy.deepcopy(v2)
@@ -287,7 +292,11 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertEqual(len(keycloakctl_local_gates.PYTHON_TESTS),
                      len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
-    self.assertIn("Canonical 28-module selection", migration_map)
+    self.assertIn("Canonical 29-module selection", migration_map)
+    self.assertIn("This map records the bounded offline/local/CI implementation, including the guarded production deploy/configure/teardown paths and their fake-tool coverage", migration_map)
+    self.assertNotIn("offline deploy preparation", migration_map)
+    self.assertIn("Deploy writes and reads back a run-intent-bound local plan, then dispatches through the production Tailscale SSH/rootless Podman adapter", migration_map)
+    self.assertNotIn("then refuses before starting containers or calling Tailscale", migration_map)
     criteria = [line for line in migration_map.splitlines() if line.startswith(tuple(f"| {number}." for number in range(1, 11)))]
     self.assertEqual(10, len(criteria))
     criterion_nine = next(line for line in criteria if line.startswith("| 9."))

@@ -46,13 +46,17 @@ class BootstrapSecretHandoffTests(unittest.TestCase):
 
   def invoke(self, target):
     with mock.patch.object(handoff.secrets, "token_urlsafe", return_value=self.SECRET) as generate:
-      result = handoff.bootstrap_admin(target, run_id=self.RUN_ID, image=self.IMAGE)
+      result = handoff.bootstrap_admin(target, run_id=self.RUN_ID, image=self.IMAGE,
+          data_volume="issue74-keycloak-data-" + self.RUN_ID)
     return result, generate
 
   def test_handoff_creates_target_secret_from_stdin_and_scopes_env_to_helper(self):
     target = FakeTarget()
     result, generate = self.invoke(target)
-    self.assertEqual({"ok": True, "secret_retained": True}, result)
+    self.assertEqual({"ok": True,
+                      "secret_ref": {"kind": "podman-secret",
+                                     "name": handoff.secret_name(self.RUN_ID)},
+                      "secret_retained": True}, result)
     generate.assert_called_once_with(36)
     self.assertEqual(self.SECRET.encode(), target.submitted)
     name = handoff.secret_name(self.RUN_ID)
@@ -98,7 +102,8 @@ class BootstrapSecretHandoffTests(unittest.TestCase):
     target = FakeTarget(existing={"name": handoff.secret_name(self.RUN_ID), "labels": {}})
     with mock.patch.object(handoff.secrets, "token_urlsafe") as generate:
       with self.assertRaisesRegex(handoff.HandoffError, "secret_name_conflict"):
-        handoff.bootstrap_admin(target, run_id=self.RUN_ID, image=self.IMAGE)
+        handoff.bootstrap_admin(target, run_id=self.RUN_ID, image=self.IMAGE,
+            data_volume="issue74-keycloak-data-" + self.RUN_ID)
     generate.assert_not_called()
     self.assertEqual(["inspect"], [event[0] for event in target.events])
 
@@ -179,19 +184,25 @@ class BootstrapSecretHandoffTests(unittest.TestCase):
 
   def test_helper_payload_is_valid_bash_and_uses_pinned_image_entrypoint(self):
     name = handoff.secret_name(self.RUN_ID)
-    argv = handoff.bootstrap_helper_argv(image=self.IMAGE, name=name, run_id=self.RUN_ID)
+    volume = "issue74-keycloak-data-" + self.RUN_ID
+    argv = handoff.bootstrap_helper_argv(
+        image=self.IMAGE, name=name, run_id=self.RUN_ID, data_volume=volume)
     result = subprocess.run(["/bin/bash", "-n", "-c", argv[-1]],
         text=True, capture_output=True, check=False)
     self.assertEqual(0, result.returncode, result.stderr)
     self.assertEqual("/bin/bash", argv[argv.index("--entrypoint") + 1])
     self.assertIn("type=mount", argv[argv.index("--secret") + 1])
     self.assertIn("mode=0400", argv[argv.index("--secret") + 1])
+    self.assertEqual(
+        ["--volume", volume + ":/opt/keycloak/data:Z,U"],
+        argv[argv.index("--volume"):argv.index("--volume") + 2])
 
   def test_non_pinned_keycloak_image_is_rejected_before_target_access(self):
     target = FakeTarget()
     with self.assertRaisesRegex(handoff.HandoffError, "pinned_keycloak_image_required"):
       handoff.bootstrap_admin(target, run_id=self.RUN_ID,
-          image="quay.io/keycloak/keycloak@sha256:" + "b" * 64)
+          image="quay.io/keycloak/keycloak@sha256:" + "b" * 64,
+          data_volume="issue74-keycloak-data-" + self.RUN_ID)
     self.assertEqual([], target.events)
 
   def test_secret_value_is_never_in_argv_or_persistent_environment(self):
