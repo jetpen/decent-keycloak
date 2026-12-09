@@ -99,6 +99,64 @@ class DeployPlanTest(unittest.TestCase):
     with self.assertRaises(deploy_plan.DeployPlanRejected):
       deploy_plan.build_plan("b" * 32, self.intent, CONFIG)
 
+  def test_v5_run_intent_requires_helper_jar_hash_and_keeps_v1_to_v4_readers(self):
+    versions = []
+    for version in (1, 2, 3, 4):
+      document = intent_document()
+      document["schema_version"] = version
+      document.pop("planned_remote_operations", None)
+      document.pop("window", None)
+      document.pop("remote_operations", None)
+      document.pop("cleanup_operations", None)
+      if version == 1:
+        document["window"] = {"starts_at": "2026-01-01T00:00:00Z",
+                               "ends_at": "2026-01-02T00:00:00Z",
+                               "cleanup_grace": {"starts_at": "2026-01-02T00:00:00Z",
+                                                  "ends_at": "2026-01-03T00:00:00Z"}}
+      elif version == 2:
+        document["window"] = {"starts_at": "2026-01-01T00:00:00Z",
+                               "ends_at": "2026-01-02T00:00:00Z",
+                               "cleanup_grace": {"starts_at": "2026-01-02T00:00:00Z",
+                                                  "ends_at": "2026-01-03T00:00:00Z"}}
+        document["planned_remote_operations"] = ["publish"]
+      elif version == 3:
+        document["planned_remote_operations"] = ["publish", "deploy"]
+      else:
+        document["remote_operations"] = []
+        document["cleanup_operations"] = ["teardown"]
+      keycloakctl_cli.validate_run_intent_document(document)
+      versions.append(version)
+    v5 = intent_document()
+    v5["schema_version"] = 5
+    v5.pop("planned_remote_operations")
+    v5["remote_operations"] = []
+    v5["cleanup_operations"] = ["teardown"]
+    v5["helper_jar_sha256"] = "4" * 64
+    keycloakctl_cli.validate_run_intent_document(v5)
+    self.assertEqual([1, 2, 3, 4], versions)
+    import jsonschema
+    plan_schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
+    plan_validator = jsonschema.Draft202012Validator(plan_schema)
+    selected_plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 5,
+        "profile": "readiness", "scope": "local-only",
+        "operations": ["local-preflight", "local-build", "local-test"],
+        "remote_operations": [], "cleanup_operations": ["teardown"], "case_ids": [],
+        "assigned_operators": {"principals": ["operator"], "scope_ref": "scope"},
+        "helper_jar_sha256": "4" * 64}
+    self.assertFalse(list(plan_validator.iter_errors(selected_plan)))
+    selected_plan["schema_version"] = 4
+    self.assertTrue(list(plan_validator.iter_errors(selected_plan)))
+    selected_plan.pop("helper_jar_sha256")
+    self.assertFalse(list(plan_validator.iter_errors(selected_plan)))
+    selected_plan["schema_version"] = 5
+    selected_plan["helper_jar_sha256"] = "bad"
+    self.assertTrue(list(plan_validator.iter_errors(selected_plan)))
+    for bad in ("not-a-digest", None, True):
+      candidate = copy.deepcopy(v5)
+      candidate["helper_jar_sha256"] = bad
+      with self.subTest(helper_jar_sha256=bad), self.assertRaises(ValueError):
+        keycloakctl_cli.validate_run_intent_document(candidate)
+
   def test_v4_deploy_plan_persists_and_reads_back_cleanup_only_intent_scope(self):
     document = intent_document()
     document["schema_version"] = 4

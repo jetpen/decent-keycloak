@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import http.client
 import io
@@ -18,7 +18,7 @@ import time
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from scripts.oidc_rp_fixture import FixtureConfig, RPFixture
+from scripts.oidc_rp_fixture import FixtureConfig, RPFixture, main as rp_main
 
 
 def b64url(raw: bytes) -> str:
@@ -209,6 +209,100 @@ class RPFixtureLocalStartupSmokeTest(unittest.TestCase):
         process.stderr.close()
         self.assertEqual("", stderr)
     self.assertEqual(0, process.returncode)
+
+
+class RPFixturePrivateBindEntrypointTest(unittest.TestCase):
+  def _args(self, *extra):
+    return ["--serve", "--issuer", "https://idp.example/realm", "--client-id", "fixture-client",
+        "--public-origin", "https://rp.example", "--route-prefix", "/rp", *extra]
+
+  def test_versioned_private_bind_passes_exact_ip_and_existing_port_to_listener(self):
+    observed = []
+
+    class FakeListener:
+      server_address = ("10.23.45.67", 18081)
+      server_port = 18081
+      def __init__(self, address, handler):
+        observed.append((address, handler))
+      def serve_forever(self):
+        pass
+      def shutdown(self):
+        pass
+      def server_close(self):
+        pass
+
+    output = io.StringIO()
+    with patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", FakeListener), redirect_stdout(output):
+      result = rp_main(self._args("--bind-mode", "container-private-ip-v1",
+          "--container-ip", "10.23.45.67"))
+    self.assertEqual(0, result)
+    self.assertEqual("RP fixture ready; port=18081\n", output.getvalue())
+    self.assertEqual(1, len(observed))
+    self.assertEqual(("10.23.45.67", 18081), observed[0][0])
+
+  def test_versioned_private_bind_rejects_unsafe_or_missing_addresses_before_listener(self):
+    cases = (
+        (), ("--container-ip", "0.0.0.0"), ("--container-ip", "127.0.0.1"),
+        ("--container-ip", "100.64.12.34"), ("--container-ip", "8.8.8.8"),
+        ("--container-ip", "192.0.2.10"), ("--container-ip", "10.1.2.3/24"),
+        ("--container-ip", "not-an-ip"),
+    )
+    for address_args in cases:
+      with self.subTest(address_args=address_args):
+        listener = Mock()
+        errors = io.StringIO()
+        with patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", listener), redirect_stderr(errors):
+          if address_args:
+            self.assertEqual(2, rp_main(self._args("--bind-mode", "container-private-ip-v1", *address_args)))
+          else:
+            with self.assertRaises(SystemExit) as raised:
+              rp_main(self._args("--bind-mode", "container-private-ip-v1"))
+            self.assertEqual(2, raised.exception.code)
+        listener.assert_not_called()
+
+  def test_versioned_private_bind_rejects_conflicting_and_duplicate_mode_arguments(self):
+    cases = (
+        ("--container-ip", "10.2.3.4", "--bind-host", "10.2.3.4"),
+        ("--container-ip", "10.2.3.4", "--bind-mode", "container-private-ip-v1"),
+        ("--container-ip", "10.2.3.4", "--container-ip", "10.2.3.4"),
+        ("--container-ip", "10.2.3.4", "--port", "18080"),
+    )
+    for mode_args in cases:
+      with self.subTest(mode_args=mode_args):
+        listener = Mock()
+        errors = io.StringIO()
+        with patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", listener), redirect_stderr(errors):
+          with self.assertRaises(SystemExit) as raised:
+            rp_main(self._args("--bind-mode", "container-private-ip-v1", *mode_args))
+        self.assertEqual(2, raised.exception.code)
+        listener.assert_not_called()
+
+  def test_legacy_loopback_and_tailnet_listener_modes_remain_accepted(self):
+    for host, port, config in (
+        ("127.0.0.1", 0, FixtureConfig("https://idp.example/realm", "client")),
+        ("100.64.12.34", 18081, FixtureConfig("https://idp.example/realm", "client",
+            public_origin="https://rp.example", route_prefix="/rp")),
+    ):
+      with self.subTest(host=host):
+        observed = []
+        class FakeListener:
+          def __init__(self, address, _handler):
+            observed.append(address)
+            self.server_address = address
+            self.server_port = port
+          def serve_forever(self):
+            pass
+          def shutdown(self):
+            pass
+          def server_close(self):
+            pass
+        fixture = RPFixture(config)
+        try:
+          with patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", FakeListener):
+            fixture.start(bind_host=host, bind_port=port)
+          self.assertEqual([(host, port)], observed)
+        finally:
+          fixture.close()
 
 
 class RPFixtureContractTest(unittest.TestCase):

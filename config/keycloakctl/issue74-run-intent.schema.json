@@ -41,7 +41,8 @@
         1,
         2,
         3,
-        4
+        4,
+        5
       ]
     },
     "run_id": {
@@ -159,6 +160,10 @@
         ]
       ],
       "description": "schema-v4: separate cleanup-only scope; not owner approval or resource readback"
+    },
+    "helper_jar_sha256": {
+      "$ref": "#/$defs/sha256",
+      "description": "Selected helper JAR content digest; a binding, not proof of execution."
     }
   },
   "$defs": {
@@ -773,6 +778,26 @@
           }
         }
       }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 5}}, "required": ["schema_version"]},
+      "then": {"required": ["helper_jar_sha256"], "not": {"anyOf": [{"required": ["window"]}, {"required": ["planned_remote_operations"]}]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"enum": [1, 2, 3, 4]}}, "required": ["schema_version"]},
+      "then": {"not": {"required": ["helper_jar_sha256"]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 5}, "profile": {"const": "readiness"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "verify-readiness"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 5}, "profile": {"const": "qualification"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "integration-test", "verify-qualification"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 5}, "profile": {"enum": ["dev", "ci"]}}, "required": ["schema_version", "profile"]},
+      "then": {"not": {"anyOf": [{"required": ["remote_operations"]}, {"required": ["cleanup_operations"]}]}}
     }
   ]
 }

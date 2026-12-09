@@ -690,16 +690,13 @@ class FullLocalOnlyTest(unittest.TestCase):
             deploy_result = keycloakctl_cli.main([
                 "deploy", "--run-id", run_id, "--config", str(config_path), "--allow-live",
                 "--approval-ref", "offline-audit-reference", "--approval-sha256", "a" * 64])
-          self.assertEqual(3, deploy_result)
-          self.assertIn("remote resource adapter is not implemented", deploy_errors.getvalue())
+          self.assertEqual(2, deploy_result)
+          self.assertIn("deploy requires a schema-v5 run-intent", deploy_errors.getvalue())
           self.assertEqual("", deploy_output.getvalue())
           publish.assert_not_called()
           preflight.assert_not_called()
           deploy_plan_path = run_dir / "deploy-plan.json"
-          self.assertTrue(deploy_plan_path.is_file())
-          persisted_deploy_plan = json.loads(deploy_plan_path.read_bytes())
-          self.assertEqual("local-intent-only", persisted_deploy_plan["status"])
-          self.assertEqual(sha256(intent_raw).hexdigest(), persisted_deploy_plan["intent_sha256"])
+          self.assertFalse(deploy_plan_path.exists())
 
           unsupported_args = (["integration-test", "--run-id", run_id, "--allow-live",
                                "--approval-ref", "offline-audit-reference",
@@ -707,7 +704,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                               ["verify", "readiness", "--run-id", run_id, "--config", str(config_path), "--allow-live",
                                "--approval-ref", "offline-audit-reference",
                                "--approval-sha256", "a" * 64])
-          deploy_plan_before_unsupported = deploy_plan_path.read_bytes()
+          self.assertFalse(deploy_plan_path.exists())
           with (patch.object(keycloakctl_cli, "attempt_phase",
                              side_effect=AssertionError("unsupported operation dispatched")) as dispatch,
                 redirect_stdout(io.StringIO()) as unsupported_output,
@@ -717,7 +714,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertIn("run-intent readback conflict", unsupported_errors.getvalue())
           self.assertEqual("", unsupported_output.getvalue())
           dispatch.assert_not_called()
-          self.assertEqual(deploy_plan_before_unsupported, deploy_plan_path.read_bytes())
+          self.assertFalse(deploy_plan_path.exists())
 
           tampered_intent = dict(intent, remote_operations=expected_remote_operations[:-1])
           tampered_raw = keycloakctl_cli.canonical_json(tampered_intent)
@@ -2645,10 +2642,11 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("scripts.test_keycloakctl_wallet_login", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue61_native_roles", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_keycloakctl_publish", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(27, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(27, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(28, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -3144,8 +3142,12 @@ with patch.object(cli, 'ROOT', root), \
     criterion_four = next(line for line in migration_map.splitlines() if line.startswith("| 4."))
     self.assertIn("./keycloakctl acceptance --profile ci` run commands", criterion_four)
     self.assertIn("Complete in the live issue on prior evidence", criterion_four)
-    self.assertIn("The live Issue #74 body marks criteria 1 and 4 complete based on previously recorded evidence; this candidate does not change tracker state.", migration_map)
-    self.assertIn("Criterion 2 remains unchecked in the live issue pending review/merge; this candidate's migration implementation has passed canonical offline acceptance.", migration_map)
+    self.assertIn("The #73/#74 boundary is now reconciled against the current Issue #74 body and merged PR #100", migration_map)
+    self.assertIn("for #74 remote operations each invocation's `--allow-live` is sufficient authorization", migration_map)
+    self.assertIn("merged PR #106 and its passing hosted acceptance check", migration_map)
+    self.assertIn("criteria 3 and 5–10 remain unchecked", migration_map)
+    self.assertIn("Issue #74 remains open", migration_map)
+    self.assertNotIn("criterion remains unchecked pending PR review/merge", migration_map)
     self.assertNotIn("Keep all 10 Issue #74 acceptance criteria open", migration_map)
     self.assertNotIn("This slice leaves criteria 1–6 and", migration_map)
     self.assertNotIn("`--pull-base-images` still reaches the legacy runner", migration_map)
@@ -3173,7 +3175,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("does not set up or inspect SSH, Podman", remote_capability)
     self.assertIn("up to 40 bounded read-only HTTPS requests", remote_capability)
     self.assertIn("10-second per-request timeout", remote_capability)
-    self.assertIn("Candidate migration verified by canonical offline acceptance; live Issue #74 criterion remains unchecked pending PR review/merge.", criterion_two)
+    self.assertIn("Complete in the live Issue #74 body based on merged PR #106 and hosted acceptance check 48136817107; Issue #74 remains open because other criteria remain.", criterion_two)
     self.assertNotIn("self-dispatched stages (`python-tests`, Surefire, preflight", criterion_two)
     for relative in (
         "README.md",
@@ -3183,6 +3185,11 @@ with patch.object(cli, 'ROOT', root), \
       docs = (ROOT / relative).read_text(encoding="utf-8")
       self.assertIn("./keycloakctl images", docs, relative)
       self.assertNotIn("scripts/image_lifecycle.py cleanup", docs, relative)
+      if relative == "CONTRIBUTING.md":
+        self.assertIn("Criterion 2 is recorded complete in the live Issue #74 body based on merged PR #106", docs)
+        self.assertIn("hosted acceptance check 48136817107", docs)
+        self.assertIn("`--allow-live` is the operator's explicit per-invocation authorization", docs)
+        self.assertNotIn("criterion 2 remains unchecked in the live issue pending PR review/merge", docs)
     for relative in (
         "docs/acceptance/issue-6-postconsume-runtime.md",
         "docs/acceptance/issue-7-store-recovery.md",
@@ -5401,7 +5408,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
           # Configured deploy checks the invocation gate before run state and helpers.
           self.rejection(2, "deploy requires --allow-live on this invocation", *args)
           continue
-        authorized = ("teardown requires exact run-owned deployment readback" if command == "teardown"
+        authorized = ("run-intent readback conflict" if command == "teardown"
                       else "publish requires --config" if command == "publish"
                       else "deploy requires --config" if command == "deploy"
                       else "run-intent readback conflict")
@@ -5545,7 +5552,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
       self.assertEqual(original, state_path.read_bytes())
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "d" * 64)
     result = self.cli("teardown", "--run-id", run_id, *auth)
-    self.assertEqual((2, "", "error: teardown requires exact run-owned deployment readback\n"),
+    self.assertEqual((2, "", "error: run-intent readback conflict\n"),
                      (result.returncode, result.stdout, result.stderr))
     self.assertEqual(original, state_path.read_bytes())
     forged = {**json.loads(original), "completed": ["setup", "preflight", "build", "test",
