@@ -156,9 +156,9 @@ class FullLocalOnlyTest(unittest.TestCase):
   def _full_artifact_fixture(self, root, config_raw=None, profile="dev"):
     schema_dir = root / "config/keycloakctl"
     schema_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("issue74-artifact.schema.json", "issue74-run-intent.schema.json",
-                 "issue74-local-run-plan.schema.json", "issue74-deploy-plan.schema.json",
-                 "config.schema.json"):
+    for name in ("issue74-artifact.schema.json", "issue66-case-projection.json",
+                 "issue74-run-intent.schema.json", "issue74-local-run-plan.schema.json",
+                 "issue74-deploy-plan.schema.json", "config.schema.json"):
       source = ROOT / "config/keycloakctl" / name
       if source.exists():
         shutil.copy2(source, schema_dir / name)
@@ -1254,7 +1254,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         run_dir = root / "target/keycloakctl/runs" / state["run_id"]
         self.assertFalse((run_dir / "run-intent.json").exists())
 
-  def test_public_full_rejects_changed_valid_artifacts_without_overwriting_sealed_state(self):
+  def test_public_full_rejects_weakened_projection_and_source_without_overwriting_sealed_state(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-full-artifact-conflict-") as temporary:
       root = Path(temporary)
       with patch.object(keycloakctl_cli, "ROOT", root), \
@@ -1307,7 +1307,7 @@ class FullLocalOnlyTest(unittest.TestCase):
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
           result = self._run_full_with_artifacts(state, config_path, baseline_path, projection_path)
         self.assertEqual(2, result)
-        self.assertIn("run-intent readback conflict", errors.getvalue())
+        self.assertIn("invalid artifacts or bindings", errors.getvalue())
         preflight.assert_not_called()
         build.assert_not_called()
         test.assert_not_called()
@@ -2185,7 +2185,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual("verified", receipt["status"])
         self.assertEqual(sha256(keycloakctl_cli.canonical_json(build)).hexdigest(), receipt["build_sha256"])
         self.assertEqual(test["test_source_sha256"], receipt["test_source_sha256"])
-        self.assertEqual(13, receipt["source_manifest_count"])
+        self.assertEqual(14, receipt["source_manifest_count"])
         with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", state["run_id"])) as run_directory:
           source_raw = keycloakctl_cli.read_regular("source-manifest.json", dir_fd=run_directory)
           source = keycloakctl_cli.parse_json(source_raw)
@@ -2195,6 +2195,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                           "keycloakctl",                          "scripts/keycloakctl_cli.py", "scripts/keycloakctl_source.py",
                           "config/keycloakctl/config.schema.json",
                           "config/keycloakctl/issue74-artifact.schema.json",
+                          "config/keycloakctl/issue66-case-projection.json",
                           "config/keycloakctl/issue74-run-intent.schema.json",
                           "config/keycloakctl/issue74-local-run-plan.schema.json",
                           "config/keycloakctl/issue74-deploy-plan.schema.json",
@@ -2592,8 +2593,9 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(30, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(30, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertIn("scripts.test_issue66_case_projection", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertEqual(31, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(31, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -5592,6 +5594,8 @@ class ArtifactValidationCliTest(unittest.TestCase):
     shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.repo / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "config/keycloakctl/issue74-artifact.schema.json",
                  self.repo / "config/keycloakctl/issue74-artifact.schema.json")
+    shutil.copy2(ROOT / "config/keycloakctl/issue66-case-projection.json",
+                 self.repo / "config/keycloakctl/issue66-case-projection.json")
     shutil.copy2(ROOT / "config/keycloakctl/config.schema.json",
                  self.repo / "config/keycloakctl/config.schema.json")
     self.bin = self.root / "bin"
@@ -5630,16 +5634,8 @@ class ArtifactValidationCliTest(unittest.TestCase):
                             "teardown_policy": {"sha256": "9" * 64, "artifact_ref": "restricted/teardown"}},
         "owner_review_ref": "restricted/owner-review"
     }
-    self.projection = {
-        "document_type": "case-inventory-projection", "schema_version": 1,
-        "canonicalization": "RFC8785-JCS-UTF8-no-BOM-no-trailing-newline",
-        "source_issue": {"number": 66, "url": "https://github.com/jetpen/decent-keycloak/issues/66",
-                         "source_snapshot": {"sha256": "a" * 64, "artifact_ref": "restricted/issue-66"}},
-        "case_ids": list(self.CASE_IDS),
-        "cases": {case_id: {"definition_projection": f"projection/{case_id}",
-                             "expected_observations": ["expected bounded observation"]}
-                   for case_id in self.CASE_IDS}
-    }
+    self.projection_raw = (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()
+    self.projection = json.loads(self.projection_raw)
     self.baseline["case_inventory"]["sha256"] = sha256(self.projection_bytes()).hexdigest()
     self.config_path = self.root / "runtime.json"
     self.config_path.write_bytes(self.config_raw)
@@ -5745,29 +5741,26 @@ class ArtifactValidationCliTest(unittest.TestCase):
     self.assertEqual("", rejected.stdout)
     self.assertEqual("error: invalid artifacts or bindings\n", rejected.stderr)
 
-  def test_projection_must_use_exact_canonical_utf8_bytes(self):
-    projection = json.loads(self.projection_bytes())
-    projection["cases"]["LOGIN-01"]["expected_observations"] = ["café observation"]
-    canonical = json.dumps(projection, sort_keys=True, separators=(",", ":"),
-                           ensure_ascii=False).encode("utf-8")
-    self.assertIn("café".encode("utf-8"), canonical)
-    self.assertNotIn(b"\\u00e9", canonical)
-    self.write_artifacts(projection_raw=canonical)
-    baseline = dict(self.baseline)
-    baseline["case_inventory"] = dict(self.baseline["case_inventory"])
-    baseline["case_inventory"]["sha256"] = sha256(canonical).hexdigest()
-    self.write_artifacts(baseline=baseline, projection_raw=canonical)
-    positive = self.validate()
+  def test_projection_must_match_the_exact_canonical_utf8_artifact(self):
+    canonical = self.projection_bytes()
+    self.write_artifacts()
+    valid = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""),
-                     (positive.returncode, positive.stdout, positive.stderr))
+                     (valid.returncode, valid.stdout, valid.stderr))
 
+    changed = json.loads(canonical)
+    changed["cases"]["TLS-01"]["expected_observations"].remove("trust_not_weakened")
+    changed_canonical = json.dumps(changed, sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False).encode("utf-8")
+    self.assertNotEqual(canonical, changed_canonical)
     malformed = {
-        "reordered keys": json.dumps(dict(reversed(list(projection.items()))),
+        "changed valid observations": changed_canonical,
+        "reordered keys": json.dumps(dict(reversed(list(self.projection.items()))),
                                       separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-        "whitespace": json.dumps(projection, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"),
+        "whitespace": json.dumps(self.projection, sort_keys=True, indent=2,
+                                  ensure_ascii=False).encode("utf-8"),
         "BOM": b"\xef\xbb\xbf" + canonical,
         "trailing newline": canonical + b"\n",
-        "escaped Unicode": canonical.replace("café".encode("utf-8"), b"caf\\u00e9"),
     }
     for name, raw in malformed.items():
       with self.subTest(name=name):

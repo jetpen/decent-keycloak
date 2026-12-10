@@ -41,6 +41,7 @@ PYTHON_TESTS = (
   "scripts.test_issue74_target_lifecycle",
   "scripts.test_keycloakctl_evidence",
   "scripts.test_issue74_restricted_artifacts",
+  "scripts.test_issue66_case_projection",
   "scripts.test_oidc_rp_fixture",
   "scripts.test_issue74_readiness",
   "scripts.test_issue6_single_node_profile",

@@ -253,18 +253,9 @@ class RestrictedArtifactTests(unittest.TestCase):
           restricted.load_restricted_configs(self.baseline)
 
   def test_public_structural_validate_does_not_open_restricted_store(self):
-    case_ids = self.baseline["case_inventory"]["case_ids"]
-    projection = {
-        "document_type": "case-inventory-projection", "schema_version": 1,
-        "canonicalization": "RFC8785-JCS-UTF8-no-BOM-no-trailing-newline",
-        "source_issue": {"number": 66, "url": "https://github.com/jetpen/decent-keycloak/issues/66",
-                         "source_snapshot": {"sha256": "a" * 64, "artifact_ref": "issue66"}},
-        "case_ids": case_ids,
-        "cases": {case_id: {"definition_projection": "definition",
-                            "expected_observations": ["observed"]}
-                  for case_id in case_ids},
-    }
-    projection_raw = json.dumps(projection, sort_keys=True, separators=(",", ":")).encode()
+    projection_raw = (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()
+    projection = json.loads(projection_raw)
+    self.baseline["case_inventory"]["case_ids"] = projection["case_ids"]
     config_raw = b'{"version":1,"profile":"readiness","engine":"podman"}'
     self.baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
     self.baseline["case_inventory"]["sha256"] = sha256(projection_raw).hexdigest()
