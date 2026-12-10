@@ -1,14 +1,19 @@
-"""Offline validation and sanitized projection of manual qualification metadata.
+"""Offline validation and sanitized projection of qualification metadata.
 
-This validates metadata only; it does not ingest evidence content, execute live
-qualification, produce a canonical receipt, or prove referenced files are safe.
-The pinned Android component-receipt URL is preserved as a reference only; its
-contents are neither fetched nor authenticated by this validator.
+The historical checkpoint validator preserves its original metadata contract.
+Issue #74 criterion 8 uses the projection-bound observation route below; it
+does not consume the historical concatenated result aliases. Neither route
+authenticates operator claims or referenced evidence, fetches the pinned Android
+component receipt, or executes the live qualification cases.
 """
 
 from __future__ import annotations
 
 import re
+import json
+from hashlib import sha256
+from pathlib import Path
+from typing import cast
 
 
 REQUIRED_CASE_IDS = (
@@ -260,3 +265,160 @@ def _validate_checkpoint(document: object) -> dict:
     }
     projection["android"] = _validate_android(document["android"])
     return projection
+
+
+def canonical_projection_bytes(root: Path | None = None) -> bytes:
+    """Read the single authoritative #66 projection; never derive it from input."""
+    repository = Path(__file__).resolve().parents[1] if root is None else root
+    return (repository / "config/keycloakctl/issue66-case-projection.json").read_bytes()
+
+
+def validate_qualification_observations(document: object, *, run_id: str,
+                                        run_intent_sha256: str,
+                                        projection_raw: bytes) -> dict:
+    """Project explicit same-intent observations to a sanitized local receipt.
+
+    Operator declarations are not authenticated observations. This projection
+    deliberately remains non-qualifying even when every listed case is marked
+    pass; only an independently authorized live run can establish that claim.
+    """
+    try:
+        projection = json.loads(projection_raw.decode("utf-8"), object_pairs_hook=_unique_members)
+        if projection_raw != canonical_projection_bytes():
+            raise _invalid()
+        case_ids = projection["case_ids"]
+        expected_cases = projection["cases"]
+        if case_ids != list(REQUIRED_CASE_IDS) or set(expected_cases) != set(case_ids):
+            raise _invalid()
+        if (not isinstance(run_id, str) or RUN_ID_PATTERN.fullmatch(run_id) is None
+            or not isinstance(run_intent_sha256, str)
+            or HEX_PATTERN.fullmatch(run_intent_sha256) is None):
+            raise _invalid()
+        top_fields = {"document_type", "schema_version", "run_id", "run_intent_sha256",
+                      "manual_android_checkpoint", "cases"}
+        if (type(document) is not dict or set(document) != top_fields
+            or document["document_type"] != "keycloakctl-qualification-observations"
+            or type(document["schema_version"]) is not int or document["schema_version"] != 1
+            or document["run_id"] != run_id
+            or document["run_intent_sha256"] != run_intent_sha256):
+            raise _invalid()
+        android_fields = set(ANDROID_IDENTITY) | {"status", "evidence_owner", "evidence_link"}
+        android = document["manual_android_checkpoint"]
+        if type(android) is not dict or set(android) != android_fields:
+            raise _invalid()
+        android_values = cast(dict[str, object], android)
+        if (_validate_android({key: android_values[key] for key in ANDROID_IDENTITY})
+            != ANDROID_IDENTITY
+            or android_values.get("status") != "observed"
+            or not _valid_owner(android_values.get("evidence_owner"))
+            or android_values.get("evidence_link") != "evidence/Pixel_9.json"):
+            raise _invalid()
+        cases = document["cases"]
+        if type(cases) is not list or len(cases) != len(case_ids):
+            raise _invalid()
+        if [item.get("case_id") if type(item) is dict else None for item in cases] != case_ids:
+            raise _invalid()
+        by_id = {}
+        projected = []
+        for item in cases:
+            fields = {"case_id", "run_id", "run_intent_sha256", "status",
+                      "expected_observations", "observed_observations",
+                      "contradicted_observations", "unobserved_observations",
+                      "evidence_owner", "evidence_link"}
+            if type(item) is not dict or set(item) != fields:
+                raise _invalid()
+            case_id = item["case_id"]
+            if (type(case_id) is not str or case_id not in expected_cases or case_id in by_id
+                or item["run_id"] != run_id
+                or item["run_intent_sha256"] != run_intent_sha256):
+                raise _invalid()
+            expected = expected_cases[case_id]["expected_observations"]
+            if item["expected_observations"] != expected:
+                raise _invalid()
+            observed = item["observed_observations"]
+            contradicted = item["contradicted_observations"]
+            unobserved = item["unobserved_observations"]
+            if any(type(values) is not list or any(type(value) is not str for value in values)
+                   or len(values) != len(set(values)) for values in (observed, contradicted, unobserved)):
+                raise _invalid()
+            if (set(observed) | set(contradicted) | set(unobserved) != set(expected)
+                or set(observed) & set(contradicted) or set(observed) & set(unobserved)
+                or set(contradicted) & set(unobserved)):
+                raise _invalid()
+            status = item["status"]
+            if not isinstance(status, str) or status not in STATUSES:
+                raise _invalid()
+            if contradicted:
+                if status != "fail":
+                    raise _invalid()
+            elif unobserved:
+                if status not in ("blocked", "not_run", "non_qualifying"):
+                    raise _invalid()
+            elif status != "pass":
+                raise _invalid()
+            owner = item["evidence_owner"]
+            link = item["evidence_link"]
+            if not _valid_owner(owner) or not _valid_link(link, case_id):
+                raise _invalid()
+            observed_values = cast(list[str], observed)
+            contradicted_values = cast(list[str], contradicted)
+            unobserved_values = cast(list[str], unobserved)
+            result = {"case_id": case_id, "run_id": run_id,
+                      "run_intent_sha256": run_intent_sha256, "status": status,
+                      "expected_observations": list(expected),
+                      "observed_observations": [value for value in expected if value in observed_values],
+                      "contradicted_observations": [value for value in expected if value in contradicted_values],
+                      "unobserved_observations": [value for value in expected if value in unobserved_values],
+                      "evidence_owner": owner, "evidence_link": link,
+                      "evidence_provenance": "operator_supplied_unverified"}
+            by_id[case_id] = result
+        if set(by_id) != set(case_ids):
+            raise _invalid()
+        projected = [by_id[case_id] for case_id in case_ids]
+        record = {
+            "document_type": "keycloakctl-qualification-receipt",
+            "schema_version": 1,
+            "run_id": run_id,
+            "run_intent_sha256": run_intent_sha256,
+            "projection_sha256": sha256(projection_raw).hexdigest(),
+            "case_ids": list(case_ids),
+            "cases": projected,
+            "manual_android_checkpoint": {
+                **ANDROID_IDENTITY,
+                "status": "observed",
+                "evidence_owner": android["evidence_owner"],
+                "evidence_link": android["evidence_link"],
+                "evidence_provenance": "operator_supplied_unverified",
+            },
+            "result": "non_qualifying",
+            "qualifying": False,
+            "evidence_provenance": "operator_supplied_unverified",
+            "verification": {
+                "run_intent_binding": "machine_verified",
+                "projection_binding": "machine_verified",
+                "operator_observations": "unverified",
+            },
+        }
+        if any(case["unobserved_observations"] for case in projected):
+            record.update({
+                "document_type": "keycloakctl-qualification-diagnostic",
+                "record_role": "non_final_diagnostic_only",
+                "diagnostic_only": True,
+                "integrated_issue66_receipt": False,
+            })
+        return record
+    except ValueError as error:
+        if str(error) == "invalid evidence checkpoint":
+            raise
+        raise _invalid() from None
+    except (AttributeError, KeyError, TypeError, OverflowError, UnicodeError, RecursionError):
+        raise _invalid() from None
+
+
+def _unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
