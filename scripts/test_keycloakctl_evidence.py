@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import copy
 import ast
+import concurrent.futures
 import importlib
+from hashlib import sha256
+import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -817,6 +825,440 @@ class KeycloakctlEvidenceTest(unittest.TestCase):
                     for target in node.targets)
         )
         self.assertIn("scripts.test_keycloakctl_evidence", python_tests)
+
+
+class PublicQualificationReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.run_id = uuid4().hex
+        self.run_directory = ROOT / "target/keycloakctl/runs" / self.run_id
+        self.run_directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        state_raw = json.dumps({"version": 1, "run_id": self.run_id,
+                                "profile": "qualification", "config_sha256": "1" * 64,
+                                "completed": ["setup"]}, sort_keys=True,
+                               separators=(",", ":")).encode() + bytes([10])
+        (self.run_directory / "manifest.json").write_bytes(state_raw)
+        reservation_dir = ROOT / ".keycloakctl/run-ids"
+        reservation_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (reservation_dir / self.run_id).write_text(sha256(state_raw).hexdigest())
+        self.intent = {
+            "document_type": "keycloakctl-local-run-intent", "schema_version": 5,
+            "run_id": self.run_id, "profile": "qualification", "config_sha256": "1" * 64,
+            "baseline_sha256": "2" * 64, "projection_sha256": sha256(
+                (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()).hexdigest(),
+            "run_plan_sha256": "4" * 64,
+            "baseline_pointer": {"baseline_id": "baseline", "revision": 1, "sha256": "2" * 64},
+            "target": {"tailscale_node_id": "node", "dns_name": "host.example", "os_account": "operator"},
+            "operations": ["local-preflight", "local-build", "local-test"],
+            "remote_operations": [], "cleanup_operations": ["teardown"],
+            "case_ids": list(REQUIRED_CASES), "assigned_operators": {"principals": ["operator"], "scope_ref": "local"},
+            "build_sha256": "5" * 64, "test_source_sha256": "6" * 64,
+            "source_manifest_sha256": "7" * 64, "source_manifest_count": 1,
+            "cli_helper_sha256": "8" * 64,
+            "provider_image_id": "sha256:" + "9" * 64,
+            "rp_fixture_image_id": "sha256:" + "a" * 64,
+            "build_receipt_sha256": "b" * 64, "test_receipt_sha256": "c" * 64,
+            "helper_jar_sha256": "d" * 64, "status": "verified", "scope": "local-only",
+        }
+        self.intent_raw = json.dumps(self.intent, sort_keys=True, separators=(",", ":")).encode() + bytes([10])
+        (self.run_directory / "run-intent.json").write_bytes(self.intent_raw)
+        (self.run_directory / "run-intent.json").chmod(0o600)
+        marker = {"version": 1, "run_id": self.run_id,
+                  "intent_sha256": sha256(self.intent_raw).hexdigest(),
+                  "source_manifest_sha256": "7" * 64}
+        (self.run_directory / "full-seal-marker.json").write_bytes(
+            json.dumps(marker, sort_keys=True, separators=(",", ":")).encode() + bytes([10]))
+        (self.run_directory / "full-seal-marker.json").chmod(0o600)
+        self.projection = json.loads((ROOT / "config/keycloakctl/issue66-case-projection.json").read_text())
+        self.document = self.valid_document()
+        self.input_path = ROOT / "target/keycloakctl/runs" / (self.run_id + "-input.json")
+        self.receipt_path = self.run_directory / "qualification-receipt.json"
+        self.diagnostic_path = self.run_directory / "qualification-diagnostic.json"
+        self.claim_path = self.run_directory / "qualification-outcome-claim.json"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.run_directory, ignore_errors=True)
+        self.input_path.unlink(missing_ok=True)
+        reservation = ROOT / ".keycloakctl/run-ids" / self.run_id
+        reservation.unlink(missing_ok=True)
+
+    def valid_document(self):
+        from scripts.keycloakctl_evidence import ANDROID_IDENTITY
+        intent_digest = sha256(self.intent_raw).hexdigest()
+        return {
+            "document_type": "keycloakctl-qualification-observations", "schema_version": 1,
+            "run_id": self.run_id, "run_intent_sha256": intent_digest,
+            "manual_android_checkpoint": {
+                **ANDROID_IDENTITY, "status": "observed",
+                "evidence_owner": "owner-0123456789abcdef", "evidence_link": "evidence/Pixel_9.json",
+            },
+            "cases": [{
+                "case_id": case_id, "run_id": self.run_id, "run_intent_sha256": intent_digest,
+                "status": "pass",
+                "expected_observations": list(self.projection["cases"][case_id]["expected_observations"]),
+                "observed_observations": list(self.projection["cases"][case_id]["expected_observations"]),
+                "contradicted_observations": [], "unobserved_observations": [],
+                "evidence_owner": "team-qa",
+                "evidence_link": f"evidence/{case_id}.json",
+            } for case_id in REQUIRED_CASES],
+        }
+
+    def invoke(self, document=None):
+        self.input_path.write_text(json.dumps(self.document if document is None else document))
+        return subprocess.run([sys.executable, str(ROOT / "keycloakctl"), "record-qualification-evidence",
+                               "--run-id", self.run_id, "--checkpoint", str(self.input_path)],
+                              cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+
+    def test_public_command_records_complete_projection_bound_nonqualifying_receipt_once(self):
+        result = self.invoke()
+        self.assertEqual((0, "qualification evidence recorded; result non_qualifying" + chr(10), ""),
+                         (result.returncode, result.stdout, result.stderr))
+        receipt = json.loads(self.receipt_path.read_text())
+        self.assertEqual(list(REQUIRED_CASES), [case["case_id"] for case in receipt["cases"]])
+        self.assertEqual(sha256(self.intent_raw).hexdigest(), receipt["run_intent_sha256"])
+        self.assertEqual("non_qualifying", receipt["result"])
+        self.assertFalse(receipt["qualifying"])
+        self.assertEqual("operator_supplied_unverified", receipt["evidence_provenance"])
+        self.assertEqual({"run_intent_binding": "machine_verified",
+                          "projection_binding": "machine_verified",
+                          "operator_observations": "unverified"}, receipt["verification"])
+        receipt_raw = self.receipt_path.read_bytes()
+        expected_raw = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        self.assertEqual(expected_raw, receipt_raw)
+        repeated = self.invoke()
+        self.assertNotEqual(0, repeated.returncode)
+        self.assertEqual("qualification receipt already exists" + chr(10),
+                         repeated.stderr.split("error: ", 1)[-1])
+        self.assertEqual(receipt_raw, self.receipt_path.read_bytes())
+        self.assertEqual(0o600, self.receipt_path.stat().st_mode & 0o777)
+
+    def test_public_command_rejects_shuffled_case_order(self):
+        import copy
+        shuffled = copy.deepcopy(self.document)
+        shuffled["cases"][0], shuffled["cases"][1] = (
+            shuffled["cases"][1], shuffled["cases"][0])
+        result = self.invoke(shuffled)
+        self.assertNotEqual(0, result.returncode)
+        self.assertFalse(self.receipt_path.exists())
+        self.assertFalse(self.diagnostic_path.exists())
+
+    def test_public_command_canonicalizes_observation_subsets_in_projection_order(self):
+        import copy
+        canonical = copy.deepcopy(self.document)
+        case = canonical["cases"][0]
+        expected = case["expected_observations"]
+        self.assertGreaterEqual(len(expected), 3)
+        observed = expected[:2]
+        contradicted = expected[2:]
+        unobserved = []
+        case.update({"status": "fail", "observed_observations": list(reversed(observed)),
+                     "contradicted_observations": list(reversed(contradicted)),
+                     "unobserved_observations": list(reversed(unobserved))})
+        result = self.invoke(canonical)
+        self.assertEqual(0, result.returncode, result.stderr)
+        receipt = json.loads(self.receipt_path.read_text())
+        projected = receipt["cases"][0]
+        self.assertEqual(observed, projected["observed_observations"])
+        self.assertEqual(contradicted, projected["contradicted_observations"])
+        self.assertEqual(unobserved, projected["unobserved_observations"])
+
+    def test_public_command_rejects_incomplete_missing_and_contradictory_observations(self):
+        for mutate in (
+            lambda value: value["cases"].pop(),
+            lambda value: value["cases"][0]["observed_observations"].pop(),
+            lambda value: value["cases"][0].update({"status": "pass", "contradicted_observations": [
+                value["cases"][0]["expected_observations"][0]]}),
+            lambda value: value["cases"][0].update({"status": "fail", "contradicted_observations": []}),
+            lambda value: value["cases"][0].update({"evidence_owner": "person@example.org"}),
+            lambda value: value["cases"][0].update({"evidence_link": "evidence/LOGIN-01.json?token=secret"}),
+            lambda value: value["cases"][0].update({"run_intent_sha256": "0" * 64}),
+        ):
+            import copy
+            malformed = copy.deepcopy(self.document)
+            mutate(malformed)
+            result = self.invoke(malformed)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(self.receipt_path.exists())
+
+    def test_public_command_binds_exact_intent_and_rejects_unknown_or_unsafe_fields(self):
+        for field, value in (("run_intent_sha256", "0" * 64), ("run_id", "b" * 32)):
+            import copy
+            malformed = copy.deepcopy(self.document)
+            malformed[field] = value
+            result = self.invoke(malformed)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(self.receipt_path.exists())
+        import copy
+        unsafe = copy.deepcopy(self.document)
+        unsafe["cases"][0]["raw_callback"] = "SENSITIVE_CALLBACK_MARKER"
+        self.assertNotEqual(0, self.invoke(unsafe).returncode)
+        self.assertFalse(self.receipt_path.exists())
+        weakened = copy.deepcopy(self.document)
+        weakened["cases"][1]["expected_observations"].pop()
+        weakened["cases"][1]["observed_observations"].pop()
+        self.assertNotEqual(0, self.invoke(weakened).returncode)
+        self.assertFalse(self.receipt_path.exists())
+
+    def test_public_command_maps_witnessed_contradiction_to_fail_not_blocked(self):
+        import copy
+        failed = copy.deepcopy(self.document)
+        case = failed["cases"][0]
+        contradiction = case["expected_observations"][0]
+        case["observed_observations"].remove(contradiction)
+        case["contradicted_observations"] = [contradiction]
+        case["status"] = "fail"
+        result = self.invoke(failed)
+        self.assertEqual(0, result.returncode, result.stderr)
+        receipt = json.loads(self.receipt_path.read_text())
+        self.assertEqual("fail", receipt["cases"][0]["status"])
+        self.assertEqual([contradiction], receipt["cases"][0]["contradicted_observations"])
+        self.assertEqual("non_qualifying", receipt["result"])
+        self.assertFalse(receipt["qualifying"])
+
+    def test_public_command_requires_pixel9_manual_checkpoint_and_complete_observation_partition(self):
+        import copy
+        for mutation in (
+            lambda value: value.pop("manual_android_checkpoint"),
+            lambda value: value["manual_android_checkpoint"].update({"target": "Pixel_8"}),
+            lambda value: value["cases"][0].pop("unobserved_observations"),
+        ):
+            malformed = copy.deepcopy(self.document)
+            mutation(malformed)
+            result = self.invoke(malformed)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(self.receipt_path.exists())
+
+        incomplete = copy.deepcopy(self.document)
+        case = incomplete["cases"][0]
+        missing = case["expected_observations"][-1]
+        case["observed_observations"].remove(missing)
+        case["unobserved_observations"] = [missing]
+        case["status"] = "not_run"
+        result = self.invoke(incomplete)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("qualification diagnostic recorded", result.stdout)
+        self.assertFalse(self.receipt_path.exists())
+        self.assertTrue(self.diagnostic_path.exists())
+
+    def test_public_incomplete_statuses_persist_distinct_write_once_diagnostic(self):
+        import copy
+        statuses = ("blocked", "not_run", "non_qualifying")
+        document = copy.deepcopy(self.document)
+        for index, status in enumerate(statuses):
+            case = document["cases"][index]
+            missing = case["expected_observations"][-1]
+            case["observed_observations"].remove(missing)
+            case["unobserved_observations"] = [missing]
+            case["status"] = status
+        result = self.invoke(document)
+        self.assertEqual((0, "qualification diagnostic recorded; non_qualifying" + chr(10), ""),
+                         (result.returncode, result.stdout, result.stderr))
+        raw = self.diagnostic_path.read_bytes()
+        record = json.loads(raw)
+        self.assertEqual("keycloakctl-qualification-diagnostic", record["document_type"])
+        self.assertEqual("non_qualifying", record["result"])
+        self.assertEqual("non_final_diagnostic_only", record["record_role"])
+        self.assertTrue(record["diagnostic_only"])
+        self.assertFalse(record["integrated_issue66_receipt"])
+        self.assertFalse(record["qualifying"])
+        self.assertEqual(list(REQUIRED_CASES), record["case_ids"])
+        self.assertEqual(statuses, tuple(record["cases"][i]["status"] for i in range(3)))
+        self.assertEqual("team-qa", record["cases"][0]["evidence_owner"])
+        self.assertEqual("evidence/LOGIN-01.json", record["cases"][0]["evidence_link"])
+        self.assertTrue(all(case["unobserved_observations"] for case in record["cases"][:3]))
+        self.assertEqual(raw, (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode())
+        self.assertEqual(0o600, self.diagnostic_path.stat().st_mode & 0o777)
+        repeated = self.invoke(document)
+        self.assertNotEqual(0, repeated.returncode)
+        self.assertIn("qualification diagnostic already exists", repeated.stderr)
+        self.assertEqual(raw, self.diagnostic_path.read_bytes())
+        self.assertFalse(self.receipt_path.exists())
+
+    def test_concurrent_complete_and_incomplete_public_handlers_claim_one_run_outcome(self):
+        import copy
+        from unittest.mock import patch
+        from scripts import keycloakctl_cli
+
+        incomplete = copy.deepcopy(self.document)
+        case = incomplete["cases"][0]
+        missing = case["expected_observations"][-1]
+        case["observed_observations"].remove(missing)
+        case["unobserved_observations"] = [missing]
+        case["status"] = "blocked"
+        complete_path = self.input_path.with_name(self.input_path.stem + "-complete.json")
+        incomplete_path = self.input_path.with_name(self.input_path.stem + "-incomplete.json")
+        complete_path.write_text(json.dumps(self.document))
+        incomplete_path.write_text(json.dumps(incomplete))
+        self.addCleanup(complete_path.unlink, missing_ok=True)
+        self.addCleanup(incomplete_path.unlink, missing_ok=True)
+
+        rendezvous = threading.Barrier(2)
+        real_write_exclusive = keycloakctl_cli.write_exclusive
+
+        def synchronized_write(directory, filename, raw):
+            if filename == "qualification-outcome-claim.json":
+                rendezvous.wait(timeout=10)
+            return real_write_exclusive(directory, filename, raw)
+
+        def submit(path):
+            try:
+                keycloakctl_cli.record_qualification_evidence(type("Args", (), {
+                    "run_id": self.run_id, "checkpoint": str(path)})())
+                return "success"
+            except keycloakctl_cli.Rejected:
+                return "refused"
+
+        with patch.object(keycloakctl_cli, "write_exclusive", synchronized_write):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(submit, (complete_path, incomplete_path)))
+
+        self.assertCountEqual(["success", "refused"], results)
+        receipt_path = self.run_directory / "qualification-receipt.json"
+        diagnostic_path = self.run_directory / "qualification-diagnostic.json"
+        self.assertNotEqual(receipt_path.exists(), diagnostic_path.exists())
+        record_path = receipt_path if receipt_path.exists() else diagnostic_path
+        raw = record_path.read_bytes()
+        record = json.loads(raw)
+        self.assertIn(record["document_type"], (
+            "keycloakctl-qualification-receipt", "keycloakctl-qualification-diagnostic"))
+        self.assertEqual("non_qualifying", record["result"])
+        self.assertFalse(record["qualifying"])
+        self.assertEqual(0o600, record_path.stat().st_mode & 0o777)
+        self.assertEqual(
+            (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(), raw)
+        claim_path = self.run_directory / "qualification-outcome-claim.json"
+        claim_raw = claim_path.read_bytes()
+        claim = json.loads(claim_raw)
+        self.assertEqual({"version": 1, "run_id": self.run_id,
+                          "document_type": record["document_type"],
+                          "sha256": sha256(raw).hexdigest()}, claim)
+        self.assertEqual(
+            (json.dumps(claim, sort_keys=True, separators=(",", ":")) + "\n").encode(), claim_raw)
+        self.assertEqual(0o600, claim_path.stat().st_mode & 0o777)
+        self.assertEqual(sha256(raw).hexdigest(), claim["sha256"])
+        self.assertEqual(record["document_type"] == "keycloakctl-qualification-diagnostic",
+                         record.get("diagnostic_only", False))
+
+    def test_claim_recovers_only_the_exact_record_after_interrupted_output(self):
+        import copy
+        from scripts import keycloakctl_cli, keycloakctl_evidence
+
+        incomplete = copy.deepcopy(self.document)
+        case = incomplete["cases"][0]
+        missing = case["expected_observations"][-1]
+        case["observed_observations"].remove(missing)
+        case["unobserved_observations"] = [missing]
+        case["status"] = "blocked"
+        intent_digest = sha256(self.intent_raw).hexdigest()
+        projection_raw = (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()
+        record = keycloakctl_evidence.validate_qualification_observations(
+            incomplete, run_id=self.run_id, run_intent_sha256=intent_digest,
+            projection_raw=projection_raw)
+        record_raw = keycloakctl_cli.canonical_json(record)
+        claim_raw = keycloakctl_cli.canonical_json({
+            "version": 1, "run_id": self.run_id,
+            "document_type": record["document_type"],
+            "sha256": sha256(record_raw).hexdigest(),
+        })
+        with keycloakctl_cli.open_directory(("target", "keycloakctl", "runs", self.run_id)) as directory:
+            keycloakctl_cli.write_exclusive(directory, "qualification-outcome-claim.json", claim_raw)
+
+        self.assertNotEqual(0, self.invoke().returncode)
+        self.assertFalse(self.receipt_path.exists())
+        self.assertFalse(self.diagnostic_path.exists())
+        self.assertEqual(claim_raw, self.claim_path.read_bytes())
+        resumed = self.invoke(incomplete)
+        self.assertEqual((0, "qualification diagnostic recorded; non_qualifying\n", ""),
+                         (resumed.returncode, resumed.stdout, resumed.stderr))
+        self.assertEqual(record_raw, self.diagnostic_path.read_bytes())
+        self.assertFalse(self.receipt_path.exists())
+        self.assertEqual(0o600, self.diagnostic_path.stat().st_mode & 0o777)
+
+    def test_identical_concurrent_public_handlers_are_idempotent_without_mutation(self):
+        from unittest.mock import patch
+        from scripts import keycloakctl_cli
+
+        first_path = self.input_path.with_name(self.input_path.stem + "-same-a.json")
+        second_path = self.input_path.with_name(self.input_path.stem + "-same-b.json")
+        serialized = json.dumps(self.document)
+        first_path.write_text(serialized)
+        second_path.write_text(serialized)
+        self.addCleanup(first_path.unlink, missing_ok=True)
+        self.addCleanup(second_path.unlink, missing_ok=True)
+        rendezvous = threading.Barrier(2)
+        original_write = keycloakctl_cli.write_exclusive
+
+        def synchronized_write(directory, filename, raw):
+            if filename == "qualification-outcome-claim.json":
+                rendezvous.wait(timeout=10)
+            return original_write(directory, filename, raw)
+
+        def submit(path):
+            try:
+                keycloakctl_cli.record_qualification_evidence(type("Args", (), {
+                    "run_id": self.run_id, "checkpoint": str(path)})())
+                return "success"
+            except keycloakctl_cli.Rejected:
+                return "refused"
+
+        with patch.object(keycloakctl_cli, "write_exclusive", synchronized_write):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(submit, (first_path, second_path)))
+        self.assertIn(sorted(results), (["refused", "success"], ["success", "success"]))
+        raw = self.receipt_path.read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(), json.loads(self.claim_path.read_bytes())["sha256"])
+        self.assertEqual(0o600, self.claim_path.stat().st_mode & 0o777)
+        self.assertEqual(0o600, self.receipt_path.stat().st_mode & 0o777)
+        self.assertFalse(self.diagnostic_path.exists())
+        self.assertEqual(raw, self.receipt_path.read_bytes())
+
+    def test_public_malformed_incomplete_partition_writes_neither_record(self):
+        import copy
+        for mutate in (
+            lambda value: value["cases"].pop(),
+            lambda value: value["cases"][0].update({"unobserved_observations": ["unknown"]}),
+            lambda value: value["cases"][0].update({"unobserved_observations": []}),
+            lambda value: value["cases"][0].update({"run_intent_sha256": "0" * 64}),
+            lambda value: value["cases"][0].update({"unexpected_secret": "marker"}),
+        ):
+            malformed = copy.deepcopy(self.document)
+            case = malformed["cases"][0]
+            absent = case["expected_observations"][-1]
+            case["observed_observations"].remove(absent)
+            case["unobserved_observations"] = [absent]
+            case["status"] = "blocked"
+            mutate(malformed)
+            result = self.invoke(malformed)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse(self.receipt_path.exists())
+            self.assertFalse(self.diagnostic_path.exists())
+            self.assertFalse(self.claim_path.exists())
+
+    def test_public_command_rejects_duplicate_json_members_and_sanitizes_output(self):
+        self.input_path.write_text('{"run_id":"' + self.run_id + '","run_id":"' + self.run_id + '"}')
+        result = subprocess.run([sys.executable, str(ROOT / "keycloakctl"),
+                                 "record-qualification-evidence", "--run-id", self.run_id,
+                                 "--checkpoint", str(self.input_path)],
+                               cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn("SENSITIVE", result.stdout + result.stderr)
+        self.assertFalse(self.receipt_path.exists())
+
+    def test_exact_test_inventory_includes_public_receipt_behavior_tests(self):
+        help_result = subprocess.run([sys.executable, str(ROOT / "keycloakctl"), "--help"],
+                                     cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(0, help_result.returncode, help_result.stderr)
+        self.assertIn("record-qualification-evidence", help_result.stdout)
+        evidence_help = subprocess.run(
+            [sys.executable, str(ROOT / "keycloakctl"), "record-qualification-evidence", "--help"],
+            cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(0, evidence_help.returncode, evidence_help.stderr)
+        self.assertIn("does not execute cases", evidence_help.stdout)
+        self.assertIn("integration-test", help_result.stdout)
+        from scripts import keycloakctl_local_gates
+        self.assertEqual(31, len(keycloakctl_local_gates.PYTHON_TESTS))
+        self.assertEqual(31, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+        self.assertIn("scripts.test_keycloakctl_evidence", keycloakctl_local_gates.PYTHON_TESTS)
 
 
 if __name__ == "__main__":

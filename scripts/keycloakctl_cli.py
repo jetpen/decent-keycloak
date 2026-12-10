@@ -1454,6 +1454,110 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
     raise Rejected("readiness remains inconclusive; deployment readback or flow failed") from None
 
 
+def record_qualification_evidence(args) -> None:
+  """Ingest caller-supplied local observations; this does not execute cases."""
+  from scripts import keycloakctl_evidence
+
+  if re.fullmatch(r"[0-9a-f]{32}", args.run_id) is None:
+    raise Rejected("invalid run ID")
+  state = read_run(args.run_id)
+  if state["profile"] != "qualification":
+    raise Rejected("qualification evidence requires a qualification run")
+  try:
+    input_raw = read_bounded_regular(args.checkpoint, 65536)
+    document = parse_json(input_raw)
+    projection_raw = read_bounded_regular(
+        ROOT / "config/keycloakctl/issue66-case-projection.json", 65536)
+    with open_directory((*RUNS, args.run_id)) as directory:
+      intent_raw = read_regular("run-intent.json", dir_fd=directory,
+                                expected_mode=0o600)
+      marker_raw = read_regular("full-seal-marker.json", dir_fd=directory,
+                                expected_mode=0o600)
+    intent = parse_json(intent_raw)
+    intent_digest = sha256(intent_raw).hexdigest()
+    marker = parse_json(marker_raw)
+    if (type(intent) is not dict
+        or canonical_json(intent) != intent_raw
+        or intent.get("document_type") != "keycloakctl-local-run-intent"
+        or type(intent.get("schema_version")) is not int
+        or intent.get("schema_version") not in (1, 2, 3, 4, 5)
+        or intent.get("run_id") != args.run_id
+        or intent.get("profile") != "qualification"
+        or re.fullmatch(r"[0-9a-f]{64}", intent.get("source_manifest_sha256", "")) is None
+        or intent.get("projection_sha256") != sha256(projection_raw).hexdigest()):
+      raise ValueError
+    expected_marker = canonical_json({
+        "version": 1, "run_id": args.run_id,
+        "intent_sha256": intent_digest,
+        "source_manifest_sha256": intent["source_manifest_sha256"],
+    })
+    if marker_raw != expected_marker or marker != parse_json(expected_marker):
+      raise ValueError
+    receipt = keycloakctl_evidence.validate_qualification_observations(
+        document, run_id=args.run_id, run_intent_sha256=intent_digest,
+        projection_raw=projection_raw)
+    receipt_raw = canonical_json(receipt)
+    diagnostic = receipt["document_type"] == "keycloakctl-qualification-diagnostic"
+    filename = "qualification-diagnostic.json" if diagnostic else "qualification-receipt.json"
+    other_filename = "qualification-receipt.json" if diagnostic else "qualification-diagnostic.json"
+    claim_name = "qualification-outcome-claim.json"
+    claim_raw = canonical_json({
+        "version": 1,
+        "run_id": args.run_id,
+        "document_type": receipt["document_type"],
+        "sha256": sha256(receipt_raw).hexdigest(),
+    })
+    with open_directory((*RUNS, args.run_id)) as directory:
+      try:
+        read_regular(other_filename, dir_fd=directory, max_bytes=65536,
+                     expected_mode=0o600)
+      except FileNotFoundError:
+        pass
+      else:
+        raise Rejected("qualification outcome conflicts with existing record")
+      try:
+        write_exclusive(directory, claim_name, claim_raw)
+      except FileExistsError:
+        existing_claim = read_regular(claim_name, dir_fd=directory,
+                                      max_bytes=1024, expected_mode=0o600)
+        if existing_claim != claim_raw:
+          raise Rejected("qualification outcome already claimed") from None
+        try:
+          existing_output = read_regular(filename, dir_fd=directory,
+                                         max_bytes=65536, expected_mode=0o600)
+        except FileNotFoundError:
+          existing_output = None
+        if existing_output is not None:
+          if existing_output != receipt_raw:
+            raise Rejected("qualification evidence readback conflict")
+          message = ("qualification diagnostic already exists" if diagnostic
+                     else "qualification receipt already exists")
+          raise Rejected(message)
+      if read_regular(claim_name, dir_fd=directory, max_bytes=1024,
+                      expected_mode=0o600) != claim_raw:
+        raise Rejected("qualification outcome claim readback conflict")
+      try:
+        write_exclusive(directory, filename, receipt_raw)
+      except FileExistsError:
+        existing_output = read_regular(filename, dir_fd=directory,
+                                       max_bytes=65536, expected_mode=0o600)
+        if existing_output != receipt_raw:
+          raise Rejected("qualification evidence readback conflict") from None
+      if read_regular(filename, dir_fd=directory,
+                      max_bytes=65536, expected_mode=0o600) != receipt_raw:
+        raise Rejected("qualification evidence readback conflict")
+  except Rejected:
+    raise
+  except ValueError:
+    raise Rejected("invalid qualification evidence or run-intent binding") from None
+  except (OSError, KeyError, TypeError, RecursionError):
+    raise Rejected("invalid qualification evidence or run-intent binding") from None
+  if diagnostic:
+    print("qualification diagnostic recorded; non_qualifying")
+  else:
+    print("qualification evidence recorded; result non_qualifying")
+
+
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
   guard_phase(phase, state, config)
   if phase == "verify readiness":
@@ -2743,8 +2847,7 @@ image builds/smokes, retain local images, and record cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
 invocation supplies `--allow-live`. `verify readiness` now has an offline-tested synthetic OIDC callback path, but its
 public denial policy is inconclusive; DNS/TLS, proxy routing, and App Links are
-not fully qualified. Qualification case execution and its evidence/receipt remain
-unavailable. Production deploy/configure/teardown implementations are not evidence
+not fully qualified. Live #66 case execution and qualification remain unavailable. The offline `record-qualification-evidence` command accepts only an explicit checkpoint, binds its fixed ten-case expected observations to the canonical projection and same-run intent digest, and requires case entries in canonical projection order. Observation subsets may be supplied in any order and are normalized into projection order. A well-formed incomplete checkpoint with explicit unobserved observations writes a mode-0600 write-once `qualification-diagnostic.json` preserving distinct per-case statuses and safe evidence owner/link; it claims the run first in `qualification-outcome-claim.json`, which binds the exact record type and canonical bytes digest across receipt/diagnostic choices. A retry may finish a missing record only from the identical claim and exact bytes. It is diagnostic-only, non-qualifying, and not an integrated #66 receipt. It never writes the final `qualification-receipt.json`. Complete receipts remain sanitized and always `non_qualifying`. Operator-supplied observations remain unverified; neither record proves a live run or Issue #74/#66 completion. Malformed cases or observation partitions write neither record nor claim. Production deploy/configure/teardown implementations are not evidence
 of live acceptance.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
@@ -2828,6 +2931,14 @@ of live acceptance.
     if name == "wallet-login-qualification":
       command.add_argument("--allow-live", action="store_true", required=True,
                            help="authorize this live qualification attempt only")
+  evidence = commands.add_parser(
+      "record-qualification-evidence",
+      help="validate explicit local #66 observations and write a non-qualifying receipt",
+      description=("ingest an operator-supplied checkpoint only; does not execute cases, "
+                   "authenticate evidence, or qualify Issue #66"), allow_abbrev=False)
+  evidence.add_argument("--run-id", required=True)
+  evidence.add_argument("--checkpoint", required=True, metavar="FILE",
+                        help="explicit strict JSON observation input; never fetched implicitly")
   fingerprints = commands.add_parser(
       "image-fingerprints", help="print image source/artifact fingerprints",
       description="print image source/artifact fingerprints", allow_abbrev=False)
@@ -3995,6 +4106,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "validate-config":
       load_config(args.config, args.profile)
       print("configuration valid")
+    elif args.command == "record-qualification-evidence":
+      record_qualification_evidence(args)
     elif args.command == "setup":
       state, _ = new_run(args) if args.run_id is None else checked_run(args)
       print(state["run_id"])
