@@ -34,6 +34,7 @@ PYTHON_TESTS = (
   "scripts.test_issue74_deployment_record",
   "scripts.test_issue74_observed_deployment",
   "scripts.test_issue74_deploy_plan",
+  "scripts.test_issue74_remote_adapter",
   "scripts.test_keycloakctl_publish",
   "scripts.test_keycloakctl_promote",
   "scripts.test_issue74_bootstrap_secret",

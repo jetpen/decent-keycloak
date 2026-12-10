@@ -1,14 +1,17 @@
 # `keycloakctl` offline foundation
 
-> **Historical foundation reference, not the current Issue #74 CLI contract.** The readiness/qualification examples and remote-phase descriptions below document an earlier mixed-scope design. The current checkpoint is local-only: `full` accepts `dev`, `ci`, `readiness`, and `qualification` profiles for local preparation/build/test and seals a local-only run-intent receipt. Readiness/qualification profiles do not enable remote lifecycle or qualification execution, and the proposed #73 owner-approved qualification intent is not implemented. See [the current offline/local migration map](issue-74-offline-migration-map.md) for this candidate's contract.
+> **Historical foundation reference, not the current Issue #74 CLI contract.** The readiness/qualification examples and phase-sequencing descriptions below document an earlier mixed-scope design. `full` remains a local-only orchestration path: it performs preparation/build/test and seals a local run-intent, but does not invoke live lifecycle or qualification. Separate `deploy`, `configure`, and `teardown` commands are now wired behind per-invocation `--allow-live` and have fake-adapter coverage only; no live operation has been exercised. See [the current offline/local migration map](issue-74-offline-migration-map.md) for this candidate's contract.
 
-**This PR is an offline-foundation checkpoint for Issue #74, not completion of
-that issue.** It adds the local setup/build/test path and a bounded read-only
-preflight slice. Issue #74 must remain open. Still remaining: complete lifecycle
-phase implementations and receipt parity; full target/proxy/network/App Links
-preflight evidence; separately authorized live readiness and qualification runs;
-and teardown/promotion safety. The live and qualification profiles are not
-qualified by local tests or by the test-only fake-issuer RP fixture.
+**This candidate is a review checkpoint for Issue #74, not completion of
+that issue.** It adds the local setup/build/test path and production deploy,
+configure, and journal-based teardown commands. Synthetic login-user creation
+and the standard Code + PKCE readiness flow remain incomplete. Still remaining:
+full target/proxy/network/App Links preflight evidence; live target identity,
+deployment, configure, teardown, and exact remote-absence readbacks; and
+readiness/qualification execution with their required evidence. Fake-adapter
+coverage and local acceptance do not qualify those gates. Issue #74 must remain
+open until its acceptance criteria are verified and the issue is explicitly
+closed.
 
 Run `./keycloakctl --help` with Python 3.11.13. For the local Java test phase, make
 Java 21 and Maven available on `PATH`. The launcher finds its repository from
@@ -222,24 +225,33 @@ context and is superseded by the adopted #73 run-intent contract above.
 
 ## Historical remote-phase design reference (superseded by the adopted #73 run-intent contract)
 
-The following remote/live-phase descriptions are retained as design history only. This candidate's `full` command accepts `readiness` and `qualification` for local preparation/build/test, but stops before remote lifecycle or qualification execution with a local-only run-intent receipt. The standalone readiness discovery assertion is a bounded increment; full readiness, qualification cases, deploy, configure, and teardown remain incomplete, and absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract.
+This historical design note originally described `full` as stopping before remote
+lifecycle work and marked deploy/configure/teardown incomplete. Current status is
+that `full` still stops before live readiness and qualification, while the
+individual deploy/configure/teardown commands are implemented and covered only
+by offline fake-adapter tests. The standalone readiness discovery assertion
+remains a bounded increment, and the missing approval-status reader is not a
+blocker under the current `--allow-live` authorization contract.
 
-The Issue #74 owner-accepted bootstrap-secret handoff is implemented only as an
-isolated target-side helper in `scripts/keycloakctl_bootstrap_secret.py`, with
-offline fake-adapter coverage in the canonical Python suite. After a fresh
-absence check it generates a run-scoped secret on the target and sends its bytes
-to Podman create via stdin. It uses the pinned Keycloak image with a one-shot
-bash helper, a run-scoped bootstrap client ID, and a read-only mode-0400 secret
-mount; the secret environment
-variable is set only for the bootstrap consumer. The Podman secret remains after
-both success and failure: teardown must independently verify exact absence of
-the temporary admin account before any later removal, and this slice has no such
-readback or cleanup seam. The helper is not wired to deploy or any remote
-invocation and does not configure the Admin API or use `kcadm`. Podman CLI
-version is not pinned; the adapter uses the documented `secret exists` status
-and default `secret inspect` JSON array with `Spec.Name`/`Spec.Labels`, failing
-closed for unavailable or malformed results. Remote deploy/configure and live
-readbacks remain open gates. No target Podman command was run for this slice.
+The Issue #74 owner-accepted bootstrap-secret handoff has a standalone,
+hermetically tested model in `scripts/keycloakctl_bootstrap_secret.py`; the
+production deploy path does not call that module. Instead,
+`TailscalePodmanAdapter.bootstrap_admin()` implements the target-side handoff
+inside `scripts/issue74_remote_adapter.py`: after fresh absence/ownership checks
+it generates a run-scoped secret on the target and sends its bytes to Podman
+create via stdin. The integrated one-shot helper uses the pinned Keycloak image,
+a run-scoped bootstrap client ID, and a read-only mode-0400 secret mount; the
+secret environment variable is scoped to that consumer only. Deploy starts the
+run-owned Keycloak container, then reads back the exact temporary admin account
+before starting the RP container. The secret remains after success and failure;
+journal-based teardown
+must verify exact temporary-admin absence before removing it and private files.
+The Admin REST configure/teardown helper and target adapter have fake-only
+coverage; no real target Podman command or remote readback was run. The adapter
+uses Podman's documented `secret exists` status and default `secret inspect`
+JSON array with `Spec.Name`/`Spec.Labels`, failing closed for unavailable or
+malformed results. Synthetic login-user creation and readiness remain
+incomplete.
 
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
@@ -266,17 +278,19 @@ inputs; a fresh source capture/readback check is required before sealing. Existi
 build/test receipts are accepted only when their source/config/image fingerprints
 match the sealed run; otherwise they are preserved and the invocation is refused.
 
-The PR workflow invokes `./keycloakctl acceptance --profile ci`; it runs the same bounded local acceptance stages documented above. Legacy lifecycle profiles/plans/run/promote compatibility and the legacy entrypoint are retired. Private immediate per-run image cleanup is superseded by explicit operator-invoked age-based `./keycloakctl images cleanup`; acceptance profiles retain images and do not clean them automatically. Remote-host execution behavior is retired; only the run-intent-bound discovery assertion remains. The live Issue #74 criterion remains unchecked pending PR review/merge.
+The PR workflow invokes `./keycloakctl acceptance --profile ci`; it runs the same bounded local acceptance stages documented above. Legacy lifecycle profiles/plans/run/promote compatibility and the legacy entrypoint are retired. Private immediate per-run image cleanup is superseded by explicit operator-invoked age-based `./keycloakctl images cleanup`; acceptance profiles retain images and do not clean them automatically. The legacy remote-host execution route is retired; the distinct schema-v5 `deploy` command is now wired to a bounded Tailscale SSH/rootless Podman adapter for run-owned Keycloak and RP containers. It remains separate from `full`, which stops after local intent sealing. The live Issue #74 criterion remains unchecked pending PR review/merge.
 - `readiness`: historical proposed phase sequence `setup → preflight → build → test → publish → deploy → configure → verify readiness → teardown`.
   This remote sequence is not the current `full` behavior; `full` stops after
   local intent sealing. Intended readiness evidence was a non-qualifying
   synthetic standard Code + PKCE smoke, with no wallet or Registry work.
-The historical sequence for qualification includes preparation through `configure`, then a manual Android evidence checkpoint, `integration-test` for the fixed ten cases, and `verify qualification` against same-run evidence. Those phases are not implemented here: no Android management, optional signup/OID4VP cases or diagnostic evidence can qualify a run, and evidence ingestion remains open.
+The historical sequence for qualification includes preparation through `configure`, then a manual Android evidence checkpoint, `integration-test` for the fixed ten cases, and `verify qualification` against same-run evidence. `configure` is implemented with fake-adapter coverage only. Android management, optional signup/OID4VP cases, diagnostic evidence, fixed ten-case execution, and evidence ingestion remain unavailable.
 - Standalone phases take `--run-id`. Read-only `preflight` may be repeated with
   the same run/config at any point and never advances phase state. `teardown`
-  refuses unless exact run-owned deployment resources have been independently
-  read back; the foundation has no such ownership receipt, so even a completed
-  `deploy` marker alone is insufficient and no teardown executes. `promote` is
+  preflights ownership from the durable attempt journal, removes only exact
+  run-owned resources, and verifies exact absence before removing the bootstrap
+  secret/private files after the temporary admin is confirmed gone. This path
+  has fake-adapter coverage only; no live resource/readback or teardown has
+  been performed. A completed `deploy` marker alone is insufficient. `promote` is
   independent of readiness/qualification and #66: it accepts successful v3
   receipts and v4 wallet-login receipts only after securely reading the private
   canonical run-intent and matching its digest plus run/build/test/image/source
@@ -298,10 +312,7 @@ preflight/build/test, seals the local intent, and stops; it does not invoke the
 standalone remote read-only preflight probe. The standalone `preflight`
 command for readiness/qualification may perform those probes only with its own
 per-invocation `--allow-live`. `full` has no live phase.
-`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. These checks have synthetic-adapter coverage only; no actual target identity, transfer, readback, or live qualification has been performed. Unresolved attempts block replay. Deploy only writes and reads back a local plan; it does not start containers or call Tailscale. Remote
-configure, integration testing, readiness/qualification verification, and
-teardown remain unavailable until their concrete adapters and exact readbacks
-are implemented. No remote operation has been executed by this offline slice.
+`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. These checks have synthetic-adapter coverage only; no actual target identity, transfer, readback, or live qualification has been performed. Unresolved attempts block replay. `deploy` now reads its schema-v5 run-intent-bound target/image IDs, writes and reads back the local plan, then invokes the bounded Tailscale SSH/rootless Podman adapter. It verifies the target identity, checks pinned images are already present (never pulls), creates only run-owned resources on the target's sealed IP and fixed ports, reads container/network state back before start, and writes a local compare-and-swap attempt journal. Production CLI/helper tests use fake Tailscale/Podman tools only; no live target identity or deployment has been exercised. Production configure stages bound realm/client artifacts and creates a temporary master-realm verifier service account with only `view-clients`/`view-users`, then reads the exact role mapping back before the realm write; it does not yet create a synthetic login user/password. Journal-based teardown is fake-adapter tested for exact ownership/removal readback, but no live configure, readiness, or teardown has been run. Integration testing and qualification verification remain unavailable. No remote operation has been executed outside hermetic tests.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,

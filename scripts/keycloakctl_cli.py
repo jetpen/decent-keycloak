@@ -92,11 +92,11 @@ PHASE_HELP = {
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
   "publish": "candidate-only: transfers the two pinned same-run image IDs and records exact target-manifest readback; live qualification remains open",
-  "deploy": "deferred/unavailable: a checked local plan is not a deployment; remote services are not started",
-  "configure": "deferred/unavailable: remote realm and test RP setup is not supported",
+  "deploy": "start the run-owned Keycloak and RP containers on the verified target; requires --allow-live on this invocation",
+  "configure": "stage the run-scoped realm/client from bound owner artifacts; synthetic login-user data remains incomplete; requires --allow-live on this invocation",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
   "verify": "readiness checks read-only public OIDC discovery against the sealed public origin; qualification verification remains unavailable",
-  "teardown": "deferred/unavailable: remote deployment resources are not removed by this candidate",
+  "teardown": "remove journal-verified run-owned resources and read back exact absence; requires --allow-live on this invocation",
   "promote": "separately authorized registry promotion of a retained immutable image",
   "wallet-login-intent": "seal a write-once local intent for the distinct 13-gate wallet-login qualification profile",
   "wallet-login-qualification": "run the standalone 13-gate wallet-login live qualification against a verified local Podman provider image and matching run-intent",
@@ -732,12 +732,51 @@ def validate_plan_config_binding(intent: dict, config: dict) -> None:
 TARGET_ADAPTER_FACTORY = None
 
 
-def issue74_target_adapter(args, operation: str):
-  """Return an explicitly injected offline adapter; no live adapter is shipped."""
+def issue74_target_adapter(args, operation: str, state: dict | None = None,
+                           config: dict | None = None):
+  """Build the target adapter from the same sealed run-intent as its plan."""
+  if operation not in ("deploy", "configure", "teardown"):
+    raise Rejected("target operation is not supported")
+  if not getattr(args, "allow_live", False):
+    raise Rejected(f"{operation} requires --allow-live on this invocation")
   factory = TARGET_ADAPTER_FACTORY
-  if factory is None:
-    return None
-  return factory(args, operation)
+  if factory is not None:
+    return factory(args, operation)
+  if type(state) is not dict or type(config) is not dict:
+    raise Rejected(f"{operation} requires a checked run and configuration")
+  intent, _target, intent_digest = publish_target_and_intent(
+      state, config, operation=operation)
+  validate_plan_config_binding(intent, config)
+  if intent.get("schema_version") != 5:
+    raise Rejected(f"{operation} requires a schema-v5 run-intent")
+  if operation == "teardown":
+    if intent.get("cleanup_operations") != ["teardown"]:
+      raise Rejected("teardown is not allowed by the run-intent")
+  elif operation not in intent.get("remote_operations", []):
+    raise Rejected(f"{operation} is not allowed by the run-intent")
+  baseline_raw = None
+  if operation == "configure":
+    try:
+      baseline_raw = read_bounded_regular(args.baseline, 65536)
+      projection_raw = read_bounded_regular(args.projection, 65536)
+      _config, config_raw = load_config_source(args.config, state["profile"])
+      bindings = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
+      if (bindings["baseline_sha256"] != intent.get("baseline_sha256")
+          or bindings["projection_sha256"] != intent.get("projection_sha256")):
+        raise Rejected("configure artifacts do not match the sealed run-intent")
+    except Rejected:
+      raise
+    except Exception:
+      raise Rejected("configure artifacts do not match the sealed run-intent") from None
+  from scripts import issue74_remote_adapter
+  try:
+    return issue74_remote_adapter.TailscalePodmanAdapter(
+        target=intent["target"], run_id=state["run_id"],
+        provider_image_id=intent["provider_image_id"],
+        rp_fixture_image_id=intent["rp_fixture_image_id"],
+        bound_intent_sha256=intent_digest, baseline_raw=baseline_raw)
+  except issue74_remote_adapter.RemoteOperationRejected:
+    raise Rejected(f"{operation} target adapter configuration rejected") from None
 
 
 def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
@@ -745,7 +784,7 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
   """Public-dispatch seam shared by target lifecycle verbs and fake CLI tests."""
   from scripts import issue74_target_lifecycle
   from scripts import issue74_attempt_journal
-  intent, _target, _digest = publish_target_and_intent(state, config, operation=operation)
+  intent, _target, intent_digest = publish_target_and_intent(state, config, operation=operation)
   if intent.get("schema_version") != 5:
     raise Rejected(f"{operation} requires a schema-v5 run-intent")
   intent_raw = b""
@@ -762,6 +801,8 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
     plan = issue74_deploy_plan.read_plan(state["run_id"], intent_raw, config_raw, root=ROOT)
   if adapter is None:
     raise Unavailable(f"{operation} unavailable; target adapter is not implemented")
+  if getattr(adapter, "bound_intent_sha256", intent_digest) != intent_digest:
+    raise Rejected("run-intent readback conflict")
   if operation == "deploy":
     try:
       return issue74_target_lifecycle.deploy(intent, plan, state["run_id"], ROOT, adapter)
@@ -778,6 +819,9 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
       raise Rejected(str(error)) from None
   try:
     record = getattr(adapter, "read_ownership_record", lambda _run_id: None)(state["run_id"])
+    if record is None:
+      return {"teardown": issue74_target_lifecycle.teardown_from_journal(
+          intent, plan, state["run_id"], ROOT, adapter)}
     return {"teardown": issue74_target_lifecycle.teardown(
         intent, plan, state["run_id"], ROOT, adapter, record)}
   except issue74_target_lifecycle.LifecycleRejected as error:
@@ -1350,8 +1394,10 @@ def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> No
   if phase == "deploy":
     if args is None:
       raise Rejected("deploy requires --config")
-    execute_deploy_plan(state, config, args)
-    raise Unavailable("deploy execution unavailable; remote resource adapter is not implemented")
+    adapter = issue74_target_adapter(args, phase, state, config)
+    deployed = dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
+    print(f"deploy operation completed; journal state: {deployed['journal']['state']}")
+    return
   if phase == "preflight":
     if state["profile"] in LOCAL_PROFILES:
       perform_local_preflight(config, state["profile"])
@@ -2599,10 +2645,20 @@ the two exact same-run image IDs over Tailscale SSH, records a durable
 per-image attempted state before each transfer, and records only a verified
 write-once target-manifest readback. An unresolved attempt blocks replay.
 This is candidate-only implementation evidence, not a live transfer or
-criterion acceptance. `deploy` requires a schema-v5 run-intent before it writes
-and reads back its local plan for exact provider/RP resources, then exits unavailable: no containers
-start, no Tailscale command runs, and the plan is not evidence of deployment.
-Teardown still has no exact-resource observer or remote adapter. Every remote
+criterion acceptance. `deploy` requires a schema-v5 run-intent, bootstraps the
+run-scoped temporary admin against its private data volume, starts only the
+run-owned Keycloak and RP service containers on the sealed target IP/ports, and
+records the attempt journal. `configure` stages the bound run-scoped realm/client artifacts but does not yet
+create a synthetic login user/password. Its Admin REST helper creates a separate
+run-scoped master-realm verifier service account with only `view-clients` and
+`view-users`; the helper reads the exact role mapping back before creating the
+realm. The verifier exists solely for exact bootstrap-admin deletion readback;
+it is journaled and removed by teardown. This verifier is not the RP test user, and
+the readiness OIDC login flow remains incomplete. `teardown` uses the durable
+journal to preflight ownership, remove exact run-owned resources with readback,
+then remove the bootstrap secret/private files only after verifying the exact
+temporary admin is gone. These lifecycle paths have fake-adapter coverage only;
+no live deployment, configure, or teardown has been exercised. Every remote
 invocation is separately authorized by its own `--allow-live`; authorization is
 not persisted. Commands fail before mutation unless the authenticated target
 matches the sealed run-intent.
@@ -2612,11 +2668,11 @@ unrelated to remote Keycloak actions.
 The offline and CI acceptance profiles run the same provider and RP fixture
 image builds/smokes, retain local images, and record cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
-invocation supplies `--allow-live`. `verify readiness` has an offline fake-tested,
-read-only public-origin OIDC discovery path; no live public endpoint, DNS/TLS,
-proxy routing, or App Links response has been qualified. Only `publish` has a
-candidate-only transfer adapter; the other remote lifecycle verbs remain
-unavailable or incomplete.
+invocation supplies `--allow-live`. `verify readiness` currently checks only
+read-only public-origin OIDC discovery; no synthetic OIDC flow, public route,
+DNS/TLS, proxy routing, or App Links response has been qualified. Qualification
+case execution and its evidence/receipt remain unavailable. Production deploy,
+configure, and teardown implementations are not evidence of live acceptance.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
                   formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2645,7 +2701,7 @@ unavailable or incomplete.
   for name, description in descriptions.items():
     command = commands.add_parser(name, help=description, description=description, allow_abbrev=False)
     if name not in ("acceptance", "validate-artifacts", "deploy", "wallet-login-intent", "wallet-login-qualification"):
-      command.add_argument("--config", required=name in ("validate-config", "full"), metavar="FILE",
+      command.add_argument("--config", required=name in ("validate-config", "full", "configure", "teardown"), metavar="FILE",
                            help="non-secret JSON file, relative to the caller if not absolute")
     if name == "validate-artifacts":
       command.add_argument("--baseline", required=True, metavar="FILE")
@@ -2668,6 +2724,11 @@ unavailable or incomplete.
                            help="exact adopted-design environment-baseline bytes; required for remote preflight")
       command.add_argument("--projection", metavar="FILE",
                            help="exact adopted-design case-projection bytes; required for remote preflight")
+    if name == "configure":
+      command.add_argument("--baseline", required=True, metavar="FILE",
+                           help="exact adopted-design environment-baseline bytes sealed by this run")
+      command.add_argument("--projection", required=True, metavar="FILE",
+                           help="exact adopted-design case-projection bytes sealed by this run")
     if name == "acceptance":
       command.add_argument("--profile", choices=("offline", "ci"), required=True)
       command.add_argument("--pull-base-images", action="store_true",
@@ -3982,11 +4043,11 @@ def main(argv: list[str] | None = None) -> int:
         perform_publish(args, state, config)
       elif phase == "deploy":
         guard_phase(phase, state, config)
-        adapter = issue74_target_adapter(args, phase)
+        adapter = issue74_target_adapter(args, phase, state, config or {})
         deployed = dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
-        print(f"deploy fake-adapter path completed; journal state: {deployed['journal']['state']}")
+        print(f"deploy operation completed; journal state: {deployed['journal']['state']}")
       elif phase in ("configure", "teardown"):
-        adapter = issue74_target_adapter(args, phase)
+        adapter = issue74_target_adapter(args, phase, state, config or {})
         dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
       else:
         attempt_phase(phase, state, config, args)

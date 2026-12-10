@@ -98,49 +98,48 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
         raise ValueError
       resources = record["resources"]
       networks = [item for item in resources if item["kind"] == "network"]
+      volumes = [item for item in resources if item["kind"] == "keycloak-data-volume"]
       containers = {item["kind"]: item for item in resources
                     if item["kind"] in ("keycloak-container", "rp-container")}
       realms = [item for item in resources if item["kind"] == "realm"]
       clients = [item for item in resources if item["kind"] == "client"]
       admin_accounts = [item for item in resources if item["kind"] == "temporary-admin-account"]
+      verifiers = [item for item in resources if item["kind"] == "verifier-principal"]
       endpoints = [item for item in resources if item["kind"] == "published-endpoint"]
-      secrets = [item for item in resources if item["kind"] in ("podman-secret", "temporary-secret-file")]
-      podman_secrets = [item for item in secrets if item["kind"] == "podman-secret"]
-      secret_files = [item for item in secrets if item["kind"] == "temporary-secret-file"]
-      expected_secret_path = f"$HOME/.local/state/keycloakctl/runs/{run_id}/"
-      safe_secret_path = (type(secret_files[0].get("path")) is str
-                          and re.fullmatch(re.escape(expected_secret_path)
-                              + r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",
-                              secret_files[0]["path"]) is not None) if secret_files else False
-      target = intent.get("target")
+      podman_secrets = [item for item in resources if item["kind"] == "podman-secret"]
       expected_roles = Counter({
-          "network": 1, "keycloak-container": 1, "rp-container": 1,
+          "network": 1, "keycloak-data-volume": 1,
+          "keycloak-container": 1, "rp-container": 1,
           "realm": 1, "client": 1, "temporary-admin-account": 1,
-          "published-endpoint": 2, "podman-secret": 1, "temporary-secret-file": 1})
+          "verifier-principal": 1, "published-endpoint": 2, "podman-secret": 1})
+      target = intent.get("target")
       if (type(target) is not dict or type(target.get("ip_address")) is not str
           or Counter(item["kind"] for item in resources) != expected_roles
           or len(networks) != 1
+          or len(volumes) != 1
+          or set(volumes[0]) != {"kind", "resource_id", "owner_run_id"}
+          or volumes[0]["resource_id"] != f"issue74-keycloak-data-{run_id}"
           or set(containers) != {"keycloak-container", "rp-container"}
+          or containers["keycloak-container"].get("data_volume") != volumes[0]["resource_id"]
+          or "data_volume" in containers["rp-container"]
           or any(item.get("resource_id") != item.get("container_id")
                  or item.get("network_id") != networks[0]["resource_id"]
                  or item.get("image_id") != (intent["provider_image_id"] if role == "keycloak-container"
                                                else intent["rp_fixture_image_id"])
                  for role, item in containers.items())
           or len(realms) != 1 or len(clients) != 1 or len(admin_accounts) != 1
-          or realms[0]["resource_id"] == locators["realm"]["name"]
+          or len(verifiers) != 1
+          or realms[0]["resource_id"] != locators["realm"]["name"]
           or clients[0]["resource_id"] == locators["client"]["name"]
           or not admin_accounts[0]["resource_id"]
+          or type(verifiers[0].get("verifier_user_id")) is not str
+          or not verifiers[0]["verifier_user_id"]
           or {item["resource_id"]: item.get("port") for item in endpoints}
              != {"public-keycloak": 18080, "public-rp": 18081}
           or any(item.get("address") != target["ip_address"] for item in endpoints)
           or len(podman_secrets) != 1
           or podman_secrets[0].get("secret_name") != "issue74-bootstrap-admin"
-          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin"
-          or len(secret_files) != 1
-          or not safe_secret_path
-          or secret_files[0]["resource_id"] != secret_files[0]["path"]
-          or secret_files[0].get("file_mode") != 0o600
-          or secret_files[0].get("directory_mode") != 0o700):
+          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin"):
         raise ValueError
     return True
   except Exception:

@@ -1,4 +1,4 @@
-"""Versioned, fail-closed attempt journal for the fake-tested target lifecycle."""
+"""Durable, fail-closed attempt journal for the run-scoped target lifecycle."""
 from __future__ import annotations
 
 import copy
@@ -68,7 +68,9 @@ def _validate_resources(resources: list, run_id: str) -> None:
       raise ValueError
     identities.add(identity)
     state = entry["state"]
-    if state in ("created", "verified", "removing", "absent") and resource_id is None:
+    if state in ("created", "verified", "removing") and resource_id is None:
+      raise ValueError
+    if state == "absent" and resource_id is None and locator is None:
       raise ValueError
     if kind in ("realm", "client") and state not in ("planned", "creating"):
       if any(type(entry.get(field)) is not str for field in ("config_sha256", "source_sha256")):
@@ -98,6 +100,9 @@ def validate_journal(journal: Any, run_id: str, intent_raw: bytes) -> bool:
     if journal["state"] in ("teardown-required", "tearing-down", "complete") and not intent["cleanup_operations"]:
       raise ValueError
     _validate_resources(journal["resources"], run_id)
+    if (journal["state"] == "complete"
+        and any(entry["state"] != "absent" for entry in journal["resources"])):
+      raise ValueError
     return True
   except Exception:
     raise JournalRejected("attempt journal rejected") from None
@@ -155,11 +160,11 @@ def _check_update(previous: dict | None, journal: dict) -> None:
   if journal["state"] not in allowed_states[previous["state"]]:
     raise ValueError
   transitions = {
-      "planned": {"planned", "creating", "removing"},
-      "creating": {"creating", "created", "verified", "uncertain", "removing"},
-      "created": {"created", "verified", "removing"},
-      "verified": {"verified", "removing"},
-      "uncertain": {"uncertain", "created", "verified", "removing"},
+      "planned": {"planned", "creating", "removing", "absent"},
+      "creating": {"creating", "created", "verified", "uncertain", "removing", "absent"},
+      "created": {"created", "verified", "removing", "absent"},
+      "verified": {"verified", "removing", "absent"},
+      "uncertain": {"uncertain", "created", "verified", "removing", "absent"},
       "removing": {"removing", "absent"},
       "absent": {"absent"},
   }

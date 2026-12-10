@@ -2643,10 +2643,11 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("scripts.test_issue61_native_roles", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_keycloakctl_publish", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(28, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(28, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(29, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(29, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -3284,22 +3285,24 @@ with patch.object(cli, 'ROOT', root), \
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation is v2-only for new environment baselines", migration_map)
     self.assertIn("separate explicit offline consumer checks exact bytes, hashes, private-store/file ownership and modes, no-follow bounded reads", migration_map)
-    self.assertIn("This does not provide actual owner-held artifacts/readback or implement transfer/configure", migration_map)
+    self.assertIn("This does not provide actual owner-held artifacts/readback or evidence for live transfer/configure/readiness/operational execution or remote verification", migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
 
   def test_issue74_foundation_marks_superseded_full_workflow_as_historical(self):
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
     self.assertIn("Historical foundation reference, not the current Issue #74 CLI contract", foundation)
-    self.assertIn("The current checkpoint is local-only: `full` accepts `dev`, `ci`, `readiness`, and `qualification` profiles for local preparation/build/test and seals a local-only run-intent receipt.", foundation)
+    self.assertIn("`full` remains a local-only orchestration path", foundation)
+    self.assertIn("Separate `deploy`, `configure`, and `teardown` commands are now wired behind per-invocation `--allow-live`", foundation)
+    self.assertIn("Synthetic login-user creation and the standard Code + PKCE readiness flow remain incomplete.", " ".join(foundation.split()))
     self.assertIn("superseded by the adopted #73 run-intent contract", foundation)
     self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
     self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
 
   def test_issue74_foundation_uses_allow_live_contract_and_reports_missing_adapters(self):
     foundation = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
-    history = foundation.split("## Historical remote-phase design reference", 1)[1]
-    self.assertIn("absence of an approval-status reader is not a blocker under the current `--allow-live` authorization contract", history)
+    history = " ".join(foundation.split("## Historical remote-phase design reference", 1)[1].split())
+    self.assertIn("missing approval-status reader is not a blocker under the current `--allow-live` authorization contract", history)
     self.assertIn("`publish` remains an offline candidate implementation only", foundation)
     self.assertNotIn("External owner approval remains mandatory for any future live phase", foundation)
 
@@ -3331,8 +3334,9 @@ with patch.object(cli, 'ROOT', root), \
                  "run-intent-bound remote operation", "Tailscale authentication",
                  "Optional legacy --approval-ref/--approval-sha256 metadata",
                  "not required and does not authorize an action", "remote preflight adapter",
-                 "stop before publish", "Only `publish` has a candidate-only transfer adapter",
-                 "no live public endpoint, DNS/TLS, proxy routing, or App Links response has been qualified",
+                 "stop before publish",
+                 "Production deploy, configure, and teardown implementations are not evidence of live acceptance.",
+                 "no synthetic OIDC flow, public route, DNS/TLS, proxy routing, or App Links response has been qualified.",
                  "`verify readiness` makes up to 40 bounded, read-only HTTPS OIDC discovery requests",
                  "retrying I/O/timeout, malformed-JSON, and non-200 failures",
                  "every 3 seconds, with a 10-second timeout per request",
@@ -3376,13 +3380,17 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Profile plans available in the phase model (not all phases are implemented):", help_text)
     self.assertIn("readiness: setup -> preflight", help_text)
     self.assertIn("qualification: setup -> preflight", help_text)
-    for command in ("configure", "integration-test", "teardown"):
-      with self.subTest(command=command):
-        self.assertIn(f"{command:<19} deferred/unavailable:", result.stdout)
+    self.assertIn("integration-test deferred/unavailable:", help_text)
+    self.assertIn("configure stage the run-scoped realm/client from bound owner artifacts; synthetic login-user data remains incomplete; requires --allow-live on this invocation", help_text)
+    self.assertIn("teardown remove journal-verified run-owned resources and read back exact absence; requires --allow-live on this invocation", help_text)
     self.assertIn("verify readiness checks read-only public OIDC discovery", help_text)
     self.assertIn("qualification verification remains unavailable", help_text)
-    self.assertIn("deploy deferred/unavailable: a checked local plan is not a deployment", help_text)
-    self.assertIn("remote services are not started", help_text)
+    self.assertIn("deploy start the run-owned Keycloak and RP containers on the verified target; requires --allow-live on this invocation", help_text)
+    self.assertIn("`deploy` requires a schema-v5 run-intent, bootstraps the run-scoped temporary admin against its private data volume", help_text)
+    self.assertIn("`teardown` uses the durable journal to preflight ownership, remove exact run-owned resources with readback", help_text)
+    self.assertNotIn("then exits unavailable", help_text)
+    self.assertNotIn("deploy deferred/unavailable: a checked local plan is not a deployment", help_text)
+    self.assertNotIn("remote services are not started", help_text)
     self.assertIn("publish candidate-only: transfers the two pinned same-run image IDs", help_text)
     self.assertIn("live qualification remains open", help_text)
     self.assertIn("promote separately authorized registry promotion", help_text)
@@ -5400,6 +5408,11 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
         args = (*command.split(), *run)
         if command == "deploy":
           args = (*args, "--config", self.config_file(config))
+        elif command == "configure":
+          args = (*args, "--config", self.config_file(config),
+                  "--baseline", "baseline.json", "--projection", "projection.json")
+        elif command == "teardown":
+          args = (*args, "--config", self.config_file(config))
         elif command == "verify readiness":
           args = (*args, "--config", readiness_config_path)
         denied = f"{command} requires --allow-live on this invocation"
@@ -5544,14 +5557,21 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     run_id = self.setup_run("--config", self.config_file(config))
     state_path = self.run_directory(run_id) / "manifest.json"
     original = state_path.read_bytes()
-    for command in ("deploy", "teardown"):
-      deploy_config = (("--config", self.config_file(config)) if command == "deploy" else ())
-      result = self.cli(command, "--run-id", run_id, *deploy_config)
+    for command in ("deploy", "configure", "teardown"):
+      deploy_args = ["--run-id", run_id]
+      if command == "deploy":
+        deploy_args.extend(("--config", self.config_file(config)))
+      elif command == "configure":
+        deploy_args.extend(("--config", self.config_file(config), "--baseline", "baseline.json",
+                            "--projection", "projection.json"))
+      else:
+        deploy_args.extend(("--config", self.config_file(config)))
+      result = self.cli(command, *deploy_args)
       self.assertEqual((2, "", f"error: {command} requires --allow-live on this invocation\n"),
                        (result.returncode, result.stdout, result.stderr))
       self.assertEqual(original, state_path.read_bytes())
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "d" * 64)
-    result = self.cli("teardown", "--run-id", run_id, *auth)
+    result = self.cli("teardown", "--run-id", run_id, "--config", self.config_file(config), *auth)
     self.assertEqual((2, "", "error: run-intent readback conflict\n"),
                      (result.returncode, result.stdout, result.stderr))
     self.assertEqual(original, state_path.read_bytes())
@@ -5561,7 +5581,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.reservation(run_id).write_text(sha256(raw).hexdigest(), encoding="ascii")
     state_path.write_bytes(raw)
     auth = ("--allow-live", "--approval-ref", "opaque ref", "--approval-sha256", "d" * 64)
-    result = self.cli("teardown", "--run-id", run_id, *auth)
+    result = self.cli("teardown", "--run-id", run_id, "--config", self.config_file(config), *auth)
     self.assertEqual((2, "", "error: run readback conflict\n"),
                      (result.returncode, result.stdout, result.stderr))
     self.assertEqual(raw, state_path.read_bytes())

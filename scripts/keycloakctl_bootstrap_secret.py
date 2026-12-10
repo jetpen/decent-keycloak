@@ -64,11 +64,16 @@ def bootstrap_helper_script(name: str, run_id: str) -> str:
   )
 
 
-def bootstrap_helper_argv(*, image: str, name: str, run_id: str) -> list[str]:
+def bootstrap_helper_argv(*, image: str, name: str, run_id: str,
+                          data_volume: str) -> list[str]:
   _validate_image(image)
   script = bootstrap_helper_script(name, run_id)
+  expected_volume = "issue74-keycloak-data-" + run_id
+  if data_volume != expected_volume:
+    raise HandoffError("run_private_data_volume_required")
   mount = SECRET_ROOT + "/" + name
-  return ["podman", "run", "--rm", "--secret",
+  return ["podman", "run", "--rm", "--volume",
+      f"{data_volume}:/opt/keycloak/data:Z,U", "--secret",
       f"{name},target={mount},type=mount,uid=1000,gid=0,mode=0400",
       "--entrypoint", "/bin/bash", image, "-c", script]
 
@@ -120,7 +125,8 @@ class TargetPodmanAdapter:
     return result.returncode
 
 
-def bootstrap_admin(target, *, run_id: str, image: str) -> dict:
+def bootstrap_admin(target, *, run_id: str, image: str,
+                    data_volume: str) -> dict:
   """Generate and hand off a credential on the target, retaining its secret.
 
   Secret bytes are sent only through the target adapter's stdin argument. The
@@ -129,6 +135,8 @@ def bootstrap_admin(target, *, run_id: str, image: str) -> dict:
   """
   name = secret_name(run_id)
   _validate_image(image)
+  helper_argv = bootstrap_helper_argv(
+      image=image, name=name, run_id=run_id, data_volume=data_volume)
   labels = {LABEL_RUN: run_id, LABEL_PURPOSE: "bootstrap-admin"}
   try:
     if target.inspect_secret(name) is not None:
@@ -142,11 +150,11 @@ def bootstrap_admin(target, *, run_id: str, image: str) -> dict:
     created_record = target.inspect_secret(name)
     if not _owned(created_record, name, run_id):
       raise HandoffError("secret_readback_failed")
-    status = target.run_bootstrap_helper(
-        argv=bootstrap_helper_argv(image=image, name=name, run_id=run_id))
+    status = target.run_bootstrap_helper(argv=helper_argv)
     if status != 0:
       raise HandoffError("bootstrap_helper_failed")
-    return {"ok": True, "secret_retained": True}
+    return {"ok": True, "secret_ref": {"kind": "podman-secret", "name": name},
+            "secret_retained": True}
   except HandoffError:
     raise
   except Exception:
