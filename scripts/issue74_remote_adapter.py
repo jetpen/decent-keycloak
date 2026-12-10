@@ -1078,6 +1078,16 @@ class TailscalePodmanAdapter:
       self._reject()
     return result
 
+  def run_readiness_login(self, *, public_origin, issuer, client_id):
+    if (type(public_origin) is not str or type(issuer) is not str
+        or type(client_id) is not str or not public_origin or not issuer or not client_id):
+      self._reject()
+    result = self._run_admin_action({"action": "readiness-login",
+        "public_origin": public_origin, "issuer": issuer, "client_id": client_id})
+    if result != {"status": "authenticated"}:
+      self._reject()
+    return result
+
   def _run_admin_action(self, payload):
     from scripts import issue74_admin_rest
     if self.network_id is None:

@@ -126,6 +126,98 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
     self.assertEqual(("GET", mapping_path, {}, None), calls[write_index + 1])
     self.assertEqual("app-id", json.loads(output.getvalue())["client_id"])
 
+  def test_readiness_action_keeps_generated_credentials_in_helper_memory(self):
+    import contextlib
+    import types
+    import urllib.parse
+
+    calls = []
+    login_credentials = []
+    realm_name = "r-" + RUN
+    origin = "https://readiness.example"
+    issuer = origin + "/keycloak/realms/" + realm_name
+    client_id = "c-" + RUN
+    config = json.dumps({"action": "readiness-login", "public_origin": origin,
+        "issuer": issuer, "client_id": client_id}, separators=(",", ":")).encode()
+
+    class Response:
+      def __init__(self, status, value=None, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.raw = b"" if value is None else json.dumps(value).encode()
+      def __enter__(self): return self
+      def __exit__(self, *_args): return False
+      def read(self, _limit): return self.raw
+
+    def urlopen(request, timeout):
+      self.assertEqual(4, timeout)
+      path = urllib.parse.urlsplit(request.full_url).path
+      method = request.get_method()
+      if request.data:
+        try:
+          body = json.loads(request.data)
+        except json.JSONDecodeError:
+          body = urllib.parse.parse_qs(request.data.decode())
+      else:
+        body = None
+      calls.append((method, path, body))
+      if path == "/realms/master/protocol/openid-connect/token":
+        return Response(200, {"access_token": "bootstrap-token"})
+      if path == "/admin/realms/" + realm_name and method == "GET":
+        return Response(200, {"realm": realm_name,
+            "attributes": {"io.decent.lifecycle.run-id": RUN}})
+      if path == "/admin/realms/" + realm_name + "/users" and method == "POST":
+        return Response(201, headers={"Location": "/admin/realms/" + realm_name + "/users/user-id"})
+      if path == "/admin/realms/" + realm_name + "/users/user-id/reset-password" and method == "PUT":
+        return Response(204)
+      self.fail(f"unexpected readiness Admin REST request: {method} {path}")
+
+    fake_module = types.ModuleType("issue74_readiness")
+    def fake_login(actual_origin, actual_issuer, actual_client, username, password):
+      login_credentials.append((username, password))
+      self.assertEqual((origin, issuer, client_id),
+                       (actual_origin, actual_issuer, actual_client))
+      self.assertTrue(username.startswith("issue74-"))
+      self.assertGreaterEqual(len(password), 60)
+      return {"status": "authenticated"}
+    fake_module.run_login = fake_login
+    output = io.StringIO()
+    helper_argv = ["issue74_admin_rest.py", RUN]
+    with (patch("urllib.request.urlopen", side_effect=urlopen),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", helper_argv),
+          patch.dict("sys.modules", {"issue74_readiness": fake_module}),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+      self.assertEqual(0, exit_code.exception.code)
+
+    self.assertEqual('{"status":"authenticated"}\n', output.getvalue())
+    self.assertEqual(1, len(login_credentials))
+    self.assertGreaterEqual(len(calls), 4)
+    self.assertTrue(all(path == "/realms/master/protocol/openid-connect/token"
+                        for _method, path, _body in calls[:-3]))
+    self.assertEqual([("GET", "/admin/realms/" + realm_name),
+        ("POST", "/admin/realms/" + realm_name + "/users"),
+        ("PUT", "/admin/realms/" + realm_name + "/users/user-id/reset-password")],
+        [(method, path) for method, path, _body in calls[-3:]])
+    self.assertTrue(calls[0][2].get("grant_type") == ["client_credentials"])
+    self.assertTrue(calls[-2][2].get("username") == login_credentials[0][0])
+    self.assertTrue(calls[-1][2].get("value") == login_credentials[0][1],
+                    "credential was not delivered to the reset-password endpoint")
+    self.assertEqual({"type": "password", "temporary": False},
+                     {key: value for key, value in calls[-1][2].items() if key != "value"})
+    username, password = login_credentials[0]
+    self.assertNotIn(username, output.getvalue())
+    self.assertNotIn(password, output.getvalue())
+    self.assertNotIn(password, config.decode())
+    self.assertNotIn(password, helper_argv)
+    self.assertNotIn(origin, output.getvalue())
+    self.assertNotIn(issuer, output.getvalue())
+    self.assertNotIn("bootstrap-token", output.getvalue())
+
 
 class FakeProcess:
   """Subprocess boundary fake with real, bounded-drainable pipe descriptors."""
@@ -244,6 +336,20 @@ class AdapterTest(unittest.TestCase):
         "host_address": TARGET["ip_address"], "host_port": host,
         "container_port": inner, "admin_host_port": None,
         "data_volume": f"issue74-keycloak-data-{RUN}" if role == "keycloak" else None}
+
+  def test_readiness_login_helper_accepts_only_fixed_sanitized_result(self):
+    calls = []
+    self.adapter._run_admin_action = lambda payload: calls.append(payload) or {"status": "authenticated"}
+    self.assertEqual({"status": "authenticated"}, self.adapter.run_readiness_login(
+        public_origin="https://readiness.example", issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+        client_id="c-" + RUN))
+    self.assertEqual({"action": "readiness-login", "public_origin": "https://readiness.example",
+        "issuer": "https://readiness.example/keycloak/realms/r-" + RUN,
+        "client_id": "c-" + RUN}, calls[0])
+    self.adapter._run_admin_action = lambda payload: {"status": "failed", "username": "secret"}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN, client_id="c-" + RUN)
 
   def test_admin_rest_helper_is_one_shot_private_and_never_embeds_a_secret(self):
     argv = issue74_admin_rest.admin_rest_argv(

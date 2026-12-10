@@ -1,0 +1,232 @@
+"""One-shot HTTP user-agent for the disposable readiness OIDC login flow.
+
+This module is an application-path driver, not qualification evidence. Credentials
+are accepted only as call arguments and are never included in results or errors.
+"""
+from __future__ import annotations
+
+from html.parser import HTMLParser
+from http.cookies import SimpleCookie
+import http.client
+import ipaddress
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+_MAX_BODY = 1_048_576
+_TIMEOUT = 8
+
+
+class ReadinessFlowError(RuntimeError):
+  """Fixed, value-free failure for the readiness user-agent."""
+
+
+class _FormParser(HTMLParser):
+  def __init__(self):
+    super().__init__(convert_charrefs=True)
+    self.forms = []
+    self.form = None
+  def handle_starttag(self, tag, attrs):
+    values = {}
+    for key, value in attrs:
+      if key in values:
+        raise ReadinessFlowError("malformed login form")
+      values[key] = value or ""
+    if tag.lower() == "form":
+      if self.form is not None:
+        raise ReadinessFlowError("malformed login form")
+      self.form = {"attrs": values, "fields": []}
+      self.forms.append(self.form)
+    elif tag.lower() == "input" and self.form is not None:
+      self.form["fields"].append(values)
+  def handle_endtag(self, tag):
+    if tag.lower() == "form":
+      if self.form is None:
+        raise ReadinessFlowError("malformed login form")
+      self.form = None
+
+
+def _origin(value: str) -> tuple[str, str, int]:
+  try:
+    parts = urlsplit(value)
+    port = parts.port
+  except (ValueError, AttributeError):
+    raise ReadinessFlowError("invalid configured origin") from None
+  if (parts.scheme not in ("https", "http") or not parts.hostname or not parts.netloc
+      or parts.username is not None or parts.password is not None or parts.path not in ("", "/")
+      or parts.query or parts.fragment):
+    raise ReadinessFlowError("invalid configured origin")
+  try:
+    ip = ipaddress.ip_address(parts.hostname)
+  except ValueError:
+    ip = None
+  if parts.scheme == "http" and not (ip and ip.is_loopback):
+    raise ReadinessFlowError("invalid configured origin")
+  return parts.scheme, parts.hostname.lower(), port or (443 if parts.scheme == "https" else 80)
+
+
+def _url(value: str, origin: tuple[str, str, int], paths: set[str]) -> tuple[str, str, str, str]:
+  try:
+    parts = urlsplit(value)
+    actual = _origin(urlunsplit((parts.scheme, parts.netloc, "", "", "")))
+  except (ValueError, ReadinessFlowError):
+    raise ReadinessFlowError("unexpected flow URL") from None
+  if (actual != origin or parts.path not in paths or parts.fragment
+      or not parts.path.startswith("/")):
+    raise ReadinessFlowError("unexpected flow URL")
+  return parts.scheme, parts.netloc, parts.path, parts.query
+
+
+def _request(url, *, method="GET", data=None, headers=None):
+  scheme, authority, path, query = url
+  target = path + ("?" + query if query else "")
+  try:
+    parts = urlsplit(f"{scheme}://{authority}")
+    connection = (http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection)(
+        parts.hostname, parts.port, timeout=_TIMEOUT)
+    connection.request(method, target, body=data, headers=headers or {})
+    response = connection.getresponse()
+    if response.getheader("Transfer-Encoding", "").lower() not in ("", "identity"):
+      raise ReadinessFlowError("unexpected response encoding")
+    length = response.getheader("Content-Length")
+    if length is not None and (not length.isdigit() or int(length) > _MAX_BODY):
+      raise ReadinessFlowError("response limit exceeded")
+    body = response.read(_MAX_BODY + 1)
+    if len(body) > _MAX_BODY:
+      raise ReadinessFlowError("response limit exceeded")
+    result = response.status, response.getheaders(), body
+    connection.close()
+    return result
+  except ReadinessFlowError:
+    raise
+  except Exception:
+    raise ReadinessFlowError("HTTP flow failed") from None
+
+
+def _headers(headers, name):
+  return [value for key, value in headers if key.lower() == name.lower()]
+
+
+def _store_cookies(jar, headers, origin):
+  host = origin[1].lower()
+  for raw in _headers(headers, "Set-Cookie"):
+    parsed = SimpleCookie()
+    try:
+      parsed.load(raw)
+    except Exception:
+      raise ReadinessFlowError("invalid browser cookie") from None
+    if len(parsed) != 1:
+      raise ReadinessFlowError("invalid browser cookie")
+    name, morsel = next(iter(parsed.items()))
+    domain = morsel["domain"].lstrip(".").lower()
+    if domain and domain != host and not host.endswith("." + domain):
+      raise ReadinessFlowError("invalid browser cookie")
+    path = morsel["path"] or "/"
+    if not path.startswith("/") or any(ch in path for ch in ("\\r", "\\n", ";")):
+      raise ReadinessFlowError("invalid browser cookie")
+    jar[(name, path)] = (morsel.value, bool(morsel["secure"]))
+
+
+def _cookie_header(jar, scheme, path):
+  selected = []
+  for (name, cookie_path), (value, secure) in jar.items():
+    matches = (path == cookie_path or path.startswith(cookie_path.rstrip("/") + "/")
+               or cookie_path == "/")
+    if matches and (scheme == "https" or not secure):
+      selected.append((name, value))
+  return "; ".join(f"{name}={value}" for name, value in selected)
+
+
+def _request_cookie_headers(jar, url):
+  scheme, _authority, path, _query = url
+  cookie = _cookie_header(jar, scheme, path)
+  return {"Cookie": cookie} if cookie else {}
+
+
+def run_login(public_origin: str, expected_issuer: str, client_id: str,
+              username: str, password: str) -> dict[str, str]:
+  """Run the real RP login/callback using a Keycloak browser-form equivalent."""
+  try:
+    origin = _origin(public_origin)
+    if not isinstance(client_id, str) or not client_id or not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+      raise ReadinessFlowError("invalid flow input")
+    issuer = urlsplit(expected_issuer)
+    issuer_origin = _origin(urlunsplit((issuer.scheme, issuer.netloc, "", "", "")))
+    if (issuer_origin != origin or issuer.query or issuer.fragment
+        or issuer.path != "/keycloak/realms/" + issuer.path.split("/keycloak/realms/", 1)[-1]
+        or not re.fullmatch(r"/keycloak/realms/[A-Za-z0-9._~-]+", issuer.path)):
+      raise ReadinessFlowError("unexpected issuer")
+    rp_base = public_origin.rstrip("/")
+    login = _url(rp_base + "/rp/login", origin, {"/rp/login"})
+    cookie_jar = {}
+    status, headers, body = _request(login)
+    _store_cookies(cookie_jar, headers, origin)
+    if status != 302 or body or len(_headers(headers, "Location")) != 1:
+      raise ReadinessFlowError("unexpected RP login response")
+    rp_cookies = [item for item in cookie_jar if item[0] == "rp_browser"]
+    if rp_cookies != [("rp_browser", "/rp")]:
+      raise ReadinessFlowError("unexpected RP browser state")
+    location = _headers(headers, "Location")[0]
+    auth_url = _url(location, origin, {issuer.path + "/protocol/openid-connect/auth"})
+    auth_query = parse_qsl(auth_url[3], keep_blank_values=True)
+    names = [k for k, _ in auth_query]
+    values = dict(auth_query)
+    if (len(names) != len(set(names)) or values.get("response_type") != "code"
+        or values.get("client_id") != client_id or values.get("redirect_uri") != rp_base + "/rp/callback"
+        or values.get("scope") != "openid" or values.get("code_challenge_method") != "S256"
+        or not values.get("state") or not values.get("nonce") or not values.get("code_challenge")):
+      raise ReadinessFlowError("unexpected authorization request")
+    status, form_headers, form_body = _request(auth_url,
+        headers=_request_cookie_headers(cookie_jar, auth_url))
+    _store_cookies(cookie_jar, form_headers, origin)
+    if status != 200 or len(_headers(form_headers, "Location")):
+      raise ReadinessFlowError("unexpected login form response")
+    parser = _FormParser()
+    parser.feed(form_body.decode("utf-8", "strict"))
+    parser.close()
+    if parser.form is not None or len(parser.forms) != 1:
+      raise ReadinessFlowError("malformed login form")
+    form = parser.forms[0]
+    attrs = form["attrs"]
+    method = attrs.get("method", "get").lower()
+    action = attrs.get("action", "")
+    if method != "post" or not action:
+      raise ReadinessFlowError("malformed login form")
+    form_url = _url(action, origin, {issuer.path + "/login-actions/authenticate"})
+    fields = {}
+    for item in form["fields"]:
+      name = item.get("name")
+      if not name or name in fields:
+        raise ReadinessFlowError("malformed login form")
+      fields[name] = (item.get("type", "text").lower(), item.get("value", ""))
+    usernames = [n for n, (t, _) in fields.items() if n in ("username", "usernameOrEmail") and t != "password"]
+    passwords = [n for n, (t, _) in fields.items() if t == "password"]
+    if len(usernames) != 1 or len(passwords) != 1:
+      raise ReadinessFlowError("malformed login form")
+    form_values = [(n, value) for n, (_t, value) in fields.items() if _t == "hidden"]
+    form_values.extend((n, v) for n, v in ((usernames[0], username), (passwords[0], password)))
+    post_headers = {"Content-Type": "application/x-www-form-urlencoded",
+                    **_request_cookie_headers(cookie_jar, form_url)}
+    status, response_headers, post_body = _request(form_url, method="POST",
+        data=urlencode(form_values).encode("utf-8"), headers=post_headers)
+    _store_cookies(cookie_jar, response_headers, origin)
+    if status not in (302, 303) or post_body or len(_headers(response_headers, "Location")) != 1:
+      raise ReadinessFlowError("login was not accepted")
+    callback = _url(_headers(response_headers, "Location")[0], origin, {"/rp/callback"})
+    callback_query = parse_qsl(callback[3], keep_blank_values=True)
+    callback_names = [k for k, _ in callback_query]
+    callback_values = dict(callback_query)
+    if (len(callback_names) != 2 or set(callback_names) != {"code", "state"}
+        or not callback_values.get("code") or callback_values.get("state") != values["state"]):
+      raise ReadinessFlowError("unexpected RP callback")
+    status, _callback_headers, outcome = _request(callback,
+        headers=_request_cookie_headers(cookie_jar, callback))
+    if status != 200 or outcome != b"authenticated":
+      raise ReadinessFlowError("RP authentication outcome rejected")
+    return {"status": "authenticated"}
+  except ReadinessFlowError:
+    raise
+  except Exception:
+    raise ReadinessFlowError("readiness flow failed") from None
+
+
+__all__ = ["ReadinessFlowError", "run_login"]

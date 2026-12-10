@@ -288,11 +288,11 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertIn("scripts.test_issue74_observed_deployment", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(29, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(30, len(keycloakctl_local_gates.PYTHON_TESTS))
     self.assertEqual(len(keycloakctl_local_gates.PYTHON_TESTS),
                      len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
-    self.assertIn("Canonical 29-module selection", migration_map)
+    self.assertIn("Canonical 30-module selection", migration_map)
     self.assertIn("This map records the bounded offline/local/CI implementation, including the guarded production deploy/configure/teardown paths and their fake-tool coverage", migration_map)
     self.assertNotIn("offline deploy preparation", migration_map)
     self.assertIn("Deploy writes and reads back a run-intent-bound local plan, then dispatches through the production Tailscale SSH/rootless Podman adapter", migration_map)
@@ -306,7 +306,7 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertIn("The CLI neither requires nor checks an external approval or revocation/supersession status;", migration_map)
     self.assertIn("with any remote probe requiring `--allow-live` on that invocation", migration_map)
     self.assertNotIn("Revocation/supersession remains an out-of-band check", migration_map)
-    self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | None; no readiness run or remote action has been performed. | Open |", migration_map)
+    self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | Offline production dispatch now exercises discovery plus synthetic RP login and writes a readiness-only inconclusive record; no live readiness operation or public denial observation was performed. | Open |", migration_map)
     self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)
 
 
