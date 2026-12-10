@@ -108,6 +108,47 @@ try:
               (bootstrap_token is not None or verifier_token is not None))):
         break
       time.sleep(1)
+  if action == "readiness-login":
+    if set(config) != {"action", "public_origin", "issuer", "client_id"}:
+      fail()
+    public_origin, issuer, client_id = (config.get("public_origin"),
+        config.get("issuer"), config.get("client_id"))
+    if any(type(value) is not str or not value for value in
+           (public_origin, issuer, client_id)):
+      fail()
+    # Synthetic credentials exist only in this helper process and the disposable
+    # realm. Never print, serialize, or persist them outside the password hash.
+    import secrets
+    username = "issue74-" + secrets.token_hex(16)
+    password = secrets.token_urlsafe(48)
+    bootstrap_token = token(bootstrap_client, bootstrap_secret)
+    realm_name = "r-" + RUN
+    realm = exact_get("/admin/realms/" + urllib.parse.quote(realm_name, safe="/"),
+        bootstrap_token)
+    if (type(realm) is not dict or realm.get("realm") != realm_name
+        or (realm.get("attributes") or {}).get("io.decent.lifecycle.run-id") != RUN):
+      fail()
+    _status, _value, location = req("/admin/realms/" +
+        urllib.parse.quote(realm_name, safe="/") + "/users",
+        method="POST", token=bootstrap_token,
+        body={"username":username,"enabled":True,"emailVerified":True},
+        expected=(201,))
+    if type(location) is not str or not location.rsplit("/", 1)[-1]:
+      fail()
+    user_id = location.rsplit("/", 1)[-1]
+    try:
+      req("/admin/realms/" + urllib.parse.quote(realm_name, safe="/") +
+          "/users/" + urllib.parse.quote(user_id, safe="") + "/reset-password",
+          method="PUT", token=bootstrap_token,
+          body={"type":"password","value":password,"temporary":False},
+          expected=(204,))
+      from issue74_readiness import run_login
+      if run_login(public_origin, issuer, client_id, username, password) != {"status":"authenticated"}:
+        fail()
+    except Exception:
+      fail()
+    print('{"status":"authenticated"}')
+    raise SystemExit(0)
   if action == "inspect":
     if set(config) != {"action", "client_id"} or config["client_id"] != bootstrap_client:
       fail()

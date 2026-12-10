@@ -4,14 +4,13 @@
 
 **This candidate is a review checkpoint for Issue #74, not completion of
 that issue.** It adds the local setup/build/test path and production deploy,
-configure, and journal-based teardown commands. Synthetic login-user creation
-and the standard Code + PKCE readiness flow remain incomplete. Still remaining:
-full target/proxy/network/App Links preflight evidence; live target identity,
-deployment, configure, teardown, and exact remote-absence readbacks; and
-readiness/qualification execution with their required evidence. Fake-adapter
-coverage and local acceptance do not qualify those gates. Issue #74 must remain
-open until its acceptance criteria are verified and the issue is explicitly
-closed.
+configure, teardown, and synthetic-readiness-login paths. Offline tests cover
+the one-shot in-memory credential helper, public Code + PKCE RP journey, and
+sanitized readiness-only record. Live target/proxy/network/App Links preflight
+evidence, live readiness/denial observations, qualification execution, and
+required owner-held artifacts remain outstanding. Fake-adapter/local tests do
+not qualify those gates. Issue #74 must remain open until its acceptance
+criteria are verified and the issue is explicitly closed.
 
 Run `./keycloakctl --help` with Python 3.11.13. For the local Java test phase, make
 Java 21 and Maven available on `PATH`. The launcher finds its repository from
@@ -139,9 +138,12 @@ is an SSH alias (default `ben-x260`), not the expected node identity. The
 `.invalid` examples are intentionally non-runnable, even with an explicit port.
 The acknowledgement is not evidence or proof. The baseline separately requires
 opaque route/ACL evidence references and a forwarded-header contract hash. The
-CLI binds the selected origin to the sealed run configuration; standalone
-`verify readiness` checks one public discovery response and does not verify the
-attestation or the route's full behavior.
+The CLI binds the selected origin to the sealed run configuration; standalone
+`verify readiness` additionally checks exact public discovery and runs a
+synthetic username/password Code + PKCE login through the RP fixture. Public
+admin and management denial remain `inconclusive`: the accepted route/status
+policy has not been adopted, so the command does not guess. It does not verify
+the route's full behavior or App Links response.
 
 The operator supplies DNS/TLS for the public HTTPS origin and preconfigures a
 proxy that routes privately over the tailnet to `ben-x260` by default. The fixed
@@ -171,9 +173,13 @@ The pinned [Keycloak 26.8.0 reverse-proxy guide](https://github.com/keycloak/key
 documents prefixing the frontend paths and matching the public context with
 `http-relative-path` or equivalent hostname/proxy context configuration. Its
 RFC 8414 note about mapping an unprefixed metadata path is not a blanket
-`/.well-known/` route for this topology. `verify readiness` now checks only the
-configured public Keycloak discovery URL and exact issuer; it does not configure
-or inspect proxy allowlists, Serve, tunnels, or routing internals. Keep
+`/.well-known/` route for this topology. `verify readiness` checks the
+configured public Keycloak discovery issuer, creates a run-scoped synthetic
+username/password through the existing bootstrap-admin mount, and performs the
+public RP Code + PKCE callback/token/JWKS session flow. It does not configure or
+inspect proxy allowlists, Serve, tunnels, or routing internals. Public admin and
+management denial are recorded as inconclusive until an owner-approved
+route/status policy exists; they are not treated as passed. Keep
 `/keycloak/admin/`, `/keycloak/realms/master/`, admin UI/API, and management
 listeners (including health/metrics) private; do not expose a catch-all
 `/keycloak` backend or broaden routes to get a check to pass.
@@ -190,18 +196,24 @@ It binds the observed node ID, DNS name, and IP to the checked target and
 requires rootless Podman. Preflight success is partial and does not advance
 phase state; preflight adapter checks were exercised with fakes only.
 
-The separate `verify readiness` command checks the operator-provided
+The separate `verify readiness` command verifies the operator-provided
 `public_origin` at `/keycloak/realms/master/.well-known/openid-configuration`,
-requires HTTP 200 and an exact issuer, refuses redirects, and makes no
-Tailscale/proxy/Serve changes. Its public dispatch has fake-adapter success,
-issuer-mismatch, and missing-live-authorization coverage; no actual public
-endpoint was contacted. It does not advance phase state. The fixed-port listener
-check is fake-tested only: it rejects current target-IP/wildcard listeners on
-18080/18081, but does not reserve ports or establish live target state.
+then runs the run-scoped synthetic Code + PKCE login through the public RP
+callback using the existing bootstrap-admin secret mount. The real RP fixture
+validates the callback, token, and JWKS before reporting an authenticated
+session; plaintext credentials are generated and kept only in the one-shot
+helper's memory. Offline tests cover the helper and public CLI dispatch with
+faked external Keycloak/transport boundaries. No actual public endpoint was
+contacted and no live readiness was established. The sanitized readiness record
+is explicitly non-qualifying; public admin/management denial are inconclusive
+because their accepted paths/statuses are not adopted. The command does not
+advance phase state. The fixed-port listener check is fake-tested only: it
+rejects current target-IP/wildcard listeners on 18080/18081, but does not
+reserve ports or establish live target state.
 Criterion 6 still lacks observation of the operator-configured proxy and
 ACLs/forwarded headers, proxy-side Tailscale identity, public DNS/TLS and
-effective routing, public admin/management denial, and the actual App Links
-response. No live readiness or #66 case is evidenced.
+effective routing, policy-approved admin/management denial, and the actual App
+Links response. No live #66 case is evidenced.
 
 ## Current local-only `full` behavior
 
@@ -209,9 +221,11 @@ For `dev`, `ci`, `readiness`, and `qualification`, `full` validates the
 run-plan, performs local preflight, build, and test, seals the local run-intent,
 and stops before `publish` or any other remote operation. The readiness and
 qualification profile names select input scope only; `full` does not execute
-readiness or qualification work. A separate `verify readiness` invocation can
-perform only the run-intent-bound public discovery assertion described above;
-qualification verification remains unavailable. The sealed intent constrains
+readiness or qualification work. A separate `verify readiness` invocation
+performs the run-intent-bound discovery check and synthetic RP login described
+above; it writes only a sanitized readiness-only record and returns
+inconclusive until public admin/management denial policy is adopted.
+Qualification verification remains unavailable. The sealed intent constrains
 operation scope; the per-invocation `--allow-live` flag separately authorizes
 initiation and is not persisted. The new run-plan and intent schemas declare
 canonical UTC date-time syntax and `date-time` format, but Draft 2020-12 treats format as annotation by default; use
@@ -250,8 +264,11 @@ The Admin REST configure/teardown helper and target adapter have fake-only
 coverage; no real target Podman command or remote readback was run. The adapter
 uses Podman's documented `secret exists` status and default `secret inspect`
 JSON array with `Spec.Name`/`Spec.Labels`, failing closed for unavailable or
-malformed results. Synthetic login-user creation and readiness remain
-incomplete.
+malformed results. Readiness now generates a synthetic login user/password
+inside the one-shot helper, uses the existing bootstrap-admin secret mount to
+set the password, and drives the real RP Code + PKCE callback/token/JWKS flow.
+This is offline-tested candidate wiring only; live readiness and denial checks
+remain unproven.
 
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
@@ -312,7 +329,7 @@ preflight/build/test, seals the local intent, and stops; it does not invoke the
 standalone remote read-only preflight probe. The standalone `preflight`
 command for readiness/qualification may perform those probes only with its own
 per-invocation `--allow-live`. `full` has no live phase.
-`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. These checks have synthetic-adapter coverage only; no actual target identity, transfer, readback, or live qualification has been performed. Unresolved attempts block replay. `deploy` now reads its schema-v5 run-intent-bound target/image IDs, writes and reads back the local plan, then invokes the bounded Tailscale SSH/rootless Podman adapter. It verifies the target identity, checks pinned images are already present (never pulls), creates only run-owned resources on the target's sealed IP and fixed ports, reads container/network state back before start, and writes a local compare-and-swap attempt journal. Production CLI/helper tests use fake Tailscale/Podman tools only; no live target identity or deployment has been exercised. Production configure stages bound realm/client artifacts and creates a temporary master-realm verifier service account with only `view-clients`/`view-users`, then reads the exact role mapping back before the realm write; it does not yet create a synthetic login user/password. Journal-based teardown is fake-adapter tested for exact ownership/removal readback, but no live configure, readiness, or teardown has been run. Integration testing and qualification verification remain unavailable. No remote operation has been executed outside hermetic tests.
+`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. These checks have synthetic-adapter coverage only; no actual target identity, transfer, readback, or live qualification has been performed. Unresolved attempts block replay. `deploy` now reads its schema-v5 run-intent-bound target/image IDs, writes and reads back the local plan, then invokes the bounded Tailscale SSH/rootless Podman adapter. It verifies the target identity, checks pinned images are already present (never pulls), creates only run-owned resources on the target's sealed IP and fixed ports, reads container/network state back before start, and writes a local compare-and-swap attempt journal. Production CLI/helper tests use fake Tailscale/Podman tools only; no live target identity or deployment has been exercised. Production configure stages bound realm/client artifacts and creates a temporary master-realm verifier service account with only `view-clients`/`view-users`, then reads the exact role mapping back before the realm write. The separate `verify readiness` operation uses that existing bootstrap-admin secret mount for one-shot in-memory synthetic credentials and exercises the RP callback/token/JWKS flow; the fake-backed production dispatch writes readiness-only inconclusive evidence because admin/management denial policy is unspecified. Journal-based teardown is fake-adapter tested for exact ownership/removal readback, but no live configure, readiness, or teardown has been run. Integration testing and qualification verification remain unavailable. No remote operation has been executed outside hermetic tests.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,

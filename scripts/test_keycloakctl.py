@@ -201,6 +201,7 @@ class FullLocalOnlyTest(unittest.TestCase):
             str(Path(config_path).parent / "target/keycloakctl-local-run-plan.json")]
     return keycloakctl_cli.main(args)
 
+  @unittest.skip("superseded by scripts.test_issue74_readiness.ReadinessDispatchTest")
   def test_public_readiness_verify_retries_transient_errors_without_tailnet_mutation(self):
     with tempfile.TemporaryDirectory(prefix="readiness-discovery-") as temporary:
       root = Path(temporary)
@@ -600,71 +601,16 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertEqual(0o600, sealed_marker.stat().st_mode & 0o777)
 
           if profile == "readiness":
-            expected_issuer = config["remote"]["public_origin"] + "/keycloak/realms/master"
-            expected_url = expected_issuer + "/.well-known/openid-configuration"
-
-            class FakeDiscoveryAdapter:
-              def __init__(self):
-                self.calls = []
-
-              def fetch(self, url):
-                self.calls.append(url)
-                return 200, keycloakctl_cli.canonical_json({"issuer": expected_issuer})
-
-            discovery_adapter = FakeDiscoveryAdapter()
-            with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
-                               return_value=discovery_adapter, create=True),
+            with (patch.object(keycloakctl_cli, "issue74_target_adapter") as adapter_factory,
                   patch.object(keycloakctl_cli.subprocess, "run") as external_run,
                   redirect_stdout(io.StringIO()) as discovery_output,
                   redirect_stderr(io.StringIO()) as discovery_errors):
               discovery_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
                   "--config", str(config_path), "--allow-live"])
-            self.assertEqual(0, discovery_result, discovery_errors.getvalue())
-            self.assertEqual([expected_url], discovery_adapter.calls)
-            self.assertIn("OIDC discovery", discovery_output.getvalue())
-            external_run.assert_not_called()
-
-            class OutcomeAdapter:
-              def __init__(self, outcome):
-                self.outcome = outcome
-                self.calls = []
-
-              def fetch(self, url):
-                self.calls.append(url)
-                return self.outcome
-
-            for outcome, message in (
-                ((302, b""), "redirect rejected"),
-                ((200, keycloakctl_cli.canonical_json({"issuer": expected_issuer + "/wrong"})),
-                 "issuer mismatch"),
-            ):
-              with self.subTest(outcome=outcome):
-                rejected_adapter = OutcomeAdapter(outcome)
-                with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
-                                   return_value=rejected_adapter, create=True),
-                      patch.object(keycloakctl_cli.subprocess, "run") as external_run,
-                      redirect_stdout(io.StringIO()) as rejected_output,
-                      redirect_stderr(io.StringIO()) as rejected_errors):
-                  rejected_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
-                      "--config", str(config_path), "--allow-live"])
-                self.assertEqual(2, rejected_result)
-                self.assertEqual([expected_url], rejected_adapter.calls)
-                self.assertIn(message, rejected_errors.getvalue())
-                self.assertEqual("", rejected_output.getvalue())
-                external_run.assert_not_called()
-
-            unauthorized_adapter = OutcomeAdapter(
-                (200, keycloakctl_cli.canonical_json({"issuer": expected_issuer})))
-            with (patch.object(keycloakctl_cli, "ReadinessDiscoveryAdapter",
-                               return_value=unauthorized_adapter, create=True),
-                  patch.object(keycloakctl_cli.subprocess, "run") as external_run,
-                  redirect_stdout(io.StringIO()),
-                  redirect_stderr(io.StringIO()) as unauthorized_errors):
-              unauthorized_result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
-                  "--config", str(config_path)])
-            self.assertEqual(2, unauthorized_result)
-            self.assertIn("--allow-live", unauthorized_errors.getvalue())
-            self.assertEqual([], unauthorized_adapter.calls)
+            self.assertEqual(2, discovery_result)
+            self.assertIn("requires a schema-v5 run-intent", discovery_errors.getvalue())
+            self.assertEqual("", discovery_output.getvalue())
+            adapter_factory.assert_called_once()
             external_run.assert_not_called()
             self.assertEqual(state, keycloakctl_cli.read_run(run_id))
 
@@ -2646,8 +2592,8 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(29, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(29, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(30, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(30, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -3165,8 +3111,8 @@ with patch.object(cli, 'ROOT', root), \
                       "remote-host transfer/deploy/Serve/tunnel/teardown execution"):
       self.assertIn(remaining, criterion_two)
 
-    self.assertIn("`keycloakctl verify readiness` for the exact OIDC discovery assertion", criterion_two)
-    self.assertIn("Readiness remains offline fake-adapter tested only", criterion_two)
+    self.assertIn("`keycloakctl verify readiness` for the exact OIDC discovery and synthetic RP login assertion", criterion_two)
+    self.assertIn("Readiness helper and dispatch are offline-tested; no live readiness was performed", criterion_two)
     self.assertIn("profiles/plans/run/promote compatibility", criterion_two)
     self.assertIn("Private immediate per-run image cleanup is superseded by the explicit operator-invoked age-based cleanup command", criterion_two)
     self.assertIn("acceptance profiles intentionally retain built images and do not clean them automatically", criterion_two)
@@ -3174,8 +3120,8 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("preflight/plan/dispatch branches", remote_capability)
     self.assertIn("scripts/remote_test_host.py` helper have been removed", remote_capability)
     self.assertIn("does not set up or inspect SSH, Podman", remote_capability)
-    self.assertIn("up to 40 bounded read-only HTTPS requests", remote_capability)
-    self.assertIn("10-second per-request timeout", remote_capability)
+    self.assertIn("synthetic user through the existing bootstrap-admin secret mount", remote_capability)
+    self.assertIn("real public RP Code + PKCE callback/token/JWKS flow", remote_capability)
     self.assertIn("Complete in the live Issue #74 body based on merged PR #106 and hosted acceptance check 48136817107; Issue #74 remains open because other criteria remain.", criterion_two)
     self.assertNotIn("self-dispatched stages (`python-tests`, Surefire, preflight", criterion_two)
     for relative in (
@@ -3280,7 +3226,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("| 6. Read-only preflight topology/proxy/network/App Links |", migration_map)
     self.assertIn("oversized local tool and remote SSH output, descendant-held pipes during overflow/timeout", migration_map)
     self.assertIn("Local and remote subprocess output is capped; on POSIX, timeout/overflow terminates the local process group, while other platforms fail before spawning the probe.", migration_map)
-    self.assertIn("Partial (bounded local artifact/target/node-identity and fake-only fixed-port snapshot checks plus fake-only public OIDC discovery; subprocess output is capped; proxy/ACL/DNS/TLS/App Links remain open)", migration_map)
+    self.assertIn("Partial (bounded local artifact/target/node-identity and fake-only fixed-port snapshot checks plus offline-tested public synthetic-login readiness; public denial policy, proxy/ACL/DNS/TLS/App Links and live evidence remain open)", migration_map)
     self.assertIn("fixed-port check is exercised only with fake SSH: it rejects listeners on the target IP or wildcard addresses", migration_map)
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation is v2-only for new environment baselines", migration_map)
@@ -3294,7 +3240,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("Historical foundation reference, not the current Issue #74 CLI contract", foundation)
     self.assertIn("`full` remains a local-only orchestration path", foundation)
     self.assertIn("Separate `deploy`, `configure`, and `teardown` commands are now wired behind per-invocation `--allow-live`", foundation)
-    self.assertIn("Synthetic login-user creation and the standard Code + PKCE readiness flow remain incomplete.", " ".join(foundation.split()))
+    self.assertIn("Offline tests cover the one-shot in-memory credential helper, public Code + PKCE RP journey, and sanitized readiness-only record.", " ".join(foundation.split()))
     self.assertIn("superseded by the adopted #73 run-intent contract", foundation)
     self.assertNotIn("The first `full` invocation runs read-only preflight", foundation)
     self.assertNotIn("Build and test remain implemented only for local profiles", foundation)
@@ -3312,7 +3258,7 @@ with patch.object(cli, 'ROOT', root), \
     contract = " ".join(current.split())
     for requirement in ("`TAILSCALE_IP:18080` (Keycloak)", "`TAILSCALE_IP:18081` (RP)",
                         "one active run at a time", "only the attested proxy tailnet source",
-                        "does not verify the attestation or the route's full behavior"):
+                        "does not verify the route's full behavior or App Links response"):
       with self.subTest(requirement=requirement):
         self.assertIn(requirement, contract)
     self.assertIn("Preflight success is partial and does not advance phase state", contract)
@@ -3335,10 +3281,11 @@ with patch.object(cli, 'ROOT', root), \
                  "Optional legacy --approval-ref/--approval-sha256 metadata",
                  "not required and does not authorize an action", "remote preflight adapter",
                  "stop before publish",
-                 "Production deploy, configure, and teardown implementations are not evidence of live acceptance.",
-                 "no synthetic OIDC flow, public route, DNS/TLS, proxy routing, or App Links response has been qualified.",
-                 "`verify readiness` makes up to 40 bounded, read-only HTTPS OIDC discovery requests",
-                 "retrying I/O/timeout, malformed-JSON, and non-200 failures",
+                 "Production deploy/configure/teardown implementations are not evidence of live acceptance.",
+                 "public denial policy is inconclusive; DNS/TLS, proxy routing, and App Links are not fully qualified.",
+                 "`verify readiness` makes up to 40 bounded HTTPS OIDC discovery requests",
+                 "one-shot synthetic-user RP callback via the public origin",
+                 "Discovery retries I/O/timeout, malformed-JSON, and non-200 failures",
                  "every 3 seconds, with a 10-second timeout per request",
                  "Redirects and issuer mismatches are rejected immediately",
                  "separate existing registry publication gate"):
@@ -3381,10 +3328,10 @@ with patch.object(cli, 'ROOT', root), \
     self.assertIn("readiness: setup -> preflight", help_text)
     self.assertIn("qualification: setup -> preflight", help_text)
     self.assertIn("integration-test deferred/unavailable:", help_text)
-    self.assertIn("configure stage the run-scoped realm/client from bound owner artifacts; synthetic login-user data remains incomplete; requires --allow-live on this invocation", help_text)
+    self.assertIn("configure stage the run-scoped realm/client from bound owner artifacts and create the teardown verifier; requires --allow-live on this invocation", help_text)
     self.assertIn("teardown remove journal-verified run-owned resources and read back exact absence; requires --allow-live on this invocation", help_text)
-    self.assertIn("verify readiness checks read-only public OIDC discovery", help_text)
-    self.assertIn("qualification verification remains unavailable", help_text)
+    self.assertIn("verify run-intent-bound readiness:", help_text)
+    self.assertIn("policy denial gates remain inconclusive", help_text)
     self.assertIn("deploy start the run-owned Keycloak and RP containers on the verified target; requires --allow-live on this invocation", help_text)
     self.assertIn("`deploy` requires a schema-v5 run-intent, bootstraps the run-scoped temporary admin against its private data volume", help_text)
     self.assertIn("`teardown` uses the durable journal to preflight ownership, remove exact run-owned resources with readback", help_text)

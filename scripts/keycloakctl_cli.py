@@ -93,9 +93,9 @@ PHASE_HELP = {
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
   "publish": "candidate-only: transfers the two pinned same-run image IDs and records exact target-manifest readback; live qualification remains open",
   "deploy": "start the run-owned Keycloak and RP containers on the verified target; requires --allow-live on this invocation",
-  "configure": "stage the run-scoped realm/client from bound owner artifacts; synthetic login-user data remains incomplete; requires --allow-live on this invocation",
+  "configure": "stage the run-scoped realm/client from bound owner artifacts and create the teardown verifier; requires --allow-live on this invocation",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
-  "verify": "readiness checks read-only public OIDC discovery against the sealed public origin; qualification verification remains unavailable",
+  "verify": "run-intent-bound readiness: read public OIDC discovery, then create a one-shot synthetic user in the run-owned realm and drive the real RP callback; policy denial gates remain inconclusive",
   "teardown": "remove journal-verified run-owned resources and read back exact absence; requires --allow-live on this invocation",
   "promote": "separately authorized registry promotion of a retained immutable image",
   "wallet-login-intent": "seal a write-once local intent for the distinct 13-gate wallet-login qualification profile",
@@ -735,7 +735,7 @@ TARGET_ADAPTER_FACTORY = None
 def issue74_target_adapter(args, operation: str, state: dict | None = None,
                            config: dict | None = None):
   """Build the target adapter from the same sealed run-intent as its plan."""
-  if operation not in ("deploy", "configure", "teardown"):
+  if operation not in ("deploy", "configure", "verify-readiness", "teardown"):
     raise Rejected("target operation is not supported")
   if not getattr(args, "allow_live", False):
     raise Rejected(f"{operation} requires --allow-live on this invocation")
@@ -1380,6 +1380,75 @@ def verify_readiness_discovery(public_origin: str, adapter=None) -> None:
     if attempt + 1 < READINESS_DISCOVERY_ATTEMPTS:
       time.sleep(READINESS_DISCOVERY_INTERVAL_SECONDS)
   raise Rejected(last_error)
+
+
+def perform_readiness_verification(args, state: dict, config: dict, adapter) -> dict:
+  """Exercise the owned RP route, but keep unadopted denial policies inconclusive."""
+  from scripts import issue74_deployment_record
+  from scripts import issue74_deploy_plan
+  from scripts import issue74_target_lifecycle
+  intent, _target, _digest = publish_target_and_intent(
+      state, config, operation="verify-readiness")
+  if intent.get("schema_version") != 5:
+    raise Rejected("verify readiness requires a schema-v5 run-intent")
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      intent_raw = read_regular("run-intent.json", dir_fd=directory,
+                                expected_mode=0o600)
+      try:
+        read_regular("readiness-record.json", dir_fd=directory,
+                     expected_mode=0o600)
+      except FileNotFoundError:
+        pass
+      else:
+        raise Rejected("readiness record already exists for this run")
+    record = adapter.read_ownership_record(state["run_id"])
+    if record is None:
+      raise ValueError
+    issue74_deployment_record.validate_record(record, state["run_id"], intent_raw)
+    network = adapter.read_resource_by_locator(
+        "network", f"issue74-{state['run_id']}")
+    if type(network) is not dict or type(network.get("id")) is not str:
+      raise ValueError
+    config_raw = getattr(args, "config_raw", None) or canonical_json(config)
+    plan = issue74_deploy_plan.read_plan(
+        state["run_id"], intent_raw, config_raw, root=ROOT)
+    deployed = issue74_target_lifecycle.deployed_from_journal(
+        intent, plan, state["run_id"], intent_raw, adapter)
+    remote = config.get("remote")
+    if type(remote) is not dict:
+      raise ValueError
+    origin = remote.get("public_origin")
+    verify_readiness_discovery(origin)
+    result = adapter.run_readiness_login(public_origin=origin,
+        issuer=origin + "/keycloak/realms/r-" + state["run_id"],
+        client_id="c-" + state["run_id"])
+    if result != {"status": "authenticated"}:
+      raise ValueError
+    readiness_record = {
+        "document_type": "keycloakctl-readiness-only",
+        "schema_version": 1, "run_id": state["run_id"],
+        "intent_sha256": sha256(intent_raw).hexdigest(),
+        "deployment_record_sha256": sha256(canonical_json(record)).hexdigest(),
+        "qualification_eligible": False, "login_flow": "pass",
+        "public_admin_denial": "inconclusive",
+        "public_management_denial": "inconclusive", "overall": "inconclusive"}
+    raw = canonical_json(readiness_record)
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      try:
+        write_exclusive(directory, "readiness-record.json", raw)
+      except FileExistsError:
+        if read_regular("readiness-record.json", dir_fd=directory,
+                        expected_mode=0o600) != raw:
+          raise ValueError
+      if read_regular("readiness-record.json", dir_fd=directory,
+                      expected_mode=0o600) != raw:
+        raise ValueError
+    return readiness_record
+  except Rejected:
+    raise
+  except Exception:
+    raise Rejected("readiness remains inconclusive; deployment readback or flow failed") from None
 
 
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
@@ -2629,11 +2698,14 @@ those remote probes.
 
 Run-intent-bound remote operations are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
-`verify readiness` makes up to 40 bounded, read-only HTTPS OIDC discovery requests to
-`remote.public_origin`, retrying I/O/timeout, malformed-JSON, and non-200 failures
-every 3 seconds, with a 10-second timeout per request. Redirects and issuer
-mismatches are rejected immediately. It does not change Tailscale Serve, proxy,
-or tunnel configuration and does not advance phase state. Schema v4 uses distinct
+`verify readiness` makes up to 40 bounded HTTPS OIDC discovery requests to
+`remote.public_origin`, then drives a one-shot synthetic-user RP callback via the
+public origin. Its sanitized record marks public denial policy inconclusive, so
+no full readiness pass is claimed. Discovery retries I/O/timeout, malformed-JSON,
+and non-200 failures every 3 seconds, with a 10-second timeout per request.
+Redirects and issuer mismatches are rejected immediately. It does not change
+Tailscale Serve, proxy, or tunnel configuration and does not advance phase state.
+Schema v4 uses distinct
 normal-operation and cleanup-only teardown scopes, v3 binds no `window`, and
 v1/v2 remain historical formats. `--allow-live` on the current invocation is
 sufficient authorization to initiate its one run-intent-bound operation. This
@@ -2648,13 +2720,11 @@ This is candidate-only implementation evidence, not a live transfer or
 criterion acceptance. `deploy` requires a schema-v5 run-intent, bootstraps the
 run-scoped temporary admin against its private data volume, starts only the
 run-owned Keycloak and RP service containers on the sealed target IP/ports, and
-records the attempt journal. `configure` stages the bound run-scoped realm/client artifacts but does not yet
-create a synthetic login user/password. Its Admin REST helper creates a separate
-run-scoped master-realm verifier service account with only `view-clients` and
-`view-users`; the helper reads the exact role mapping back before creating the
-realm. The verifier exists solely for exact bootstrap-admin deletion readback;
-it is journaled and removed by teardown. This verifier is not the RP test user, and
-the readiness OIDC login flow remains incomplete. `teardown` uses the durable
+records the attempt journal. `verify readiness` reads back the run-intent, attempt journal, and ownership record,
+then creates a strong synthetic user with a one-shot helper and exercises the real
+RP callback. Plaintext credentials remain in helper memory; public route and
+management denial policies stay inconclusive until exact statuses are adopted.
+`teardown` uses the durable
 journal to preflight ownership, remove exact run-owned resources with readback,
 then remove the bootstrap secret/private files only after verifying the exact
 temporary admin is gone. These lifecycle paths have fake-adapter coverage only;
@@ -2668,11 +2738,11 @@ unrelated to remote Keycloak actions.
 The offline and CI acceptance profiles run the same provider and RP fixture
 image builds/smokes, retain local images, and record cleanup as not run.
 Issue #74 remains incomplete. Each remote action is authorized only when its
-invocation supplies `--allow-live`. `verify readiness` currently checks only
-read-only public-origin OIDC discovery; no synthetic OIDC flow, public route,
-DNS/TLS, proxy routing, or App Links response has been qualified. Qualification
-case execution and its evidence/receipt remain unavailable. Production deploy,
-configure, and teardown implementations are not evidence of live acceptance.
+invocation supplies `--allow-live`. `verify readiness` now has an offline-tested synthetic OIDC callback path, but its
+public denial policy is inconclusive; DNS/TLS, proxy routing, and App Links are
+not fully qualified. Qualification case execution and its evidence/receipt remain
+unavailable. Production deploy/configure/teardown implementations are not evidence
+of live acceptance.
 """
   parser = Parser(prog="keycloakctl", description=__doc__, allow_abbrev=False, epilog=help_text,
                   formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -4046,7 +4116,14 @@ def main(argv: list[str] | None = None) -> int:
         adapter = issue74_target_adapter(args, phase, state, config or {})
         deployed = dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
         print(f"deploy operation completed; journal state: {deployed['journal']['state']}")
-      elif phase in ("configure", "teardown"):
+      elif phase == "verify readiness":
+        if config is None:
+          raise Rejected("verify readiness requires --config")
+        adapter = issue74_target_adapter(args, "verify-readiness", state, config)
+        result = perform_readiness_verification(args, state, config, adapter)
+        print("readiness record: inconclusive (public denial policies are not adopted)")
+        raise Rejected("readiness incomplete; sanitized record is inconclusive")
+      elif phase == "configure" or phase == "teardown":
         adapter = issue74_target_adapter(args, phase, state, config or {})
         dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
       else:
