@@ -234,6 +234,8 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
 
     schema = parse_json(read_bounded_regular(
         ROOT / "config/keycloakctl/issue74-artifact.schema.json", 65536))
+    canonical_projection_raw = read_bounded_regular(
+        ROOT / "config/keycloakctl/issue66-case-projection.json", 65536)
     config_validation_schema = parse_json(read_bounded_regular(
         ROOT / "config/keycloakctl/config.schema.json", 65536))
     jsonschema.Draft202012Validator.check_schema(schema)
@@ -255,7 +257,8 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
     canonical_projection = json.dumps(
         projection, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         allow_nan=False).encode("utf-8")
-    if (projection_raw != canonical_projection
+    if (projection_raw != canonical_projection_raw
+        or projection_raw != canonical_projection
         or sha256(config_raw).hexdigest() != baseline["runtime_config"]["sha256"]
         or sha256(projection_raw).hexdigest() != baseline["case_inventory"]["sha256"]
         or baseline["case_inventory"]["case_ids"] != case_ids
