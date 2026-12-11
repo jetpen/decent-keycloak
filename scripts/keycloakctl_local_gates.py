@@ -47,6 +47,8 @@ PYTHON_TESTS = (
   "scripts.test_issue6_single_node_profile",
   "scripts.test_image_lifecycle",
   "scripts.test_issue61_native_roles",
+  "scripts.test_keycloakctl_qualification_policy",
+  "scripts.test_keycloakctl_wallet80_artifact",
 )
 
 
@@ -120,7 +122,6 @@ def run_python_tests(*, root: Path = ROOT) -> int:
     oidc_wheelhouse = run_dir / "oidc-wheelhouse"
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PIP_CACHE_DIR"] = str(run_dir / "pip-cache")
     commands = (
       [sys.executable, "container/build_resolver_runtime.py", "--materialize-sources",
        "--sources-directory", str(sources)],
@@ -128,7 +129,7 @@ def run_python_tests(*, root: Path = ROOT) -> int:
        "--binary-dependencies-directory", str(dependencies)],
       [sys.executable, "container/verify_resolver_runtime_inputs.py", "--sources", str(sources),
        "--dependencies", str(dependencies)],
-      [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", "--no-cache-dir",
+      [sys.executable, "-m", "pip", "download", "--disable-pip-version-check",
        "--require-hashes", "--only-binary=:all:", "--index-url", "https://pypi.org/simple",
        "--dest", str(oidc_wheelhouse), "-r", "requirements/issue8-oidc.lock"],
     )

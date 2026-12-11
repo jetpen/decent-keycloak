@@ -4213,7 +4213,13 @@ def main(argv: list[str] | None = None) -> int:
       if (state["profile"] in LIVE_PROFILES
           and phase in LIVE_PHASES - {"publish", "deploy", "teardown", "preflight"}):
         operation = phase.replace(" ", "-")
-        publish_target_and_intent(state, config or {}, operation=operation)
+        intent, _target, _digest = publish_target_and_intent(state, config or {}, operation=operation)
+        if phase == "integration-test":
+          if state["profile"] != "qualification":
+            raise Rejected("integration-test requires a qualification run")
+          if intent.get("schema_version") != 5:
+            raise Rejected("integration-test requires a schema-v5 run-intent")
+          raise Unavailable("integration-test unavailable: qualification executor is not implemented")
       if phase == "deploy" and (config is None or getattr(args, "config_raw", None) is None):
         raise Rejected("deploy requires --config")
       if initial_state is not None and state["profile"] != initial_state["profile"]:

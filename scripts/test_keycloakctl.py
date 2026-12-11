@@ -2594,8 +2594,10 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertNotIn("scripts.test_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertNotIn("scripts.test_remote_test_host", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue66_case_projection", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(31, len(keycloakctl_local_gates.PYTHON_TESTS))
-    self.assertEqual(31, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertEqual(33, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(33, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+    self.assertIn("scripts.test_keycloakctl_qualification_policy", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_keycloakctl_wallet80_artifact", keycloakctl_local_gates.PYTHON_TESTS)
     with patch.object(keycloakctl_local_gates, "run_python_tests", return_value=0) as runner:
       result = keycloakctl_cli.run_acceptance_command("python-tests")
     self.assertEqual(0, result)
@@ -2743,6 +2745,24 @@ class KeycloakctlTest(unittest.TestCase):
     self.assertEqual(2, result)
     self.assertRegex(output.getvalue(),
                      r"acceptance stage failed \(python-tests\); receipt: .+\.json\n$")
+
+  def test_python_stage_uses_persistent_pip_cache(self):
+    observed = []
+    def successful_command(command, *, env=None, cwd=keycloakctl_local_gates.ROOT):
+      observed.append((command, env))
+      return 0
+
+    with tempfile.TemporaryDirectory(prefix="pip-cache-test-") as temporary, \
+         patch.object(keycloakctl_local_gates, "run", side_effect=successful_command), \
+         patch.object(keycloakctl_local_gates, "extract_verified_wheelhouse", return_value=0), \
+         patch.object(keycloakctl_local_gates.subprocess, "run",
+                      return_value=subprocess.CompletedProcess([], 0, "Ran 1 test in 0.001s\n", "")):
+      self.assertEqual(0, keycloakctl_local_gates.run_python_tests(root=Path(temporary)))
+
+    download_command, download_env = next(
+        (command, env) for command, env in observed if "download" in command)
+    self.assertNotIn("--no-cache-dir", download_command)
+    self.assertEqual(os.environ.get("PIP_CACHE_DIR"), download_env.get("PIP_CACHE_DIR"))
 
   def test_python_stage_rejects_successful_zero_test_summary(self):
     successful_setup = patch.object(keycloakctl_local_gates, "run", return_value=0)

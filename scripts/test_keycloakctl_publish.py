@@ -49,8 +49,11 @@ class PublishDispatchTest(unittest.TestCase):
     self.helper.setUp()
     self.addCleanup(self.helper.doCleanups)
     self.addCleanup(self.root_tmp.cleanup)
-    profile = ("qualification" if self._testMethodName ==
-               "test_qualification_v2_seals_publish_intent_for_later_dispatch" else "readiness")
+    profile = ("qualification" if self._testMethodName in (
+        "test_qualification_v2_seals_publish_intent_for_later_dispatch",
+        "test_integration_test_dispatch_is_explicitly_unavailable_without_execution_or_state_change",
+        "test_integration_test_missing_allow_live_refuses_before_intent_state_or_adapter_access",
+    ) else "readiness")
     origin = "https://keycloak.example.net:8443"
     self.config = {"version": 1, "profile": profile, "engine": "podman", "remote": {
         "public_origin": origin, "rp_public_origin": origin,
@@ -71,6 +74,16 @@ class PublishDispatchTest(unittest.TestCase):
           plan_path.write_bytes(cli.canonical_json(plan))
       if deploy_scope:
         plan.pop("window", None)
+      if self._testMethodName in (
+          "test_integration_test_dispatch_is_explicitly_unavailable_without_execution_or_state_change",
+          "test_integration_test_missing_allow_live_refuses_before_intent_state_or_adapter_access",
+      ):
+        plan["schema_version"] = 5
+        plan.pop("planned_remote_operations", None)
+        plan.pop("window", None)
+        plan["remote_operations"] = list(cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"])
+        plan["cleanup_operations"] = ["teardown"]
+        plan["helper_jar_sha256"] = "d" * 64
       plan_path.write_bytes(cli.canonical_json(plan))
     self.config_path = self.root / "runtime.json"
     self.config_path.write_bytes(self.config_raw)
@@ -412,6 +425,48 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual("qualification", intent["profile"])
     self.assertEqual(2, intent["schema_version"])
     self.assertEqual(["publish"], intent["planned_remote_operations"])
+
+  def test_integration_test_missing_allow_live_refuses_before_intent_state_or_adapter_access(self):
+    assert self.run_id is not None
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent = json.loads((run_dir / "run-intent.json").read_bytes())
+    self.assertEqual("qualification", intent["profile"])
+    self.assertEqual(5, intent["schema_version"])
+    self.assertEqual(list(cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"]), intent["remote_operations"])
+    before = self._state_files()
+    attempts = []
+    with (patch.object(cli, "checked_run", side_effect=AssertionError("intent read before authorization")),
+          patch.object(cli, "attempt_phase", side_effect=lambda *args: attempts.append(args)),
+          patch.object(cli, "TARGET_ADAPTER_FACTORY", side_effect=AssertionError("adapter invoked")),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = cli.main(["integration-test", "--run-id", self.run_id, "--config",
+          str(self.config_path)])
+
+    self.assertEqual(2, result, self.stderr.getvalue())
+    self.assertIn("integration-test requires --allow-live", self.stderr.getvalue())
+    self.assertEqual([], attempts)
+    self.assertEqual(before, self._state_files())
+
+  def test_integration_test_dispatch_is_explicitly_unavailable_without_execution_or_state_change(self):
+    assert self.run_id is not None
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent = json.loads((run_dir / "run-intent.json").read_bytes())
+    self.assertEqual("qualification", intent["profile"])
+    self.assertEqual(5, intent["schema_version"])
+    self.assertEqual(list(cli.REMOTE_OPERATIONS_BY_PROFILE["qualification"]), intent["remote_operations"])
+
+    before = self._state_files()
+    attempts = []
+    with (patch.object(cli, "attempt_phase", side_effect=lambda *args: attempts.append(args)),
+          patch.object(cli, "TARGET_ADAPTER_FACTORY", side_effect=AssertionError("adapter invoked")),
+          redirect_stdout(self.stdout), redirect_stderr(self.stderr)):
+      result = cli.main(["integration-test", "--run-id", self.run_id, "--config",
+          str(self.config_path), "--allow-live"])
+
+    self.assertEqual(3, result, self.stderr.getvalue())
+    self.assertIn("integration-test unavailable", self.stderr.getvalue())
+    self.assertEqual([], attempts)
+    self.assertEqual(before, self._state_files())
 
   def test_missing_authorization_or_malformed_legacy_metadata_fails_closed(self):
     before = self._state_files()
