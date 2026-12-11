@@ -109,6 +109,21 @@ class AcceptanceWorkflowTest(unittest.TestCase):
     self.assertNotIn('"scripts.test_remote_test_host"', local_gates)
     self.assertIn('"python-tests"', local_gates)
 
+  def test_setup_python_caches_locked_dependencies_between_workflow_runs(self):
+    workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
+    setup_python = workflow.split("      - name: Set up the acceptance Python\n", 1)[1].split(
+        "      - name: Install pinned OIDC validation dependency\n", 1)[0]
+
+    self.assertIn("cache: pip", setup_python)
+    self.assertIn("cache-dependency-path: requirements/issue8-oidc.lock", setup_python)
+
+  def test_setup_java_caches_maven_dependencies_between_workflow_runs(self):
+    workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
+    setup_java = workflow.split("      - name: Set up Java 21\n", 1)[1].split(
+        "      - name: Set up the acceptance Python\n", 1)[0]
+
+    self.assertIn("cache: maven", setup_java)
+
   def test_acceptance_workflow_requests_java_21_without_a_patch_pin(self):
     workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
 
