@@ -289,7 +289,9 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertIn("scripts.test_issue74_target_lifecycle", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue74_remote_adapter", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertIn("scripts.test_issue66_case_projection", keycloakctl_local_gates.PYTHON_TESTS)
-    self.assertEqual(31, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertEqual(33, len(keycloakctl_local_gates.PYTHON_TESTS))
+    self.assertIn("scripts.test_keycloakctl_qualification_policy", keycloakctl_local_gates.PYTHON_TESTS)
+    self.assertIn("scripts.test_keycloakctl_wallet80_artifact", keycloakctl_local_gates.PYTHON_TESTS)
     self.assertEqual(len(keycloakctl_local_gates.PYTHON_TESTS),
                      len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()

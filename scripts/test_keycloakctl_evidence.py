@@ -993,6 +993,13 @@ class PublicQualificationReceiptTests(unittest.TestCase):
         unsafe["cases"][0]["raw_callback"] = "SENSITIVE_CALLBACK_MARKER"
         self.assertNotEqual(0, self.invoke(unsafe).returncode)
         self.assertFalse(self.receipt_path.exists())
+        synthetic_pass = copy.deepcopy(self.document)
+        synthetic_pass["result"] = "pass"
+        synthetic_pass["qualifying"] = True
+        self.assertNotEqual(0, self.invoke(synthetic_pass).returncode)
+        self.assertFalse(self.receipt_path.exists())
+        self.assertFalse(self.diagnostic_path.exists())
+        self.assertFalse(self.claim_path.exists())
         weakened = copy.deepcopy(self.document)
         weakened["cases"][1]["expected_observations"].pop()
         weakened["cases"][1]["observed_observations"].pop()
@@ -1256,9 +1263,11 @@ class PublicQualificationReceiptTests(unittest.TestCase):
         self.assertIn("does not execute cases", evidence_help.stdout)
         self.assertIn("integration-test", help_result.stdout)
         from scripts import keycloakctl_local_gates
-        self.assertEqual(31, len(keycloakctl_local_gates.PYTHON_TESTS))
-        self.assertEqual(31, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+        self.assertEqual(33, len(keycloakctl_local_gates.PYTHON_TESTS))
+        self.assertEqual(33, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
         self.assertIn("scripts.test_keycloakctl_evidence", keycloakctl_local_gates.PYTHON_TESTS)
+        self.assertIn("scripts.test_keycloakctl_wallet80_artifact", keycloakctl_local_gates.PYTHON_TESTS)
+        self.assertIn("scripts.test_keycloakctl_qualification_policy", keycloakctl_local_gates.PYTHON_TESTS)
 
 
 if __name__ == "__main__":
