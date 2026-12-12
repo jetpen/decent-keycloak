@@ -81,8 +81,14 @@ are read back. The marker is stored with the run payload under `target/` and is
 checked with that payload on resume; it does not provide same-UID tamper resistance. Runtime target binding is deliberately bounded: `remote.target_dns_name`
 matches baseline `target.dns_name`, `remote.target_user` matches `target.os_account`,
 and `remote.target_ip` matches baseline `target.ip_address` when specified.
-`target_host` remains an SSH alias and `proxy_ip` a separate hop; no mapping to
-baseline target identity is inferred for those fields.
+`target_host` remains an SSH alias. Version 1 retains its original contract and
+has no `proxy_topology`; its target and proxy Tailscale IPs must differ at live
+preflight. Version 2 requires `remote.proxy_topology` whenever `remote` is
+present. The standalone JSON Schema validates that field's presence and enum;
+`keycloakctl` validation and live preflight enforce address consistency:
+`same-host` requires equal IPs, while `separate-host` requires distinct IPs.
+Equality identifies only the same Tailscale node; it says nothing about proxy
+process identity, isolation, ACLs, routing, forwarded headers, or TLS.
 Its declared operation set is only `local-preflight`, `local-build`, and
 `local-test`; readiness/qualification profiles name later intent, not completed
 readiness/qualification work. Reservations bind the exact manifest bytes; missing or
@@ -94,7 +100,10 @@ against someone who can rewrite run data. Keep `target/keycloakctl/runs/` and
 `.keycloakctl/run-ids/` intact when preserving a run.
 
 [The closed schema](../../config/keycloakctl/config.schema.json) and the four
-examples cover `dev`, `ci`, `readiness`, and `qualification`. Without a config,
+examples cover `dev`, `ci`, `readiness`, and `qualification`. `dev` and `ci`
+remain version 1 local profiles; the live examples use version 2 and explicitly
+declare `same-host` with synthetic equal Tailscale IPs. They remain unready:
+their `.invalid` origins and `route_attested: false` are intentional. Without a config,
 `setup` defaults to `dev` (Podman); `ci` defaults to Docker. `--profile`, if
 supplied with a config, must match it. The CLI also rejects duplicate JSON keys,
 floating-point spellings, non-finite numbers, non-UTF-8 input and files over 8 KiB.
@@ -134,12 +143,19 @@ invoked, and no run state is written. Success prints only `preflight passed`.
 
 For either live profile, preflight requires both runtime origin fields, a baseline
 and projection, a valid configured Tailscale SSH user, the exact expected
-Tailscale `Self.DNSName` (`target_dns_name`, no trailing dot), distinct target
-and proxy Tailscale IPv4 addresses, and `route_attested: true`. `target_host`
+Tailscale `Self.DNSName` (`target_dns_name`, no trailing dot), topology-consistent
+target/proxy Tailscale IPv4 addresses (version 1 requires distinct IPs; version 2
+uses its required `proxy_topology` equality rule), and `route_attested: true`.
+`target_host`
 is an SSH alias (default `ben-x260`), not the expected node identity. The
 `.invalid` examples are intentionally non-runnable, even with an explicit port.
-The acknowledgement is not evidence or proof. The baseline separately requires
-opaque route/ACL evidence references and a forwarded-header contract hash. The
+Version 2 may omit `remote` before preflight; if present, it requires
+`proxy_topology`. All existing target/origin/route inputs remain mandatory for
+live preflight. `route_attested` remains an acknowledgement only and cannot prove
+the route, proxy internals, isolation, ACLs, forwarded headers, or TLS. The
+baseline separately requires opaque route/ACL evidence references and a
+forwarded-header contract hash; those references are not verified by this field.
+
 The CLI binds the selected origin to the sealed run configuration; standalone
 `verify readiness` additionally checks exact public discovery and runs a
 synthetic username/password Code + PKCE login through the RP fixture. Public

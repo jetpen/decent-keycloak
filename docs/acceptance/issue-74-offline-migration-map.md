@@ -70,6 +70,17 @@ The adopted storage convention is documented in [`keycloakctl-operator-config-st
 
 A durable non-operational candidate profile is staged at `~/.config/keycloakctl/profiles/issue73-readiness-candidate.json`: it has the selected target label and origin only, explicitly leaves `route_attested` false, and omits fresh target/access attestations. It cannot satisfy live preflight or #73 criterion 2. #73 still must supply and owner-review the restricted baseline, exact config/projection bindings, and custody/readback. This unblocks #74 implementation against the stable input contract, but not #74's live readiness or #66 qualification gates.
 
+The checked-in readiness and qualification live-profile examples now use config
+v2 with explicit `remote.proxy_topology: "same-host"` and synthetic equal
+Tailscale IPs. They remain intentionally unready (`example.invalid` origins and
+`route_attested: false`). Config v1 remains unchanged: it has no topology field
+and live preflight requires target/proxy IP inequality. Config v2 requires a
+topology whenever `remote` is present; `same-host` requires equality and
+`separate-host` requires inequality. Equality means only the same Tailscale node,
+not proxy-process identity, isolation, ACL, route, forwarded-header, or TLS
+verification. `route_attested` remains acknowledgement only. No routes are
+widened, host policy is not mutated, and proxy internals are not claimed verified.
+
 ## Evidence limits
 
 Offline tests exercise the CLI and sanitized receipt plus stage/cleanup failure handling; workflow tests assert the same named profile. The publish tests drive public CLI dispatch and the executable with fake transfer boundaries, including durable attempt-before-transfer, local peer identity validation before archive/SSH startup, target-manifest response binding, partial failure, process death, and restart replay blocking. The tests also fake the remote `Self` identity check before Podman load. This proves candidate wiring only: no live transfer, actual target readback, or live Tailscale identity readout has been exercised by the public command. A successful local acceptance run requires real local image builds/smokes and ownership readback. Synthetic fixture checks are not a substitute for that run. Live qualification, remote host operations, readiness, and deployment/teardown were not run. No issue criterion is closed by this document.

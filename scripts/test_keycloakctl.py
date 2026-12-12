@@ -3394,6 +3394,15 @@ with patch.object(cli, 'ROOT', root), \
     docs = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
     self.assertIn("Run `./keycloakctl --help` with Python 3.11.13.", docs)
 
+  def test_foundation_docs_pin_versioned_proxy_topology_contract(self):
+    docs = (ROOT / "docs/acceptance/keycloakctl-foundation.md").read_text(encoding="utf-8")
+    contract = " ".join(docs.split())
+    self.assertIn("Version 1 retains its original contract and", contract)
+    self.assertIn("`same-host` requires equal IPs, while `separate-host` requires distinct IPs", contract)
+    self.assertIn("standalone JSON Schema validates that field's presence and enum", contract)
+    self.assertIn("Equality identifies only the same Tailscale node; it says nothing about proxy process identity, isolation, ACLs, routing, forwarded headers, or TLS.", contract)
+    self.assertNotIn("proxy_ip` a separate hop", contract)
+
   def write_java_acceptance_artifacts(self, root):
     reports = root / "target/surefire-reports"
     reports.mkdir(parents=True, exist_ok=True)
@@ -3470,6 +3479,104 @@ with patch.object(cli, 'ROOT', root), \
         self.assertNotIn(marker, result.stderr)
     self.assertFalse((self.repo / "target").exists())
     self.assertFalse((self.repo / ".keycloakctl").exists())
+
+  def test_config_schema_versions_and_remote_topology_shape(self):
+    import jsonschema
+
+    schema = json.loads((ROOT / "config/keycloakctl/config.schema.json").read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+    live_v1 = self.live_config()
+    same_host_v2 = {**live_v1, "version": 2,
+                    "remote": {**live_v1["remote"], "proxy_ip": live_v1["remote"]["target_ip"],
+                               "proxy_topology": "same-host"}}
+    separate_host_v2 = {**same_host_v2,
+                        "remote": {**same_host_v2["remote"], "proxy_ip": "100.127.12.101",
+                                   "proxy_topology": "separate-host"}}
+    cases = (
+        (live_v1, True),
+        ({**live_v1, "remote": {**live_v1["remote"], "proxy_topology": "same-host"}}, False),
+        (same_host_v2, True),
+        ({**same_host_v2,
+          "remote": {**same_host_v2["remote"], "proxy_ip": "100.64.12.101"}}, True),
+        ({"version": 2, "profile": "readiness", "engine": "podman",
+          "remote": {"proxy_topology": "same-host"}}, True),
+        (separate_host_v2, True),
+        ({**same_host_v2, "remote": {key: value for key, value in same_host_v2["remote"].items()
+                                      if key != "proxy_topology"}}, False),
+        ({**same_host_v2, "remote": {**same_host_v2["remote"], "proxy_topology": "other"}}, False),
+        ({"version": 2, "profile": "dev", "engine": "podman"}, True),
+    )
+    for config, expected in cases:
+      with self.subTest(config=config):
+        self.assertEqual(expected, validator.is_valid(config))
+
+  def test_versioned_proxy_topology_contract_through_public_cli(self):
+    v1 = self.live_config()
+    for candidate in (
+        {**v1, "remote": {**v1["remote"], "proxy_ip": v1["remote"]["target_ip"]}},
+        {**v1, "remote": {**v1["remote"], "proxy_topology": "same-host"}},
+    ):
+      with self.subTest(version=1, remote=candidate["remote"]):
+        shutil.rmtree(self.repo / "target", ignore_errors=True)
+        shutil.rmtree(self.repo / ".keycloakctl", ignore_errors=True)
+        path = self.config_file(candidate)
+        if "proxy_topology" in candidate["remote"]:
+          self.rejection(2, "invalid configuration", "validate-config", "--config", path)
+          self.assertFalse((self.repo / "target").exists())
+          continue
+        run_id = self.setup_run("--config", path)
+        self.install_preflight_adapters()
+        artifact_args = self.preflight_artifact_args(candidate, path)
+        self.rejection(2, "preflight requires matching operator inputs and route-attestation acknowledgement",
+                       "preflight", "--run-id", run_id, "--config", path, "--allow-live", *artifact_args)
+        self.assertFalse((self.cwd / "tailscale.jsonl").exists())
+        self.assertFalse((self.cwd / "tool.jsonl").exists())
+        shutil.rmtree(self.repo / "target", ignore_errors=True)
+        shutil.rmtree(self.repo / ".keycloakctl", ignore_errors=True)
+
+    v2 = {**v1, "version": 2,
+          "remote": {**v1["remote"], "proxy_ip": v1["remote"]["target_ip"],
+                     "proxy_topology": "same-host"}}
+    with self.subTest(version=2, topology="same-host"):
+      path = self.cwd / "live-v2.json"
+      path.write_text(json.dumps(v2), encoding="utf-8")
+      invalid_v2 = (
+          {**v2, "remote": {**v2["remote"], "proxy_ip": "100.64.12.101"}},
+          {**v2, "remote": {key: value for key, value in v2["remote"].items()
+                             if key != "proxy_topology"}},
+          {**v2, "remote": {**v2["remote"], "proxy_topology": "separate-host"}},
+      )
+      for invalid in invalid_v2:
+        bad_path = self.config_file(invalid)
+        self.rejection(2, "invalid configuration", "validate-config", "--config", bad_path)
+        self.rejection(2, "invalid configuration", "setup", "--config", bad_path)
+        self.assertFalse((self.repo / "target").exists())
+        self.assertFalse((self.repo / ".keycloakctl").exists())
+      path.write_text(json.dumps(v2), encoding="utf-8")
+      result = self.cli("validate-config", "--config", path)
+      self.assertEqual((0, "configuration valid\n", ""),
+                       (result.returncode, result.stdout, result.stderr))
+      local_v2 = {"version": 2, "profile": "dev", "engine": "podman"}
+      local_path = self.config_file(local_v2)
+      result = self.cli("validate-config", "--config", local_path)
+      self.assertEqual((0, "configuration valid\n", ""),
+                       (result.returncode, result.stdout, result.stderr))
+      v2_separate = {**v2, "remote": {**v2["remote"], "proxy_ip": "100.127.12.101",
+                                      "proxy_topology": "separate-host"}}
+      result = self.cli("validate-config", "--config", self.config_file(v2_separate))
+      self.assertEqual((0, "configuration valid\n", ""),
+                       (result.returncode, result.stdout, result.stderr))
+      run_id = self.setup_run("--config", str(path))
+      self.install_preflight_adapters()
+      artifact_args = self.preflight_artifact_args(v2, path)
+      result = self.cli("preflight", "--run-id", run_id, "--config", str(path), "--allow-live", *artifact_args)
+      self.assertEqual(0, result.returncode, result.stderr)
+      self.assertEqual(
+          "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n",
+          result.stdout)
+      self.assertTrue((self.cwd / "tailscale.jsonl").exists())
+      self.assertTrue((self.cwd / "tool.jsonl").exists())
+      self.assertFalse((self.cwd / "ssh.jsonl").exists())
 
   def test_validator_tracks_schema_profile_and_required_rules(self):
     schema_path = self.repo / "config/keycloakctl/config.schema.json"

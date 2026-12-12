@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "keycloakctl non-secret configuration (version 1)",
+  "title": "keycloakctl non-secret configuration (versions 1 and 2)",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "profile", "engine"],
   "properties": {
-    "version": {"type": "integer", "const": 1},
+    "version": {"type": "integer", "enum": [1, 2]},
     "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
     "engine": {"enum": ["podman", "docker"]},
     "remote": {
@@ -35,6 +35,10 @@
           "pattern": "^100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])(?:\\.(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])){2}(?![\\s\\S])"
         },
         "proxy_ip": {"$ref": "#/properties/remote/properties/target_ip"},
+        "proxy_topology": {
+          "enum": ["same-host", "separate-host"],
+          "description": "Version 2 only. Identifies whether proxy_ip and target_ip refer to the same Tailscale node; equality does not establish proxy-process identity or isolation. The standalone schema validates the field shape; keycloakctl enforces address equality or inequality."
+        },
         "public_origin": {
           "type": "string",
           "description": "Shared public HTTPS origin for Keycloak, the test RP, and App Links. Use the exact same bare origin (including any explicitly declared port) in both origin fields. Paths are not part of the origin.",
@@ -54,6 +58,16 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"version": {"const": 1}}, "required": ["version"]},
+      "then": {"properties": {"remote": {"not": {"required": ["proxy_topology"]}}}}
+    },
+    {
+      "if": {"properties": {"version": {"const": 2}}, "required": ["version"]},
+      "then": {"properties": {"remote": {"required": ["proxy_topology"]}}}
+    }
+  ],
   "if": {"properties": {"profile": {"enum": ["dev", "ci"]}}},
   "then": {"not": {"required": ["remote"]}}
 }
