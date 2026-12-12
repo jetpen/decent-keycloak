@@ -23,9 +23,11 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from typing import TypedDict
 import zipfile
 from scripts import keycloakctl_local_gates
+from scripts import keycloakctl_baseline_store
 from scripts.keycloakctl_source import IMAGE_BUILD_ARTIFACTS_BY_TARGET, PROVIDER_IMAGE_NAME
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -170,6 +172,14 @@ def read_bounded_regular(path: Path | str, limit: int, *, dir_fd: int | None = N
   return read_regular(path, dir_fd=dir_fd, max_bytes=limit)
 
 
+def read_restricted_baseline(path: Path | str) -> bytes:
+  """Read a #73 baseline only through its private XDG content-addressed store."""
+  try:
+    return keycloakctl_baseline_store.read_baseline(path)
+  except keycloakctl_baseline_store.RestrictedBaselineError:
+    raise Rejected("invalid artifacts or bindings") from None
+
+
 def config_schema():
   return json.loads((ROOT / "config/keycloakctl/config.schema.json").read_text(encoding="utf-8"))
 
@@ -298,7 +308,7 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
 def validate_artifact_inputs(baseline_path: str, projection_path: str, config_path: str) -> None:
   """Strictly validate adopted-design artifact shapes and exact-byte cross-bindings."""
   try:
-    baseline_raw = read_bounded_regular(baseline_path, 65536)
+    baseline_raw = read_restricted_baseline(baseline_path)
     projection_raw = read_bounded_regular(projection_path, 65536)
     config_raw = read_regular(config_path)
   except Exception:
@@ -760,7 +770,7 @@ def issue74_target_adapter(args, operation: str, state: dict | None = None,
   baseline_raw = None
   if operation == "configure":
     try:
-      baseline_raw = read_bounded_regular(args.baseline, 65536)
+      baseline_raw = read_restricted_baseline(args.baseline)
       projection_raw = read_bounded_regular(args.projection, 65536)
       _config, config_raw = load_config_source(args.config, state["profile"])
       bindings = validate_artifact_bytes(baseline_raw, projection_raw, config_raw)
@@ -1598,7 +1608,7 @@ def preflight_artifact_bytes(args, config: dict) -> tuple[bytes, bytes]:
   if not baseline_path or not projection_path:
     raise Rejected("preflight requires --baseline and --projection")
   try:
-    baseline_raw = read_bounded_regular(baseline_path, 65536)
+    baseline_raw = read_restricted_baseline(baseline_path)
     projection_raw = read_bounded_regular(projection_path, 65536)
     config_raw = canonical_json(config) if getattr(args, "config_raw", None) is None else args.config_raw
     # The same validator used by full binds both route fields and exact config
@@ -2880,15 +2890,17 @@ of live acceptance.
       command.add_argument("--config", required=name in ("validate-config", "full", "configure", "teardown"), metavar="FILE",
                            help="non-secret JSON file, relative to the caller if not absolute")
     if name == "validate-artifacts":
-      command.add_argument("--baseline", required=True, metavar="FILE")
-      command.add_argument("--projection", required=True, metavar="FILE")
+      command.add_argument("--baseline", required=True, metavar="FILE",
+                           help="content-addressed baseline in the private XDG baseline store")
+      command.add_argument("--projection", required=True, metavar="FILE",
+                           help="public canonical source-bound case projection JSON")
       command.add_argument("--config", required=True, metavar="FILE",
                            help="exact non-secret runtime configuration bytes")
     if name == "full":
       command.add_argument("--baseline", required=True, metavar="FILE",
-                           help="exact adopted-design environment-baseline bytes")
+                           help="content-addressed baseline in the private XDG baseline store")
       command.add_argument("--projection", required=True, metavar="FILE",
-                           help="exact adopted-design case-projection bytes")
+                           help="public canonical source-bound case projection JSON")
       command.add_argument("--run-plan", required=True, metavar="FILE",
                            help="candidate-local schema-backed run scope input")
     if name == "deploy":
@@ -2897,14 +2909,14 @@ of live acceptance.
       add_live_authorization_arguments(command)
     if name == "preflight":
       command.add_argument("--baseline", metavar="FILE",
-                           help="exact adopted-design environment-baseline bytes; required for remote preflight")
+                           help="content-addressed baseline in the private XDG baseline store")
       command.add_argument("--projection", metavar="FILE",
                            help="exact adopted-design case-projection bytes; required for remote preflight")
     if name == "configure":
       command.add_argument("--baseline", required=True, metavar="FILE",
-                           help="exact adopted-design environment-baseline bytes sealed by this run")
+                           help="content-addressed baseline in the private XDG baseline store")
       command.add_argument("--projection", required=True, metavar="FILE",
-                           help="exact adopted-design case-projection bytes sealed by this run")
+                           help="public canonical source-bound case projection JSON")
     if name == "acceptance":
       command.add_argument("--profile", choices=("offline", "ci"), required=True)
       command.add_argument("--pull-base-images", action="store_true",
@@ -3453,7 +3465,7 @@ def validate_full_intent_input_selection(args: argparse.Namespace, state: dict,
     raise Rejected("full requires --run-plan")
   try:
     validate_run_intent_inputs(config, state["profile"], config_raw=config_raw)
-    baseline_raw = (read_bounded_regular(args.baseline, 65536)
+    baseline_raw = (read_restricted_baseline(args.baseline)
                     if baseline_raw is None else baseline_raw)
     projection_raw = (read_bounded_regular(args.projection, 65536)
                       if projection_raw is None else projection_raw)
@@ -3919,7 +3931,7 @@ def full_input_snapshot(source_manifest_raw: bytes, run_id: str, selected_paths:
 
 def load_full_input_artifacts(args, config_raw: bytes) -> tuple[bytes, bytes, bytes]:
   """Capture the exact caller-selected artifact bytes before validation or phases."""
-  baseline_raw = read_bounded_regular(args.baseline, 65536)
+  baseline_raw = read_restricted_baseline(args.baseline)
   projection_raw = read_bounded_regular(args.projection, 65536)
   run_plan_raw = read_bounded_regular(args.run_plan, 65536)
   if sha256(read_bounded_regular(args.config, MAX_JSON_BYTES)).digest() != sha256(config_raw).digest():
@@ -3960,7 +3972,8 @@ def selected_path_snapshot(args) -> dict[str, bytes]:
       relative = resolved.resolve().relative_to(ROOT.resolve()).as_posix()
     except (OSError, ValueError):
       continue
-    captured[relative] = read_bounded_regular(resolved, limit)
+    captured[relative] = (read_restricted_baseline(resolved) if argument == "baseline"
+                          else read_bounded_regular(resolved, limit))
   return captured
 
 

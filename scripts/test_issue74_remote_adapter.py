@@ -713,7 +713,12 @@ else:
 
   def _executable(self, name, source):
     path = self.bin / name
-    path.write_text(textwrap.dedent(source))
+    source = textwrap.dedent(source)
+    shebang = "#!/usr/bin/env python3\n"
+    if not source.startswith(shebang):
+      raise ValueError("fake executable requires the expected Python shebang")
+    source = "#!" + sys.executable + "\n" + source[len(shebang):]
+    path.write_text(source)
     path.chmod(0o755)
 
   def _state(self):

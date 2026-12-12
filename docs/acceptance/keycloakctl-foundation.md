@@ -31,9 +31,11 @@ dev_id=$(./keycloakctl setup --profile dev --config config/keycloakctl/dev.json)
 # Fetches locked prerequisites on the host; `--network=none` disables build-step networking, not base-image acquisition.
 ./keycloakctl build --run-id "$dev_id" --config config/keycloakctl/dev.json
 ./keycloakctl test --run-id "$dev_id" --config config/keycloakctl/dev.json
-# Set these to the access-controlled baseline/projection files supplied for this run.
-: "${BASELINE_FILE:?set to the access-controlled baseline JSON}"
-: "${PROJECTION_FILE:?set to the access-controlled case projection JSON}"
+# Set this to the lowercase SHA-256 of the exact owner-supplied baseline bytes.
+: "${BASELINE_SHA256:?set to the exact baseline-byte SHA-256}"
+BASELINE_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/keycloakctl/baselines/${BASELINE_SHA256}.json"
+# The ten-case projection is the public checked-in canonical source-bound artifact.
+PROJECTION_FILE="config/keycloakctl/issue66-case-projection.json"
 : "${RUN_PLAN_FILE:?set to the restricted per-run plan JSON}"
 ./keycloakctl full --profile dev --new-run --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
 # Set full_id to the ID printed by full --new-run.

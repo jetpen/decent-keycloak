@@ -27,6 +27,16 @@ from scripts import issue74_restricted_artifacts
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_baseline_to_xdg_store(root: Path, raw: bytes) -> Path:
+  store = root / "xdg-data/keycloakctl/baselines"
+  store.mkdir(parents=True, exist_ok=True)
+  store.chmod(0o700)
+  path = store / f"{sha256(raw).hexdigest()}.json"
+  path.write_bytes(raw)
+  path.chmod(0o600)
+  return path
+
+
 class SourceManifestCaptureTest(unittest.TestCase):
   def test_ignored_build_input_is_captured_but_explicit_generated_paths_are_excluded(self):
     with tempfile.TemporaryDirectory(prefix="keycloakctl-source-exclusions-") as temporary:
@@ -193,6 +203,10 @@ class FullLocalOnlyTest(unittest.TestCase):
       if not path.exists():
         path.write_text(f"fixture:{relative}\\n", encoding="utf-8")
     return config, config_raw, fixture.baseline_path, fixture.projection_path
+
+  def _store_baseline(self, root, raw):
+    data_home = Path(os.environ["XDG_DATA_HOME"])
+    return write_baseline_to_xdg_store(data_home.parent, raw)
 
   def _run_full_with_artifacts(self, state, config_path, baseline_path, projection_path):
     args = ["full", "--profile", state["profile"], "--run-id", state["run_id"],
@@ -407,7 +421,8 @@ class FullLocalOnlyTest(unittest.TestCase):
         for baseline_rp in ("https://rp.example.net", "https://keycloak.example.net:8443"):
           with self.subTest(baseline_rp=baseline_rp):
             baseline_value["route"]["rp_public_origin"] = baseline_rp
-            baseline.write_text(json.dumps(baseline_value), encoding="utf-8")
+            baseline_raw = json.dumps(baseline_value).encode()
+            baseline = self._store_baseline(root, baseline_raw)
             paths = (baseline, projection, config_path, plan)
             before = [path.read_bytes() for path in paths]
             with (patch.object(keycloakctl_cli, "ROOT", root),
@@ -441,7 +456,8 @@ class FullLocalOnlyTest(unittest.TestCase):
           config_path.write_bytes(config_raw)
           baseline_value = json.loads(baseline_path.read_bytes())
           baseline_value["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
-          baseline_path.write_text(json.dumps(baseline_value, sort_keys=True) + "\n", encoding="utf-8")
+          baseline_path = self._store_baseline(
+              root, (json.dumps(baseline_value, sort_keys=True) + "\n").encode())
           plan_path = root / "target/keycloakctl-local-run-plan.json"
           plan = json.loads(plan_path.read_bytes())
           plan["schema_version"] = 4
@@ -491,7 +507,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                   "steps": [{"name": name, "status": "pass"} for name in keycloakctl_cli.TEST_STEPS]}
               keycloakctl_cli.write_exclusive(directory, "test.json", keycloakctl_cli.canonical_json(receipt))
           with (patch.object(issue74_restricted_artifacts, "_open_store",
-                             side_effect=AssertionError("full read restricted store")),
+                             side_effect=AssertionError("opened separate realm/client artifact store")),
                 patch.object(keycloakctl_cli, "perform_local_preflight", side_effect=lambda *_: events.append("local-preflight")),
                 patch.object(keycloakctl_cli, "perform_build", side_effect=fake_build),
                 patch.object(keycloakctl_cli, "perform_test", side_effect=fake_test),
@@ -501,7 +517,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                 patch.object(keycloakctl_cli, "attempt_phase", side_effect=AssertionError("remote phase dispatch reached")) as remote_phase,
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
             result = keycloakctl_cli.main(["full", "--profile", profile, "--new-run", "--config", str(config_path),
-                "--baseline", str(baseline), "--projection", str(projection), "--run-plan",
+                "--baseline", str(baseline_path), "--projection", str(projection_path), "--run-plan",
                 str(root / "target/keycloakctl-local-run-plan.json")])
           self.assertEqual(0, result, errors.getvalue())
           self.assertEqual(["local-preflight", "build", "test"], events)
@@ -515,7 +531,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           run_dir = root / "target/keycloakctl/runs" / run_id
           intent_raw = (run_dir / "run-intent.json").read_bytes()
           intent = json.loads(intent_raw)
-          baseline_document = json.loads(baseline.read_bytes())
+          baseline_document = json.loads(baseline_path.read_bytes())
           run_plan_raw = (root / "target/keycloakctl-local-run-plan.json").read_bytes()
           plan = json.loads(run_plan_raw)
           source_raw = (run_dir / "source-manifest.json").read_bytes()
@@ -533,7 +549,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertEqual(4, intent["schema_version"])
           self.assertEqual({"baseline_id": baseline_document["baseline_id"],
                             "revision": baseline_document["revision"],
-                            "sha256": sha256(baseline.read_bytes()).hexdigest()},
+                            "sha256": sha256(baseline_path.read_bytes()).hexdigest()},
                            intent["baseline_pointer"])
           self.assertEqual(baseline_document["target"], intent["target"])
           self.assertEqual(plan["assigned_operators"], intent["assigned_operators"])
@@ -550,13 +566,13 @@ class FullLocalOnlyTest(unittest.TestCase):
           expected_case_ids = list(ArtifactValidationCliTest.CASE_IDS) if profile == "qualification" else []
           self.assertEqual(expected_case_ids, intent["case_ids"])
           self.assertEqual(sha256(run_plan_raw).hexdigest(), intent["run_plan_sha256"])
-          for field, raw in (("baseline_sha256", baseline.read_bytes()),
+          for field, raw in (("baseline_sha256", baseline_path.read_bytes()),
                              ("projection_sha256", projection.read_bytes()),
                              ("run_plan_sha256", run_plan_raw)):
             self.assertEqual(sha256(raw).hexdigest(), intent[field])
           self.assertEqual(sha256(source_raw).hexdigest(), intent["source_manifest_sha256"])
           secret_marker = "runplan-secret-marker-91d6b4f3-{{synthetic}}"
-          sensitive_baseline = json.loads(baseline.read_bytes())
+          sensitive_baseline = json.loads(baseline_path.read_bytes())
           sensitive_baseline["access_policy"]["caller_principals"] = [secret_marker]
           sensitive_baseline["access_policy"]["operator_scope_ref"] = "restricted/" + secret_marker
           sensitive_baseline_raw = (json.dumps(sensitive_baseline, sort_keys=True) + "\n").encode()
@@ -571,7 +587,7 @@ class FullLocalOnlyTest(unittest.TestCase):
           self.assertIn(secret_marker.encode(), sensitive_baseline_raw)
           self.assertNotIn(run_plan_raw, intent_raw)
           self.assertNotIn(config_raw, intent_raw)
-          self.assertNotIn(baseline.read_bytes(), intent_raw)
+          self.assertNotIn(baseline_path.read_bytes(), intent_raw)
           self.assertNotIn(projection.read_bytes(), intent_raw)
           state_config_hash = sha256(config_raw).hexdigest()
           verified_build = keycloakctl_cli.read_build_bundle({"run_id": run_id, "config_sha256": state_config_hash})
@@ -590,7 +606,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                "remote_operations": intent["remote_operations"],
                "cleanup_operations": intent["cleanup_operations"]},
               source_includes=tuple(keycloakctl_cli.selected_path_snapshot(type("Args", (), {
-                  "baseline": str(baseline), "projection": str(projection),
+                  "baseline": str(baseline_path), "projection": str(projection_path),
                   "run_plan": str(root / "target/keycloakctl-local-run-plan.json"),
                   "config": str(config_path)})()).keys())
           )
@@ -619,7 +635,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                 redirect_stderr(io.StringIO()) as preflight_errors):
             preflight_result = keycloakctl_cli.main([
                 "preflight", "--run-id", run_id, "--config", str(config_path),
-                "--baseline", str(baseline), "--projection", str(projection),
+                "--baseline", str(baseline_path), "--projection", str(projection_path),
                 "--allow-live", "--approval-ref", "opaque-audit-reference",
                 "--approval-sha256", "a" * 64])
           self.assertEqual(0, preflight_result, preflight_errors.getvalue())
@@ -682,7 +698,7 @@ class FullLocalOnlyTest(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as resume_output,
                 redirect_stderr(io.StringIO()) as resume_errors):
             resumed = self._run_full_with_artifacts(
-                keycloakctl_cli.read_run(run_id), config_path, baseline, projection)
+                keycloakctl_cli.read_run(run_id), config_path, baseline_path, projection_path)
           self.assertEqual(2, resumed)
           self.assertEqual("", resume_output.getvalue())
           self.assertIn("run-intent readback conflict", resume_errors.getvalue())
@@ -1298,7 +1314,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         projection_path.write_bytes(projection_raw)
         baseline = json.loads(baseline_original)
         baseline["case_inventory"]["sha256"] = sha256(projection_raw).hexdigest()
-        baseline_path.write_text(json.dumps(baseline) + "\n", encoding="utf-8")
+        baseline_path = self._store_baseline(root, (json.dumps(baseline) + "\n").encode())
         with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
               patch.object(keycloakctl_cli, "perform_build") as build,
               patch.object(keycloakctl_cli, "perform_test") as test,
@@ -1314,7 +1330,7 @@ class FullLocalOnlyTest(unittest.TestCase):
         self.assertEqual(prior_intent, intent_path.read_bytes())
         self.assertEqual(prior_manifest, manifest_path.read_bytes())
 
-        baseline_path.write_bytes(baseline_original)
+        baseline_path = self._store_baseline(root, baseline_original)
         projection_path.write_bytes(projection_original)
         (root / "tracked-source.txt").write_text("changed source after sealing\\n", encoding="utf-8")
         with (patch.object(keycloakctl_cli, "perform_local_preflight") as preflight,
@@ -1394,13 +1410,14 @@ class FullLocalOnlyTest(unittest.TestCase):
         for name, (source, mutate, schema_valid) in mutations.items():
           with self.subTest(binding_group=name):
             run_plan_path.write_bytes(original_plan)
-            baseline.write_bytes(original_baseline)
+            baseline = self._store_baseline(root, original_baseline)
             candidate = json.loads(original_plan if source == "plan" else original_baseline)
             mutate(candidate)
             if source == "plan":
               run_plan_path.write_bytes(keycloakctl_cli.canonical_json(candidate))
             else:
-              baseline.write_bytes((json.dumps(candidate, sort_keys=True) + "\n").encode())
+              baseline = self._store_baseline(
+                  root, (json.dumps(candidate, sort_keys=True) + "\n").encode())
             if name == "baseline-acl":
               resolved = keycloakctl_cli.validate_run_plan_bytes(
                   run_plan_path.read_bytes(), state["profile"], baseline.read_bytes(),
@@ -1424,7 +1441,7 @@ class FullLocalOnlyTest(unittest.TestCase):
             test.assert_not_called()
             self.assertEqual(before, (intent_path.read_bytes(), manifest_path.read_bytes()))
         run_plan_path.write_bytes(original_plan)
-        baseline.write_bytes(original_baseline)
+        baseline = self._store_baseline(root, original_baseline)
 
         sealed_payloads = {"run-intent.json": intent_path.read_bytes(),
                            "source-manifest.json": manifest_path.read_bytes()}
@@ -1458,7 +1475,8 @@ class FullLocalOnlyTest(unittest.TestCase):
         manifest_path.unlink()
         changed_baseline = json.loads(original_baseline)
         changed_baseline["target"]["os_account"] = "replacement-target-user"
-        baseline.write_text(json.dumps(changed_baseline, sort_keys=True) + "\n", encoding="utf-8")
+        baseline = self._store_baseline(
+            root, (json.dumps(changed_baseline, sort_keys=True) + "\n").encode())
         changed_plan = json.loads(original_plan)
         changed_plan["assigned_operators"] = {
             "principals": ["replacement-operator@example.invalid"],
@@ -1504,7 +1522,8 @@ class FullLocalOnlyTest(unittest.TestCase):
         config_raw = keycloakctl_cli.canonical_json(base_config)
         config_path.write_bytes(config_raw)
         baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
-        baseline_path.write_text(json.dumps(baseline, sort_keys=True) + "\n", encoding="utf-8")
+        baseline_path = self._store_baseline(
+            root, (json.dumps(baseline, sort_keys=True) + "\n").encode())
         (root / ".gitignore").write_text("target/\\n", encoding="utf-8")
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         subprocess.run(["git", "-C", str(root), "add", ".gitignore"], check=True)
@@ -3092,7 +3111,9 @@ with patch.object(cli, 'ROOT', root), \
       self.assertIn('--baseline "$BASELINE_FILE"', example)
       self.assertIn('--projection "$PROJECTION_FILE"', example)
       self.assertIn('--run-plan "$RUN_PLAN_FILE"', example)
-    self.assertIn("access-controlled baseline/projection files supplied for this run", foundation)
+    self.assertIn("BASELINE_SHA256", foundation)
+    self.assertIn("${XDG_DATA_HOME:-$HOME/.local/share}/keycloakctl/baselines/${BASELINE_SHA256}.json", foundation)
+    self.assertIn("public checked-in canonical source-bound artifact", foundation)
     self.assertIn("restricted per-run plan JSON", foundation)
 
   def test_issue74_migration_map_distinguishes_available_phases_from_acceptance_ci(self):
@@ -4758,6 +4779,7 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     fixture = ArtifactValidationCliTest()
     fixture.setUp()
     self.addCleanup(fixture.doCleanups)
+    self.env["XDG_DATA_HOME"] = str(fixture.xdg_data_home)
     config_file = Path(config_path)
     if not config_file.is_absolute():
       config_file = self.cwd / config_file
@@ -4949,7 +4971,9 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     baseline_path = Path(artifact_args[1])
     baseline = json.loads(baseline_path.read_bytes())
     baseline["target"].pop("ip_address")
-    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    baseline_path = write_baseline_to_xdg_store(
+        Path(self.env["XDG_DATA_HOME"]).parent, json.dumps(baseline).encode())
+    artifact_args = ("--baseline", str(baseline_path), *artifact_args[2:])
 
     result = self.cli("preflight", "--run-id", run_id, "--config", path, "--allow-live",
                       "--approval-ref", "fixture-ref", "--approval-sha256", "a" * 64,
@@ -5203,7 +5227,9 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     original_route = dict(baseline["route"])
     baseline["route"].update(public_origin="https://fictional-other.example.org/",
                              rp_public_origin="https://fictional-other.example.org")
-    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    baseline_path = write_baseline_to_xdg_store(
+        Path(self.env["XDG_DATA_HOME"]).parent, json.dumps(baseline).encode())
+    artifact_args = ("--baseline", str(baseline_path), *artifact_args[2:])
     # No network adapter should be attempted after a pinned-origin mismatch.
     mismatch = self.cli(*common, *approved, *artifact_args)
     self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
@@ -5212,7 +5238,9 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     self.assertFalse((self.cwd / "tool.jsonl").exists())
 
     baseline["route"] = original_route
-    baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+    baseline_path = write_baseline_to_xdg_store(
+        Path(self.env["XDG_DATA_HOME"]).parent, json.dumps(baseline).encode())
+    artifact_args = ("--baseline", str(baseline_path), *artifact_args[2:])
     valid = self.cli(*common, *approved,
                      *artifact_args)
     self.assertEqual((0, "preflight partial checks passed; proxy route, fixed-port availability, public DNS/TLS, and App Links remain unverified\n", ""),
@@ -5275,7 +5303,9 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
           baseline_path = Path(artifact_args[1])
           baseline = json.loads(baseline_path.read_bytes())
           baseline["route"].update(public_origin=baseline_public, rp_public_origin=baseline_rp)
-          baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+          baseline_path = write_baseline_to_xdg_store(
+              Path(self.env["XDG_DATA_HOME"]).parent, json.dumps(baseline).encode())
+          artifact_args = ("--baseline", str(baseline_path), *artifact_args[2:])
           baseline_raw = baseline_path.read_bytes()
           config_raw = (self.cwd / path).read_bytes()
           self.assertEqual(sha256(config_raw).hexdigest(), baseline["runtime_config"]["sha256"])
@@ -5616,6 +5646,8 @@ class ArtifactValidationCliTest(unittest.TestCase):
     shutil.copy2(ROOT / "keycloakctl", self.repo / "keycloakctl")
     shutil.copy2(ROOT / "scripts/keycloakctl_cli.py", self.repo / "scripts/keycloakctl_cli.py")
     shutil.copy2(ROOT / "scripts/keycloakctl_source.py", self.repo / "scripts/keycloakctl_source.py")
+    shutil.copy2(ROOT / "scripts/keycloakctl_baseline_store.py",
+                 self.repo / "scripts/keycloakctl_baseline_store.py")
     shutil.copy2(ROOT / "scripts/keycloakctl_local_gates.py", self.repo / "scripts/keycloakctl_local_gates.py")
     shutil.copy2(ROOT / "config/keycloakctl/issue74-artifact.schema.json",
                  self.repo / "config/keycloakctl/issue74-artifact.schema.json")
@@ -5664,7 +5696,14 @@ class ArtifactValidationCliTest(unittest.TestCase):
     self.baseline["case_inventory"]["sha256"] = sha256(self.projection_bytes()).hexdigest()
     self.config_path = self.root / "runtime.json"
     self.config_path.write_bytes(self.config_raw)
-    self.baseline_path = self.root / "baseline.json"
+    self.xdg_data_home = self.root / "xdg-data"
+    self.baseline_store = self.xdg_data_home / "keycloakctl/baselines"
+    self.baseline_store.mkdir(parents=True)
+    self.baseline_store.chmod(0o700)
+    environment = patch.dict(os.environ, {"XDG_DATA_HOME": str(self.xdg_data_home)})
+    environment.start()
+    self.addCleanup(environment.stop)
+    self.baseline_path = self.baseline_store / "pending.json"
     self.projection_path = self.root / "projection.json"
     self.write_artifacts()
 
@@ -5672,8 +5711,14 @@ class ArtifactValidationCliTest(unittest.TestCase):
     return json.dumps(self.projection, sort_keys=True, separators=(",", ":")).encode()
 
   def write_artifacts(self, *, baseline=None, projection=None, baseline_raw=None, projection_raw=None):
-    self.baseline_path.write_bytes(baseline_raw if baseline_raw is not None else
-                                   (json.dumps(self.baseline if baseline is None else baseline) + "\n").encode())
+    raw = (baseline_raw if baseline_raw is not None else
+           (json.dumps(self.baseline if baseline is None else baseline) + "\n").encode())
+    new_path = self.baseline_store / f"{sha256(raw).hexdigest()}.json"
+    if self.baseline_path != new_path:
+      self.baseline_path.unlink(missing_ok=True)
+    self.baseline_path = new_path
+    self.baseline_path.write_bytes(raw)
+    self.baseline_path.chmod(0o600)
     projection_value = self.projection if projection is None else projection
     self.projection_path.write_bytes(projection_raw if projection_raw is not None else
                                      json.dumps(projection_value, sort_keys=True,
@@ -5683,6 +5728,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
     return subprocess.run([str(self.repo / "keycloakctl"), *args], cwd=self.root,
                           capture_output=True, text=True, env={**os.environ,
                               "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.root),
+                              "XDG_DATA_HOME": str(self.xdg_data_home),
                               "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", "")})
 
   def validate(self):
@@ -5703,6 +5749,87 @@ class ArtifactValidationCliTest(unittest.TestCase):
   def test_public_cli_accepts_valid_baseline_projection_and_exact_config_bytes(self):
     result = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""), (result.returncode, result.stdout, result.stderr))
+
+  def test_public_validate_artifacts_requires_restricted_content_addressed_baseline(self):
+    valid_raw = self.baseline_path.read_bytes()
+    valid_digest = sha256(valid_raw).hexdigest()
+    self.assertEqual(f"{valid_digest}.json", self.baseline_path.name)
+    valid = self.validate()
+    self.assertEqual((0, "artifacts valid\n", ""),
+                     (valid.returncode, valid.stdout, valid.stderr))
+
+    outside_path = self.root / "outside-baseline.json"
+    outside_path.write_bytes(valid_raw)
+    cases = [("outside-store", outside_path)]
+
+    wrong_name = self.baseline_store / ("0" * 64 + ".json")
+    wrong_name.write_bytes(valid_raw)
+    wrong_name.chmod(0o600)
+    cases.append(("digest-filename", wrong_name))
+
+    mismatched = self.baseline_store / (valid_digest + "-bytes.json")
+    mismatched.write_bytes(valid_raw + b" ")
+    mismatched.chmod(0o600)
+    cases.append(("digest-bytes", mismatched))
+
+    self.baseline_path.chmod(0o640)
+    mode_denied = self.validate()
+    self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                     (mode_denied.returncode, mode_denied.stdout, mode_denied.stderr))
+    self.baseline_path.chmod(0o600)
+
+    linked_raw = b"symlink target bytes"
+    linked = self.baseline_store / f"{sha256(linked_raw).hexdigest()}.json"
+    linked.symlink_to(self.baseline_path.name)
+    cases.append(("symlink", linked))
+
+    oversized_raw = b" " * 65537
+    oversized = self.baseline_store / f"{sha256(oversized_raw).hexdigest()}.json"
+    oversized.write_bytes(oversized_raw)
+    oversized.chmod(0o600)
+    cases.append(("size", oversized))
+
+    for name, path in cases:
+      with self.subTest(case=name):
+        before = path.lstat()
+        result = self.cli("validate-artifacts", "--baseline", str(path),
+                          "--projection", str(self.projection_path),
+                          "--config", str(self.config_path))
+        self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                         (result.returncode, result.stdout, result.stderr))
+        self.assertEqual(before.st_ino, path.lstat().st_ino)
+        self.assertFalse((self.repo / "target").exists())
+        self.assertFalse((self.repo / ".keycloakctl").exists())
+
+    self.baseline_store.chmod(0o755)
+    denied = self.validate()
+    self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                     (denied.returncode, denied.stdout, denied.stderr))
+    self.baseline_store.chmod(0o700)
+
+    sitecustomize = self.root / "sitecustomize.py"
+    sitecustomize.write_text("\n".join((
+        "import os, stat",
+        "from types import SimpleNamespace",
+        "_fstat = os.fstat",
+        "def _owner_mismatch(fd):",
+        "    info = _fstat(fd)",
+        "    if stat.S_ISREG(info.st_mode):",
+        "        return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1, st_size=info.st_size)",
+        "    return info",
+        "os.fstat = _owner_mismatch",
+    )) + "\n", encoding="utf-8")
+    owner_env = {**os.environ, "XDG_DATA_HOME": str(self.xdg_data_home),
+                 "PYTHONPATH": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
+    owner_denied = subprocess.run(
+        [str(self.repo / "keycloakctl"), "validate-artifacts", "--baseline",
+         str(self.baseline_path), "--projection", str(self.projection_path),
+         "--config", str(self.config_path)], cwd=self.root, capture_output=True,
+        text=True, env=owner_env, check=False)
+    self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
+                     (owner_denied.returncode, owner_denied.stdout, owner_denied.stderr))
+    self.assertFalse((self.repo / "target").exists())
+    self.assertFalse((self.repo / ".keycloakctl").exists())
 
   def test_public_artifact_validation_requires_one_bound_origin_for_both_live_profiles(self):
     origin = "https://keycloak.example.net:8443"
@@ -5923,9 +6050,12 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     issue73_path = ROOT / "docs/acceptance/issue-73-environment-baseline-proposal.md"
     issue74_path = ROOT / "docs/acceptance/issue-74-offline-migration-map.md"
     status_path = ROOT / "docs/acceptance/issue-73-field-contract-status.md"
+    storage_path = ROOT / "docs/acceptance/keycloakctl-operator-config-storage.md"
     issue73 = issue73_path.read_text(encoding="utf-8")
     issue74 = issue74_path.read_text(encoding="utf-8")
     self.assertTrue(status_path.is_file(), "field-contract status note is missing")
+    self.assertTrue(storage_path.is_file(), "durable operator config design is missing")
+    storage = storage_path.read_text(encoding="utf-8")
     status = status_path.read_text(encoding="utf-8")
 
     canonical = "config/keycloakctl/issue74-artifact.schema.json"
@@ -5939,22 +6069,36 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertNotIn("field-level schema review remains pending", issue74.lower())
     self.assertIn("owner selected the existing", status.lower())
     self.assertIn("as the single canonical shared field contract", status.lower())
-    self.assertIn("#73 is closed", status.lower())
-    self.assertNotIn("#73 remains open", status.lower())
-    for unresolved in ("actual restricted", "case-definition", "readback", "readiness", "authorization"):
+    self.assertIn("#73 is open (reopened)", status.lower())
+    self.assertNotIn("#73 is closed", status.lower())
+    for unresolved in ("restricted baseline", "source-bound projection", "readback", "readiness", "authorization"):
       with self.subTest(unresolved=unresolved):
         self.assertIn(unresolved, status.lower())
     self.assertIn("| 1 |", status)
-    self.assertIn("not evidenced fully", status.lower())
+    self.assertIn("met and checked", status.lower())
+    self.assertIn("ben accepted provisioning/cleanup and repo-owned test-rp fixture responsibility", status.lower())
+    self.assertIn("selected the ben-x260 / shared-origin / pixel_9 candidate", status.lower())
     self.assertIn("| 2 |", status)
-    self.assertIn("partial: field-contract identity selected only", status.lower())
-    self.assertIn("criterion 2 is only partially evidenced here", status.lower())
-    self.assertIn("closure is not evidence of actual restricted baseline or projection artifacts", status.lower())
+    self.assertIn("exact ten-case source-bound projection is checked in", status.lower())
+    self.assertIn("owner-reviewed restricted baseline", status.lower())
+    self.assertIn("criterion 2 is partially evidenced", status.lower())
+    self.assertIn("selected environment baseline through the restricted xdg baseline store", status.lower())
+    self.assertIn("does not open the separate realm/client artifact store", status.lower())
+    self.assertIn("structural/schema/hash validation does not establish owner review", status.lower())
+    self.assertIn("does not establish owner identity, review, baseline truth", status.lower())
     self.assertIn("| 3 |", status)
     self.assertIn("not run; gated", status.lower())
     self.assertIn("one-off operation window has expired", status.lower())
     self.assertIn("| 4 |", status)
     self.assertIn("no live #66 case or secrets published", status.lower())
+    self.assertIn("met and checked", status.lower())
+    self.assertIn("~/.config/keycloakctl/profiles/", storage)
+    self.assertIn("${XDG_DATA_HOME:-$HOME/.local/share}/keycloakctl/baselines/", storage)
+    self.assertIn("explicit `--config FILE`", storage)
+    self.assertIn("owner review of a baseline", storage)
+    self.assertIn("case execution, readiness, authorization, or full #73 acceptance", storage)
+    self.assertIn("does not discover profiles automatically", issue74)
+    self.assertIn("not #74's live readiness or #66 qualification gates", issue74)
 
 
 class WalletLoginQualificationPublicCommandTest(unittest.TestCase):
