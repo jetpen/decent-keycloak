@@ -789,7 +789,13 @@ class LifecycleCoordinatorTest(unittest.TestCase):
 
       baseline_raw = b'{"fixture":"baseline"}'
       projection_raw = b'{"fixture":"projection"}'
-      (root / "baseline.json").write_bytes(baseline_raw)
+      data_home = root / "xdg-data"
+      baseline_store = data_home / "keycloakctl/baselines"
+      baseline_store.mkdir(parents=True)
+      baseline_store.chmod(0o700)
+      baseline_path = baseline_store / f"{hashlib.sha256(baseline_raw).hexdigest()}.json"
+      baseline_path.write_bytes(baseline_raw)
+      baseline_path.chmod(0o600)
       (root / "projection.json").write_bytes(projection_raw)
       output = io.StringIO()
       errors = io.StringIO()
@@ -813,9 +819,10 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           stack.enter_context(mocked)
         stack.enter_context(contextlib.redirect_stdout(output))
         stack.enter_context(contextlib.redirect_stderr(errors))
+        stack.enter_context(patch.dict("os.environ", {"XDG_DATA_HOME": str(data_home)}))
         configure_result = keycloakctl_cli.main(
             ["configure", "--run-id", RUN, "--config", "unused.json",
-             "--baseline", str(root / "baseline.json"),
+             "--baseline", str(baseline_path),
              "--projection", str(root / "projection.json"), "--allow-live"])
         teardown_result = keycloakctl_cli.main(
             ["teardown", "--run-id", RUN, "--config", "unused.json", "--allow-live"])

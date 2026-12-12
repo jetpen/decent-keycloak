@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -230,15 +231,22 @@ class Issue66CaseProjectionTests(unittest.TestCase):
 
     with tempfile.TemporaryDirectory(prefix="issue66-projection-") as temporary:
       temporary_path = Path(temporary)
-      baseline_path = temporary_path / "baseline.json"
+      data_home = temporary_path / "xdg-data"
+      baseline_store = data_home / "keycloakctl/baselines"
+      baseline_store.mkdir(parents=True)
+      baseline_store.chmod(0o700)
+      baseline_path = baseline_store / f"{sha256(baseline_raw).hexdigest()}.json"
       config_path = temporary_path / "config.json"
       baseline_path.write_bytes(baseline_raw)
+      baseline_path.chmod(0o600)
       config_path.write_bytes(config_raw)
       result = subprocess.run(
           [sys.executable, str(ROOT / "keycloakctl"), "validate-artifacts",
            "--baseline", str(baseline_path), "--projection", str(PROJECTION_PATH),
            "--config", str(config_path)],
-          cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+          cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
+          env={**os.environ, "XDG_DATA_HOME": str(data_home),
+               "PYTHONDONTWRITEBYTECODE": "1"})
 
     self.assertEqual((0, "artifacts valid\n", ""),
                      (result.returncode, result.stdout, result.stderr))
@@ -258,17 +266,24 @@ class Issue66CaseProjectionTests(unittest.TestCase):
 
     with tempfile.TemporaryDirectory(prefix="issue66-weakened-projection-") as temporary:
       temporary_path = Path(temporary)
-      baseline_path = temporary_path / "baseline.json"
+      data_home = temporary_path / "xdg-data"
+      baseline_store = data_home / "keycloakctl/baselines"
+      baseline_store.mkdir(parents=True)
+      baseline_store.chmod(0o700)
+      baseline_path = baseline_store / f"{sha256(baseline_raw).hexdigest()}.json"
       projection_path = temporary_path / "projection.json"
       config_path = temporary_path / "config.json"
       baseline_path.write_bytes(baseline_raw)
+      baseline_path.chmod(0o600)
       projection_path.write_bytes(projection_raw)
       config_path.write_bytes(config_raw)
       result = subprocess.run(
           [sys.executable, str(ROOT / "keycloakctl"), "validate-artifacts",
            "--baseline", str(baseline_path), "--projection", str(projection_path),
            "--config", str(config_path)],
-          cwd=ROOT, capture_output=True, text=True, check=False, timeout=30)
+          cwd=ROOT, capture_output=True, text=True, check=False, timeout=30,
+          env={**os.environ, "XDG_DATA_HOME": str(data_home),
+               "PYTHONDONTWRITEBYTECODE": "1"})
 
     self.assertEqual((2, "", "error: invalid artifacts or bindings\n"),
                      (result.returncode, result.stdout, result.stderr))

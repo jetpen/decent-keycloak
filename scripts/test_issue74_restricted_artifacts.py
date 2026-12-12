@@ -252,20 +252,27 @@ class RestrictedArtifactTests(unittest.TestCase):
         with self.assertRaises(restricted.Rejected):
           restricted.load_restricted_configs(self.baseline)
 
-  def test_public_structural_validate_does_not_open_restricted_store(self):
+  def test_public_structural_validate_does_not_open_separate_realm_client_artifact_store(self):
     projection_raw = (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()
     projection = json.loads(projection_raw)
     self.baseline["case_inventory"]["case_ids"] = projection["case_ids"]
     config_raw = b'{"version":1,"profile":"readiness","engine":"podman"}'
     self.baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
     self.baseline["case_inventory"]["sha256"] = sha256(projection_raw).hexdigest()
-    baseline_path = self.root / "baseline.json"
+    baseline_raw = json.dumps(self.baseline, separators=(",", ":")).encode()
+    data_home = self.root / "xdg-data"
+    baseline_store = data_home / "keycloakctl/baselines"
+    baseline_store.mkdir(parents=True)
+    baseline_store.chmod(0o700)
+    baseline_path = baseline_store / f"{sha256(baseline_raw).hexdigest()}.json"
     projection_path = self.root / "projection.json"
     config_path = self.root / "runtime.json"
-    baseline_path.write_text(json.dumps(self.baseline), encoding="utf-8")
+    baseline_path.write_bytes(baseline_raw)
+    baseline_path.chmod(0o600)
     projection_path.write_bytes(projection_raw)
     config_path.write_bytes(config_raw)
-    with (patch.object(restricted, "_open_store", side_effect=AssertionError("unexpected restricted read")),
+    with (patch.object(restricted, "_open_store", side_effect=AssertionError("unexpected separate realm/client artifact store read")),
+          patch.dict(os.environ, {"XDG_DATA_HOME": str(data_home)}),
           redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
       result = keycloakctl_cli.main(["validate-artifacts", "--baseline", str(baseline_path),
           "--projection", str(projection_path), "--config", str(config_path)])
