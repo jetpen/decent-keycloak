@@ -205,7 +205,10 @@ def validate_config(value, profile: str | None) -> None:
   if schema_forbids_remote(schema, value.get("profile")):
     if "remote" in value:
       raise ValueError
-  if type(value.get("version")) is not int or value["version"] != fields["version"]["const"]:
+  version_rule = fields["version"]
+  allowed_versions = version_rule.get("enum", [version_rule.get("const")])
+  if (type(value.get("version")) is not int
+      or value["version"] not in allowed_versions):
     raise ValueError
   profile_rule = fields["profile"]
   if value.get("profile") not in profile_rule["enum"]:
@@ -225,11 +228,23 @@ def validate_config(value, profile: str | None) -> None:
     rule = rules[name]
     if "$ref" in rule:
       rule = fields["remote"]["properties"]["target_ip"]
-    if rule["type"] == "boolean":
+    if "enum" in rule:
+      if entry not in rule["enum"]:
+        raise ValueError
+    elif rule.get("type") == "boolean":
       if type(entry) is not bool:
         raise ValueError
     elif (type(entry) is not str or len(entry) > rule.get("maxLength", 253)
           or re.fullmatch(rule["pattern"], entry) is None):
+      raise ValueError
+  if value["version"] == 1 and "proxy_topology" in remote:
+    raise ValueError
+  if value["version"] == 2 and "proxy_topology" not in remote:
+    raise ValueError
+  if ("proxy_topology" in remote
+      and {"target_ip", "proxy_ip"} <= remote.keys()):
+    same_node = remote["proxy_ip"] == remote["target_ip"]
+    if (remote["proxy_topology"] == "same-host") != same_node:
       raise ValueError
   if ("public_origin" in remote and "rp_public_origin" in remote
       and remote["public_origin"] != remote["rp_public_origin"]):
@@ -1330,8 +1345,16 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
     remote = (config or {}).get("remote", {})
     required = {"target_user", "target_dns_name", "target_ip", "proxy_ip",
                 "public_origin", "rp_public_origin"}
+    topology = remote.get("proxy_topology")
+    config_version = (config or {}).get("version")
+    invalid_topology = required <= remote.keys() and (
+        (config_version == 1 and remote["target_ip"] == remote["proxy_ip"])
+        or (config_version == 2 and topology == "same-host"
+            and remote["target_ip"] != remote["proxy_ip"])
+        or (config_version == 2 and topology == "separate-host"
+            and remote["target_ip"] == remote["proxy_ip"]))
     if (not required <= remote.keys() or remote.get("route_attested") is not True
-        or remote["target_ip"] == remote["proxy_ip"]
+        or invalid_topology
         or urlsplit(remote["public_origin"]).hostname.endswith(".invalid")):
       raise Rejected("preflight requires matching operator inputs and route-attestation acknowledgement")
 

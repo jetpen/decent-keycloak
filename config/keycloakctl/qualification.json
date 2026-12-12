@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "profile": "qualification",
   "engine": "podman",
   "remote": {
@@ -7,7 +7,8 @@
     "target_dns_name": "ben-x260.example.invalid",
     "target_user": "ben",
     "target_ip": "100.64.0.10",
-    "proxy_ip": "100.64.0.11",
+    "proxy_ip": "100.64.0.10",
+    "proxy_topology": "same-host",
     "public_origin": "https://qualification.example.invalid",
     "rp_public_origin": "https://qualification.example.invalid",
     "route_attested": false
