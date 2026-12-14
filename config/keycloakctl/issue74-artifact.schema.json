@@ -326,14 +326,14 @@
             },
             "public_origin": {
               "type": "string",
-              "description": "Shared public HTTPS origin for Keycloak, the test RP, and App Links. The CLI disregards a single legacy trailing slash only for origin comparison, not for exact-byte hashing.",
+              "description": "Keycloak/RP service HTTPS origin. Runtime-config v3 carries the distinct same-host standard-port Asset Links origin and exact response hash. The CLI disregards a single legacy trailing slash only for origin comparison, not for exact-byte hashing.",
               "maxLength": 267,
               "format": "uri",
               "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/?(?![\\s\\S])"
             },
             "rp_public_origin": {
               "type": "string",
-              "description": "Bare test-RP HTTPS origin. The CLI requires equality with public_origin after removing its optional trailing slash, including any explicitly declared port.",
+              "description": "Bare test-RP service HTTPS origin. The CLI requires equality with public_origin after removing its optional trailing slash, including any explicitly declared port. Runtime-config v1/v2 keep Asset Links on this shared origin; v3 binds the separate association origin in its runtime configuration.",
               "maxLength": 267,
               "format": "uri",
               "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])"

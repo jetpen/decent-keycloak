@@ -6,7 +6,7 @@
 
 Issue #73 needs a reviewed, non-secret description of one disposable environment for Keycloak #66, while Issue #74 supplies the lifecycle CLI. A single mutable “run manifest” would conflate reusable environment facts with run-specific images, operators, cases, time windows, and authorization. It would also risk treating a hash or `--allow-live` flag as proof of owner approval, and could not safely bind a completed build to the exact software later deployed.
 
-At the time this proposal was drafted, the #73 body framed the environment as one run manifest containing run-specific fields. Later owner comments adopted the baseline/projection/run-intent split as the design basis, so this proposal is historical context rather than current issue wording. See the [current shared field-contract status](issue-73-field-contract-status.md) for #73 closure, evidence limits, and the #74/#66 single-origin input contract.
+At the time this proposal was drafted, the #73 body framed the environment as one run manifest containing run-specific fields. Later owner comments adopted the baseline/projection/run-intent split as the design basis, so this proposal is historical context rather than current issue wording. See the [current shared field-contract status](issue-73-field-contract-status.md) for #73 closure, evidence limits, and the owner-adopted versioned origin contract, including runtime-config v3 split origins.
 
 ## Proposed solution and artifact graph
 

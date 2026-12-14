@@ -17,6 +17,8 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -237,9 +239,16 @@ def validate_config(value, profile: str | None) -> None:
     elif (type(entry) is not str or len(entry) > rule.get("maxLength", 253)
           or re.fullmatch(rule["pattern"], entry) is None):
       raise ValueError
-  if value["version"] == 1 and "proxy_topology" in remote:
+  version = value["version"]
+  if version == 1 and ("proxy_topology" in remote or "assetlinks_origin" in remote
+                       or "assetlinks_sha256" in remote):
     raise ValueError
-  if value["version"] == 2 and "proxy_topology" not in remote:
+  if version in (2, 3) and "proxy_topology" not in remote:
+    raise ValueError
+  if version == 2 and ("assetlinks_origin" in remote or "assetlinks_sha256" in remote):
+    raise ValueError
+  if version == 3 and not {"proxy_topology", "public_origin", "rp_public_origin",
+                           "assetlinks_origin", "assetlinks_sha256"} <= remote.keys():
     raise ValueError
   if ("proxy_topology" in remote
       and {"target_ip", "proxy_ip"} <= remote.keys()):
@@ -249,6 +258,21 @@ def validate_config(value, profile: str | None) -> None:
   if ("public_origin" in remote and "rp_public_origin" in remote
       and remote["public_origin"] != remote["rp_public_origin"]):
     raise ValueError
+  if version == 3:
+    service = urlsplit(remote["public_origin"])
+    rp_service = urlsplit(remote["rp_public_origin"])
+    association = urlsplit(remote["assetlinks_origin"])
+    if (service.scheme != "https" or service.netloc != f"{service.hostname}:8443"
+        or rp_service != service or association.scheme != "https"
+        or association.netloc != association.hostname
+        or association.hostname != service.hostname):
+      raise ValueError
+  if "assetlinks_origin" in remote:
+    assetlinks_host = urlsplit(remote["assetlinks_origin"]).hostname
+    service_hosts = {urlsplit(remote[field]).hostname
+                     for field in ("public_origin", "rp_public_origin") if field in remote}
+    if service_hosts and service_hosts != {assetlinks_host}:
+      raise ValueError
 
 
 def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
@@ -278,6 +302,7 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
         or list(validator.iter_errors(projection))
         or list(config_validator.iter_errors(config))):
       raise ValueError
+    validate_config(config, None)
     case_ids = ["LOGIN-01", "TLS-01", "TLS-02", *(f"NEG-{number:02d}" for number in range(1, 8))]
     canonical_projection = json.dumps(
         projection, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
@@ -1287,6 +1312,12 @@ def authorize(phase: str, args) -> None:
     raise Rejected("promote requires --allow-publish on this invocation")
 
 
+def require_live_invocation_authorization(phase: str, args) -> None:
+  if args is None or not getattr(args, "allow_live", False):
+    raise Rejected(f"{phase} requires --allow-live on this invocation")
+  authorize(phase, args)
+
+
 def next_phase(state: dict) -> str | None:
   plan = PLANS[state["profile"]]
   completed = phase_completion(state)
@@ -1343,15 +1374,17 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
   if phase == "preflight" and profile in LIVE_PROFILES:
     validate_sealed_preflight_scope(state, config)
     remote = (config or {}).get("remote", {})
+    config_version = (config or {}).get("version")
     required = {"target_user", "target_dns_name", "target_ip", "proxy_ip",
                 "public_origin", "rp_public_origin"}
+    if config_version == 3:
+      required |= {"assetlinks_origin", "assetlinks_sha256"}
     topology = remote.get("proxy_topology")
-    config_version = (config or {}).get("version")
     invalid_topology = required <= remote.keys() and (
         (config_version == 1 and remote["target_ip"] == remote["proxy_ip"])
-        or (config_version == 2 and topology == "same-host"
+        or (config_version in (2, 3) and topology == "same-host"
             and remote["target_ip"] != remote["proxy_ip"])
-        or (config_version == 2 and topology == "separate-host"
+        or (config_version in (2, 3) and topology == "separate-host"
             and remote["target_ip"] == remote["proxy_ip"]))
     if (not required <= remote.keys() or remote.get("route_attested") is not True
         or invalid_topology
@@ -1359,9 +1392,37 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
       raise Rejected("preflight requires matching operator inputs and route-attestation acknowledgement")
 
 
+TAILSCALE_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def require_tailnet_proxy_ip(value: str | None) -> str:
+  """Return a canonical Tailscale IPv4 or reject before any v3 probe."""
+  try:
+    address = ipaddress.IPv4Address(value)
+  except (ipaddress.AddressValueError, TypeError):
+    raise Rejected("v3 probes require the configured tailnet proxy IPv4") from None
+  if str(address) != value or address not in TAILSCALE_IPV4_NETWORK:
+    raise Rejected("v3 probes require the configured tailnet proxy IPv4")
+  return str(address)
+
+
 class ReadinessDiscoveryAdapter:
-  """Read the operator-routed public OIDC discovery endpoint without redirects."""
+  """Probe origins, optionally pinning v3 traffic to the configured tailnet proxy."""
+  def __init__(self, proxy_ip: str | None = None):
+    self.proxy_ip = proxy_ip
+
+  def check_tls(self, origin: str) -> None:
+    parsed = urlsplit(origin)
+    context = ssl.create_default_context()
+    connect_host = self.proxy_ip or parsed.hostname
+    with socket.create_connection((connect_host, parsed.port or 443), timeout=10) as raw:
+      with context.wrap_socket(raw, server_hostname=parsed.hostname):
+        pass
+
   def fetch(self, url: str) -> tuple[int, bytes]:
+    if self.proxy_ip is not None:
+      return self._fetch_pinned(url)
+
     import urllib.error
     import urllib.request
 
@@ -1376,19 +1437,77 @@ class ReadinessDiscoveryAdapter:
     except urllib.error.HTTPError as response:
       return response.code, b""
 
+  def _fetch_pinned(self, url: str) -> tuple[int, bytes]:
+    import http.client
 
-def verify_readiness_discovery(public_origin: str, adapter=None) -> None:
-  """Require the configured public origin to serve the exact Keycloak issuer."""
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if (parsed.scheme != "https" or not host
+        or parsed.username is not None or parsed.password is not None
+        or parsed.fragment):
+      raise ValueError("pinned readiness fetch requires an HTTPS URL")
+
+    class PinnedHTTPSConnection(http.client.HTTPSConnection):
+      def __init__(self, host: str, port: int, connect_ip: str):
+        self._ssl_context = ssl.create_default_context()
+        self._connect_ip = connect_ip
+        super().__init__(host, port=port, timeout=10, context=self._ssl_context)
+
+      def connect(self) -> None:
+        raw = socket.create_connection((self._connect_ip, self.port),
+                                       timeout=self.timeout)
+        try:
+          self.sock = self._ssl_context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+          raw.close()
+          raise
+
+    path = parsed.path or "/"
+    if parsed.query:
+      path += "?" + parsed.query
+    connection = PinnedHTTPSConnection(host, parsed.port or 443,
+                                        self.proxy_ip)
+    try:
+      connection.request("GET", path, headers={"Connection": "close"})
+      response = connection.getresponse()
+      return response.status, response.read(MAX_REMOTE_OUTPUT_BYTES + 1)
+    finally:
+      connection.close()
+
+
+def verify_readiness_discovery(public_origin: str, adapter=None,
+                              runtime_version: int = 1, *, realm: str | None = None,
+                              args=None, proxy_ip: str | None = None,
+                              phase: str = "verify readiness") -> None:
+  """Require the configured service origin to serve its exact Keycloak issuer."""
+  require_live_invocation_authorization(phase, args)
   if (type(public_origin) is not str or len(public_origin) > 267
-      or public_origin.endswith("/") or ".invalid" in (urlsplit(public_origin).hostname or "")):
-    raise Rejected("verify readiness requires an operator-provided public origin")
-  parsed = urlsplit(public_origin)
+      or public_origin.endswith("/") or type(runtime_version) is not int
+      or runtime_version not in (1, 2, 3)):
+    raise Rejected("verify readiness requires an operator-provided service origin")
+  try:
+    parsed = urlsplit(public_origin)
+  except ValueError:
+    raise Rejected("verify readiness requires an operator-provided service origin") from None
+  if ".invalid" in (parsed.hostname or ""):
+    raise Rejected("verify readiness requires an operator-provided service origin")
   if (parsed.scheme != "https" or not parsed.netloc or parsed.username is not None
-      or parsed.password is not None or parsed.path or parsed.query or parsed.fragment):
-    raise Rejected("verify readiness requires an operator-provided public origin")
-  issuer = public_origin + "/keycloak/realms/master"
+      or parsed.password is not None or parsed.path or parsed.query or parsed.fragment
+      or (runtime_version == 3 and parsed.netloc != f"{parsed.hostname}:8443")):
+    raise Rejected("verify readiness requires an operator-provided service origin")
+  if runtime_version == 3:
+    if type(realm) is not str or re.fullmatch(r"r-[0-9a-f]{32}", realm) is None:
+      raise Rejected("verify readiness requires the run-scoped realm")
+    proxy_ip = require_tailnet_proxy_ip(proxy_ip)
+    issuer = public_origin + "/realms/" + realm
+  else:
+    issuer = public_origin + "/keycloak/realms/master"
   url = issuer + "/.well-known/openid-configuration"
-  adapter = ReadinessDiscoveryAdapter() if adapter is None else adapter
+  if adapter is None:
+    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip if runtime_version == 3 else None)
+  elif (runtime_version == 3 and isinstance(adapter, ReadinessDiscoveryAdapter)
+        and adapter.proxy_ip != proxy_ip):
+    raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
   last_error = "readiness OIDC discovery unavailable"
   for attempt in range(READINESS_DISCOVERY_ATTEMPTS):
     try:
@@ -1418,8 +1537,137 @@ def verify_readiness_discovery(public_origin: str, adapter=None) -> None:
   raise Rejected(last_error)
 
 
+def verify_readiness_service_tls(origin: str, adapter=None, *, args=None,
+                                 proxy_ip: str | None = None,
+                                 phase: str = "preflight") -> None:
+  """Verify service-origin TLS without requesting a Keycloak route."""
+  require_live_invocation_authorization(phase, args)
+  try:
+    parsed = urlsplit(origin)
+  except (TypeError, ValueError):
+    raise Rejected("preflight requires the v3 service HTTPS origin") from None
+  if (type(origin) is not str or len(origin) > 267
+      or parsed.scheme != "https" or not parsed.hostname
+      or parsed.netloc != f"{parsed.hostname}:8443"
+      or parsed.username is not None or parsed.password is not None
+      or parsed.path or parsed.query or parsed.fragment
+      or ".invalid" in parsed.hostname):
+    raise Rejected("preflight requires the v3 service HTTPS origin")
+  proxy_ip = require_tailnet_proxy_ip(proxy_ip)
+  if adapter is None:
+    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip)
+  elif (isinstance(adapter, ReadinessDiscoveryAdapter)
+        and adapter.proxy_ip != proxy_ip):
+    raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
+  try:
+    adapter.check_tls(origin)
+  except (OSError, TimeoutError, UnicodeError, ValueError, TypeError):
+    raise Rejected("preflight service TLS unavailable") from None
+
+
+def verify_readiness_assetlinks(origin: str, expected_sha256: str,
+                                adapter=None, *, args=None,
+                                proxy_ip: str | None = None,
+                                phase: str = "verify readiness") -> None:
+  """Require exact redirect-free bytes at the canonical HTTPS association route."""
+  require_live_invocation_authorization(phase, args)
+  if (type(origin) is not str or len(origin) > 267 or origin.endswith("/")
+      or type(expected_sha256) is not str
+      or re.fullmatch(r"[a-f0-9]{64}", expected_sha256) is None):
+    raise Rejected("verify readiness requires an Asset Links origin and SHA-256")
+  try:
+    parsed = urlsplit(origin)
+  except ValueError:
+    raise Rejected("verify readiness requires standard-port HTTPS Asset Links origin") from None
+  if (parsed.scheme != "https" or not parsed.hostname or parsed.netloc != parsed.hostname
+      or parsed.username is not None or parsed.password is not None
+      or parsed.path or parsed.query or parsed.fragment
+      or ".invalid" in parsed.hostname):
+    raise Rejected("verify readiness requires standard-port HTTPS Asset Links origin")
+  proxy_ip = require_tailnet_proxy_ip(proxy_ip)
+  if adapter is None:
+    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip)
+  elif (isinstance(adapter, ReadinessDiscoveryAdapter)
+        and adapter.proxy_ip != proxy_ip):
+    raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
+  url = origin + "/.well-known/assetlinks.json"
+  last_error = "readiness Asset Links unavailable"
+  for attempt in range(READINESS_DISCOVERY_ATTEMPTS):
+    try:
+      status, body = adapter.fetch(url)
+    except (OSError, TimeoutError, UnicodeError, ValueError, TypeError, RecursionError):
+      last_error = "readiness Asset Links unavailable"
+    else:
+      if type(status) is not int:
+        raise Rejected("readiness Asset Links response is invalid")
+      if 300 <= status < 400:
+        raise Rejected("readiness Asset Links redirect rejected")
+      if status != 200:
+        last_error = "readiness Asset Links HTTP failure"
+      else:
+        if type(body) is not bytes or len(body) > MAX_REMOTE_OUTPUT_BYTES:
+          raise Rejected("readiness Asset Links response is invalid")
+        if sha256(body).hexdigest() != expected_sha256:
+          raise Rejected("readiness Asset Links byte hash mismatch")
+        return
+    if attempt + 1 < READINESS_DISCOVERY_ATTEMPTS:
+      time.sleep(READINESS_DISCOVERY_INTERVAL_SECONDS)
+  raise Rejected(last_error)
+
+
+def verify_readiness_origins(remote: dict, runtime_version: int, adapter=None, *,
+                             args=None, phase: str = "verify readiness",
+                             realm: str | None = None) -> None:
+  """Check preflight TLS or post-config run-scoped v3 routes and Asset Links."""
+  require_live_invocation_authorization(phase, args)
+  if (type(remote) is not dict or type(runtime_version) is not int
+      or runtime_version not in (1, 2, 3)):
+    raise Rejected("readiness requires a valid runtime configuration")
+  service_origin = remote.get("public_origin")
+  if type(service_origin) is not str:
+    raise Rejected("readiness requires a service origin")
+  if runtime_version != 3:
+    verify_readiness_discovery(service_origin, adapter,
+                               runtime_version=runtime_version, args=args,
+                               phase=phase)
+    return
+  association_origin = remote.get("assetlinks_origin")
+  assetlinks_sha256 = remote.get("assetlinks_sha256")
+  if type(association_origin) is not str or type(assetlinks_sha256) is not str:
+    raise Rejected("readiness requires an Asset Links origin and SHA-256")
+  if remote.get("rp_public_origin") != service_origin:
+    raise Rejected("readiness service origin mismatch")
+  try:
+    service = urlsplit(service_origin)
+    association = urlsplit(association_origin)
+  except ValueError:
+    raise Rejected("readiness origin/port binding mismatch") from None
+  if (service.scheme != "https" or service.netloc != f"{service.hostname}:8443"
+      or association.scheme != "https" or association.netloc != association.hostname
+      or association.hostname != service.hostname):
+    raise Rejected("readiness origin/port binding mismatch")
+  proxy_ip = require_tailnet_proxy_ip(remote.get("proxy_ip"))
+  if adapter is None:
+    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip)
+  elif (isinstance(adapter, ReadinessDiscoveryAdapter)
+        and adapter.proxy_ip != proxy_ip):
+    raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
+  if phase == "preflight":
+    verify_readiness_service_tls(service_origin, adapter, args=args,
+                                 proxy_ip=proxy_ip, phase=phase)
+  elif phase == "verify readiness":
+    verify_readiness_discovery(service_origin, adapter, runtime_version=3,
+                               realm=realm, args=args, proxy_ip=proxy_ip,
+                               phase=phase)
+  else:
+    raise Rejected("unsupported v3 readiness probe phase")
+  verify_readiness_assetlinks(association_origin, assetlinks_sha256, adapter,
+                              args=args, proxy_ip=proxy_ip, phase=phase)
+
+
 def perform_readiness_verification(args, state: dict, config: dict, adapter) -> dict:
   """Exercise the owned RP route, but keep unadopted denial policies inconclusive."""
+  require_live_invocation_authorization("verify readiness", args)
   from scripts import issue74_deployment_record
   from scripts import issue74_deploy_plan
   from scripts import issue74_target_lifecycle
@@ -1455,9 +1703,13 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
     if type(remote) is not dict:
       raise ValueError
     origin = remote.get("public_origin")
-    verify_readiness_discovery(origin)
+    verify_readiness_origins(remote, config.get("version", 1), args=args,
+                             phase="verify readiness",
+                             realm="r-" + state["run_id"]
+                             if config.get("version") == 3 else None)
+    issuer_path = "/realms/r-" if config.get("version") == 3 else "/keycloak/realms/r-"
     result = adapter.run_readiness_login(public_origin=origin,
-        issuer=origin + "/keycloak/realms/r-" + state["run_id"],
+        issuer=origin + issuer_path + state["run_id"],
         client_id="c-" + state["run_id"])
     if result != {"status": "authenticated"}:
       raise ValueError
@@ -1592,14 +1844,13 @@ def record_qualification_evidence(args) -> None:
 
 
 def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> None:
+  if phase == "preflight" and state.get("profile") in LIVE_PROFILES:
+    if not getattr(args, "allow_live", False):
+      raise Rejected("preflight requires --allow-live on this invocation")
+    authorize(phase, args)
   guard_phase(phase, state, config)
   if phase == "verify readiness":
-    if config is None or type(config.get("remote")) is not dict:
-      raise Rejected("verify readiness requires --config with public_origin")
-    origin = config["remote"].get("public_origin")
-    verify_readiness_discovery(origin)
-    print("readiness OIDC discovery verified; no phase state changed")
-    return
+    raise Rejected("verify readiness must use the authorized CLI dispatcher")
   if phase == "deploy":
     if args is None:
       raise Rejected("deploy requires --config")
@@ -1614,10 +1865,11 @@ def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> No
       if config is None:
         raise Rejected("preflight requires --config")
       baseline_raw, projection_raw = preflight_artifact_bytes(args, config)
-      perform_preflight(config, baseline_raw)
+      perform_preflight(config, baseline_raw, args=args)
       print(
-          "preflight partial checks passed; proxy route, fixed-port availability, "
-          "public DNS/TLS, and App Links remain unverified")
+          "preflight partial checks passed; fixed-port availability is only a snapshot; "
+          "proxy internals, Android App Links state, RP login, "
+          "and admin/management denial remain unverified")
     if state["profile"] in LOCAL_PROFILES:
       print("preflight passed")
     return
@@ -1685,8 +1937,27 @@ def validate_free_tailnet_ports(output: bytes, target_ip: str) -> None:
       raise Rejected("preflight fixed port unavailable")
 
 
-def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
+def tailscale_status_contains_ip(status: dict, expected_ip: str) -> bool:
+  """Check that an address belongs to the target's current tailnet view."""
+  if type(status) is not dict:
+    return False
+  nodes = [status.get("Self")]
+  peers = status.get("Peer")
+  if type(peers) is dict:
+    nodes.extend(peers.values())
+  for node in nodes:
+    if type(node) is not dict:
+      continue
+    addresses = node.get("TailscaleIPs")
+    if type(addresses) is list and expected_ip in addresses:
+      return True
+  return False
+
+
+def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=None,
+                      *, args=None) -> None:
   """Read-only target identity, fixed-port, and rootless-engine checks."""
+  require_live_invocation_authorization("preflight", args)
   remote = (config or {}).get("remote", {})
   try:
     expected_node_id = parse_json(baseline_raw)["target"]["tailscale_node_id"]
@@ -1742,6 +2013,14 @@ def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
       or node_id != expected_node_id or observed_name != expected_name
       or type(addresses) is not list or target_ip not in addresses):
     raise Rejected("preflight identity mismatch")
+  if (config or {}).get("version") == 3:
+    proxy_ip = require_tailnet_proxy_ip(remote.get("proxy_ip"))
+    topology = remote.get("proxy_topology")
+    if (topology not in ("same-host", "separate-host")
+        or (topology == "same-host" and proxy_ip != target_ip)
+        or (topology == "separate-host" and proxy_ip == target_ip)
+        or not tailscale_status_contains_ip(status, proxy_ip)):
+      raise Rejected("preflight proxy identity mismatch")
 
   listeners = run_remote("ss -H -ltn")
   validate_free_tailnet_ports(listeners.stdout, target_ip)
@@ -1755,6 +2034,10 @@ def perform_preflight(config: dict | None, baseline_raw: bytes) -> None:
       or type(info["host"].get("security")) is not dict
       or info["host"]["security"].get("rootless") is not True):
     raise Rejected("preflight not rootless")
+
+  if (config or {}).get("version") == 3:
+    verify_readiness_origins(remote, 3, origin_adapter, args=args,
+                             phase="preflight")
 
   # This read-only listener snapshot catches current conflicts only; it does not
   # reserve either port or verify proxy ownership, firewall policy, or forwarding.
@@ -2830,11 +3113,10 @@ qualification profile.
 Profile plans available in the phase model (not all phases are implemented):
 {historical_plans}
 
-`preflight` performs local tool/engine checks for local profiles. For readiness
-and qualification, standalone preflight additionally performs existing
-read-only remote target probes after required operator inputs/route attestation;
-it does not mutate remote state and is not approval. `full` does not invoke
-those remote probes.
+`preflight` requires `--allow-live` on every standalone invocation before it
+reads the run manifest; for local profiles this permits only local tool/engine
+checks. For readiness and qualification, standalone preflight additionally
+performs existing read-only remote target probes after required operator inputs/route attestation; it does not mutate remote state and is not approval. `full` does not invoke those remote probes.
 
 Run-intent-bound remote operations are `publish`, `deploy`, `configure`,
 `integration-test`, `verify readiness`, `verify qualification`, and `teardown`.
@@ -4232,12 +4514,19 @@ def main(argv: list[str] | None = None) -> int:
         raise Rejected("verify readiness requires --config")
       initial_state = None
       if phase == "preflight":
+        # Profile selection is stored in the protected run manifest. Authorize
+        # before reading it so an unauthorized caller cannot distinguish a
+        # known run ID from an unknown one.
+        authorize("preflight", args)
         initial_state = read_run(args.run_id)
         if initial_state["profile"] in LIVE_PROFILES:
-          authorize("preflight", args)
           if not getattr(args, "baseline", None) or not getattr(args, "projection", None):
             raise Rejected("preflight requires --baseline and --projection")
       state, config = checked_run(args)
+      if (phase not in ("preflight", "verify readiness")
+          and phase in LIVE_PHASES and config is not None
+          and config.get("version") == 3):
+        raise Rejected("runtime-config v3 remote lifecycle operation is not implemented")
       if phase in ("configure", "teardown"):
         if state["profile"] not in LIVE_PROFILES:
           raise Rejected(f"{phase} requires a readiness or qualification run")

@@ -4,16 +4,19 @@ from __future__ import annotations
 import contextlib
 import datetime
 import http.client
+import jsonschema
 import ipaddress
 import io
 import json
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import patch
 
@@ -44,6 +47,7 @@ class PublicOriginMux:
     self.login_username = USERNAME
     self.login_password = PASSWORD
     self.public_origin = ""
+    self.issuer_path = "/keycloak/realms/readiness"
     outer = self
 
     class Handler(BaseHTTPRequestHandler):
@@ -55,8 +59,8 @@ class PublicOriginMux:
         outer.calls.append(("GET", parsed.path))
         if parsed.path.startswith("/rp/"):
           self._forward("GET", self.path, outer.rp_port)
-        elif parsed.path == "/keycloak/realms/readiness/.well-known/openid-configuration":
-          issuer_url = outer.public_origin + "/keycloak/realms/readiness"
+        elif parsed.path == outer.issuer_path + "/.well-known/openid-configuration":
+          issuer_url = outer.public_origin + outer.issuer_path
           body = json.dumps({
               "issuer": issuer_url,
               "authorization_endpoint": issuer_url + "/protocol/openid-connect/auth",
@@ -64,9 +68,9 @@ class PublicOriginMux:
               "jwks_uri": issuer_url + "/protocol/openid-connect/certs",
           }).encode()
           self._send(200, body, [("Content-Type", "application/json")])
-        elif parsed.path == "/keycloak/realms/readiness/protocol/openid-connect/auth":
+        elif parsed.path == outer.issuer_path + "/protocol/openid-connect/auth":
           outer.auth_cookie = self.headers.get("Cookie", "")
-          issuer_url = outer.public_origin + "/keycloak/realms/readiness"
+          issuer_url = outer.public_origin + outer.issuer_path
           values = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
           if (values.get("client_id") != [outer.issuer.client_id]
               or values.get("response_type") != ["code"]
@@ -85,8 +89,8 @@ class PublicOriginMux:
               '<input type="text" name="username">'
               '<input type="password" name="password"></form>').encode()
           self._send(200, body, [("Content-Type", "text/html; charset=utf-8"),
-              ("Set-Cookie", "KC_AUTH=opaque-session; HttpOnly; Path=/keycloak/realms/readiness")])
-        elif parsed.path == "/keycloak/realms/readiness/protocol/openid-connect/certs":
+              ("Set-Cookie", "KC_AUTH=opaque-session; HttpOnly; Path=" + outer.issuer_path)])
+        elif parsed.path == outer.issuer_path + "/protocol/openid-connect/certs":
           self._forward("GET", "/jwks", outer.issuer.httpd.server_port)
         else:
           self.send_error(404)
@@ -96,7 +100,7 @@ class PublicOriginMux:
         outer.calls.append(("POST", parsed.path))
         if parsed.path.startswith("/rp/"):
           self._forward("POST", self.path, outer.rp_port)
-        elif parsed.path == "/keycloak/realms/readiness/login-actions/authenticate":
+        elif parsed.path == outer.issuer_path + "/login-actions/authenticate":
           outer.form_cookie = self.headers.get("Cookie", "")
           body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
           values = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True)
@@ -112,7 +116,7 @@ class PublicOriginMux:
           self.send_header("Location", outer.issuer.redirect_uri + "?" + query)
           self.send_header("Content-Length", "0")
           self.end_headers()
-        elif parsed.path == "/keycloak/realms/readiness/protocol/openid-connect/token":
+        elif parsed.path == outer.issuer_path + "/protocol/openid-connect/token":
           self._forward("POST", "/token", outer.issuer.httpd.server_port)
         else:
           self.send_error(404)
@@ -237,6 +241,29 @@ class ReadinessDriverTest(unittest.TestCase):
         ("GET", "/keycloak/realms/readiness/protocol/openid-connect/certs"),
     ]
     self.assertEqual(expected, self.mux.calls)
+
+  def test_synthetic_browser_login_uses_v3_run_realm_without_master(self):
+    run_realm = "r-" + "a" * 32
+    issuer_path = "/realms/" + run_realm
+    self.mux.issuer_path = issuer_path
+    self.issuer.issuer = self.mux.public_origin + issuer_path
+    self.rp.config = FixtureConfig(self.issuer.issuer, self.issuer.client_id,
+        redirect_path="/callback", public_origin=self.mux.public_origin,
+        route_prefix="/rp")
+
+    with patch("ssl._create_default_https_context",
+               side_effect=self._unverified_tls_context):
+      result = run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+
+    self.assertEqual({"status": "authenticated"}, result)
+    self.assertEqual(1, self.rp.session_count)
+    self.assertEqual(1, len(self.issuer.token_requests))
+    self.assertIn(("GET", issuer_path + "/.well-known/openid-configuration"),
+                  self.mux.calls)
+    self.assertIn(("GET", "/rp/callback"), self.mux.calls)
+    self.assertNotIn(("GET", "/realms/master/.well-known/openid-configuration"),
+                     self.mux.calls)
 
   def test_refuses_cross_origin_issuer_without_disclosing_configuration(self):
     other = "https://other.example.invalid/keycloak/realms/readiness"
@@ -374,10 +401,12 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
 class ReadinessDispatchTest(unittest.TestCase):
   def test_public_verify_command_persists_readiness_only_inconclusive_record(self):
     run_id = "a" * 32
-    origin = "https://readiness.example"
+    origin = "https://readiness.example:8443"
+    association_origin = "https://readiness.example"
     state = {"run_id": run_id, "profile": "readiness", "completed": []}
-    config = {"version": 1, "profile": "readiness", "engine": "podman",
-        "remote": {"public_origin": origin}}
+    config = {"version": 3, "profile": "readiness", "engine": "podman",
+        "remote": {"public_origin": origin, "rp_public_origin": origin,
+            "assetlinks_origin": association_origin, "assetlinks_sha256": "0" * 64}}
     intent = {"schema_version": 5, "run_id": run_id}
     intent_raw = keycloakctl_cli.canonical_json(intent)
     deployment_record = {"run_id": run_id, "resources": []}
@@ -421,7 +450,7 @@ class ReadinessDispatchTest(unittest.TestCase):
             patch("scripts.issue74_deploy_plan.read_plan", return_value={"plan": "fixture"}),
             patch("scripts.issue74_target_lifecycle.deployed_from_journal",
                   return_value={"network_id": "net-readiness"}),
-            patch.object(keycloakctl_cli, "verify_readiness_discovery") as discovery,
+            patch.object(keycloakctl_cli, "verify_readiness_origins") as origins,
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
         result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
             "--config", str(config_path), "--allow-live"])
@@ -441,10 +470,14 @@ class ReadinessDispatchTest(unittest.TestCase):
                        output.getvalue())
       self.assertEqual("error: readiness incomplete; sanitized record is inconclusive\n",
                        errors.getvalue())
-      discovery.assert_called_once_with(origin)
+      origins.assert_called_once()
+      self.assertEqual((config["remote"], 3), origins.call_args.args)
+      self.assertEqual("verify readiness", origins.call_args.kwargs["phase"])
+      self.assertEqual("r-" + run_id, origins.call_args.kwargs["realm"])
+      self.assertTrue(origins.call_args.kwargs["args"].allow_live)
       self.assertEqual([("ownership", run_id),
           ("resource", "network", "issue74-" + run_id),
-          ("login", origin, origin + "/keycloak/realms/r-" + run_id, "c-" + run_id)],
+          ("login", origin, origin + "/realms/r-" + run_id, "c-" + run_id)],
           adapter.calls)
       evidence_path = run_dir / "readiness-record.json"
       evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -459,6 +492,501 @@ class ReadinessDispatchTest(unittest.TestCase):
       self.assertEqual(0o600, evidence_path.stat().st_mode & 0o777)
       self.assertNotIn(USERNAME, evidence_path.read_text(encoding="utf-8"))
       self.assertNotIn(PASSWORD, evidence_path.read_text(encoding="utf-8"))
+
+
+class SplitOriginPreflightTest(unittest.TestCase):
+  SERVICE_ORIGIN = "https://ben-x260.tailca8b51.ts.net:8443"
+  ASSOCIATION_ORIGIN = "https://ben-x260.tailca8b51.ts.net"
+  ASSETLINKS = b'[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.decentwallet.wallet.client.qualification","sha256_cert_fingerprints":["47:C2:4A:98:50:ED:B6:2A:3C:35:D0:80:7B:85:E2:47:B8:73:D1:75:22:16:53:6B:97:90:82:81:AC:E0:EF:66"]}}]'
+
+  def test_v3_config_schema_enforces_role_specific_https_ports(self):
+    validator = jsonschema.Draft202012Validator(keycloakctl_cli.config_schema())
+    config = {"version": 3, "profile": "readiness", "engine": "podman",
+        "remote": {"proxy_topology": "same-host",
+            "public_origin": self.SERVICE_ORIGIN,
+            "rp_public_origin": self.SERVICE_ORIGIN,
+            "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+            "assetlinks_sha256": "0" * 64}}
+    self.assertEqual([], list(validator.iter_errors(config)))
+    for field, value in (("public_origin", "https://ben-x260.tailca8b51.ts.net"),
+                         ("public_origin", "https://ben-x260.tailca8b51.ts.net:9443"),
+                         ("rp_public_origin", "https://ben-x260.tailca8b51.ts.net:443"),
+                         ("assetlinks_origin", "https://ben-x260.tailca8b51.ts.net:443")):
+      with self.subTest(field=field, value=value):
+        candidate = json.loads(json.dumps(config))
+        candidate["remote"][field] = value
+        self.assertTrue(list(validator.iter_errors(candidate)))
+
+  def test_v3_http_probes_pin_the_tailnet_proxy_and_ignore_environment_proxies(self):
+    class FakeSocket:
+      def __init__(self):
+        self.request_bytes = bytearray()
+        self.response = io.BytesIO(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+
+      def settimeout(self, _timeout):
+        pass
+
+      def sendall(self, data):
+        self.request_bytes.extend(data)
+
+      def makefile(self, _mode, _buffering=None):
+        return self.response
+
+      def close(self):
+        pass
+
+      def __enter__(self):
+        return self
+
+      def __exit__(self, *_args):
+        self.close()
+
+    class FakeTLSContext:
+      verify_mode = ssl.CERT_REQUIRED
+      check_hostname = True
+
+      def __init__(self):
+        self.server_names = []
+
+      def wrap_socket(self, raw, server_hostname):
+        self.server_names.append(server_hostname)
+        return raw
+
+    connections = []
+    sockets = []
+    context = FakeTLSContext()
+
+    def connect(address, **_kwargs):
+      connections.append(address)
+      raw = FakeSocket()
+      sockets.append(raw)
+      return raw
+
+    adapter = keycloakctl_cli.ReadinessDiscoveryAdapter(proxy_ip="100.64.0.10")
+    with (patch.object(keycloakctl_cli.socket, "create_connection", side_effect=connect),
+          patch.object(keycloakctl_cli.socket, "getaddrinfo",
+                       side_effect=AssertionError("origin DNS resolution used")),
+          patch.object(keycloakctl_cli.ssl, "create_default_context", return_value=context),
+          patch.dict("os.environ", {"HTTPS_PROXY": "http://198.51.100.8:8080",
+                                    "https_proxy": "http://198.51.100.8:8080",
+                                    "NO_PROXY": ""})):
+      adapter.check_tls(self.SERVICE_ORIGIN)
+      status, body = adapter.fetch(self.ASSOCIATION_ORIGIN
+                                   + "/.well-known/assetlinks.json")
+
+    self.assertEqual([("100.64.0.10", 8443), ("100.64.0.10", 443)], connections)
+    self.assertEqual(["ben-x260.tailca8b51.ts.net"] * 2, context.server_names)
+    self.assertEqual((200, b"[]"), (status, body))
+    self.assertIn(b"GET /.well-known/assetlinks.json HTTP/1.1", sockets[1].request_bytes)
+    self.assertIn(b"Host: ben-x260.tailca8b51.ts.net", sockets[1].request_bytes)
+
+  def test_direct_origin_probe_requires_invocation_authorization_before_adapter(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    adapter = Adapter()
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "proxy_ip": "100.64.0.10"}
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "--allow-live"):
+      keycloakctl_cli.verify_readiness_origins(remote, 3, adapter)
+    self.assertEqual([], adapter.calls)
+
+  def test_direct_discovery_and_assetlinks_probes_require_authorization(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    adapter = Adapter()
+    probes = (
+        lambda: keycloakctl_cli.verify_readiness_discovery(
+            self.SERVICE_ORIGIN, adapter, runtime_version=3,
+            realm="r-" + "a" * 32),
+        lambda: keycloakctl_cli.verify_readiness_assetlinks(
+            self.ASSOCIATION_ORIGIN, sha256(self.ASSETLINKS).hexdigest(), adapter),
+    )
+    for probe in probes:
+      with self.subTest(probe=probe):
+        with self.assertRaisesRegex(keycloakctl_cli.Rejected, "--allow-live"):
+          probe()
+        self.assertEqual([], adapter.calls)
+
+  def test_direct_v3_helpers_require_a_pinned_tailnet_proxy_before_probing(self):
+    args = SimpleNamespace(allow_live=True)
+    realm = "r-" + "a" * 32
+    probes = (
+        lambda: keycloakctl_cli.verify_readiness_discovery(
+            self.SERVICE_ORIGIN, runtime_version=3, realm=realm, args=args),
+        lambda: keycloakctl_cli.verify_readiness_assetlinks(
+            self.ASSOCIATION_ORIGIN, "0" * 64, args=args),
+        lambda: keycloakctl_cli.verify_readiness_service_tls(
+            self.SERVICE_ORIGIN, args=args),
+        lambda: keycloakctl_cli.verify_readiness_assetlinks(
+            self.ASSOCIATION_ORIGIN, "0" * 64,
+            keycloakctl_cli.ReadinessDiscoveryAdapter(), args=args,
+            proxy_ip="100.64.0.10"),
+    )
+    for probe in probes:
+      with self.subTest(probe=probe):
+        with self.assertRaisesRegex(keycloakctl_cli.Rejected, "tailnet proxy IPv4"):
+          probe()
+
+  def test_v3_runtime_origin_validator_rejects_cross_host_binding_before_probe(self):
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        return 200, b"{}"
+
+    adapter = Adapter()
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": "https://other.tailca8b51.ts.net",
+        "assetlinks_sha256": "0" * 64,
+        "proxy_ip": "100.64.0.10"}
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "origin/port binding mismatch"):
+      keycloakctl_cli.verify_readiness_origins(
+          remote, 3, adapter, args=SimpleNamespace(allow_live=True))
+    self.assertEqual([], adapter.calls)
+
+  def test_v3_origin_probes_reject_missing_or_non_tailnet_proxy_ip(self):
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def check_tls(self, origin):
+        self.calls.append(("tls", origin))
+
+      def fetch(self, url):
+        self.calls.append(("fetch", url))
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    for proxy_ip in (None, "203.0.113.25"):
+      with self.subTest(proxy_ip=proxy_ip):
+        adapter = Adapter()
+        remote = {"public_origin": self.SERVICE_ORIGIN,
+            "rp_public_origin": self.SERVICE_ORIGIN,
+            "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+            "assetlinks_sha256": "0" * 64}
+        if proxy_ip is not None:
+          remote["proxy_ip"] = proxy_ip
+        with self.assertRaisesRegex(keycloakctl_cli.Rejected, "tailnet proxy IPv4"):
+          keycloakctl_cli.verify_readiness_origins(
+              remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+              phase="preflight")
+        self.assertEqual([], adapter.calls)
+
+  def test_direct_preflight_requires_authorization_before_tools_or_probes(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    adapter = Adapter()
+    remote = {"target_host": "ben-x260", "target_dns_name": "ben-x260.tailca8b51.ts.net",
+        "target_user": "ben", "target_ip": "100.64.0.10", "proxy_ip": "100.64.0.10",
+        "proxy_topology": "same-host", "public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN, "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest()}
+    config = {"version": 3, "profile": "readiness", "remote": remote}
+    baseline = keycloakctl_cli.canonical_json({"target": {"tailscale_node_id": "node-1"}})
+
+    def fake_run(arguments, **_kwargs):
+      command = arguments[-1]
+      if command == "tailscale status --json":
+        output = keycloakctl_cli.canonical_json({"Self": {"ID": "node-1",
+            "DNSName": "ben-x260.tailca8b51.ts.net.", "TailscaleIPs": ["100.64.0.10"]}})
+      elif command == "ss -H -ltn":
+        output = b""
+      elif command == "podman info --format json":
+        output = keycloakctl_cli.canonical_json({"host": {"security": {"rootless": True}}})
+      else:
+        output = b"tool version\\n"
+      return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr=b"")
+
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name) as tool,
+          patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run) as run):
+      with self.assertRaisesRegex(keycloakctl_cli.Rejected, "preflight requires --allow-live"):
+        keycloakctl_cli.perform_preflight(config, baseline, origin_adapter=adapter)
+    tool.assert_not_called()
+    run.assert_not_called()
+    self.assertEqual([], adapter.calls)
+
+  def test_direct_readiness_verification_requires_authorization_before_intent_read(self):
+    args = SimpleNamespace(allow_live=False)
+    with patch.object(keycloakctl_cli, "publish_target_and_intent") as intent_read:
+      failure = None
+      try:
+        keycloakctl_cli.perform_readiness_verification(
+            args, {"profile": "readiness", "run_id": "run"}, {}, object())
+      except Exception as error:
+        failure = error
+      intent_read.assert_not_called()
+      self.assertIsInstance(failure, keycloakctl_cli.Rejected)
+      self.assertIn("verify readiness requires --allow-live", str(failure))
+
+  def test_v3_preflight_checks_service_tls_and_exact_assetlinks_bytes_without_master(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def check_tls(self, origin):
+        self.calls.append(("tls", origin))
+
+      def fetch(self, url):
+        self.calls.append(("fetch", url))
+        if url == (SplitOriginPreflightTest.ASSOCIATION_ORIGIN
+                   + "/.well-known/assetlinks.json"):
+          return 200, SplitOriginPreflightTest.ASSETLINKS
+        return 404, b""
+
+    adapter = Adapter()
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "proxy_ip": "100.64.0.10"}
+
+    keycloakctl_cli.verify_readiness_origins(
+        remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+        phase="preflight")
+
+    self.assertEqual([
+        ("tls", self.SERVICE_ORIGIN),
+        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
+        adapter.calls)
+
+  def test_v3_readiness_probes_only_the_configured_run_realm(self):
+    from hashlib import sha256
+
+    run_realm = "r-" + "a" * 32
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        if url == (SplitOriginPreflightTest.SERVICE_ORIGIN + "/realms/"
+                   + run_realm + "/.well-known/openid-configuration"):
+          return 200, keycloakctl_cli.canonical_json({"issuer":
+              SplitOriginPreflightTest.SERVICE_ORIGIN + "/realms/" + run_realm})
+        if url == (SplitOriginPreflightTest.ASSOCIATION_ORIGIN
+                   + "/.well-known/assetlinks.json"):
+          return 200, SplitOriginPreflightTest.ASSETLINKS
+        return 404, b""
+
+    adapter = Adapter()
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "proxy_ip": "100.64.0.10"}
+
+    keycloakctl_cli.verify_readiness_origins(
+        remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+        realm=run_realm)
+
+    self.assertEqual([
+        self.SERVICE_ORIGIN + "/realms/" + run_realm
+            + "/.well-known/openid-configuration",
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json"], adapter.calls)
+    self.assertNotIn(self.SERVICE_ORIGIN
+                     + "/realms/master/.well-known/openid-configuration", adapter.calls)
+
+  def test_v3_readiness_rejects_master_realm_before_any_probe(self):
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        return 200, b"{}"
+
+    adapter = Adapter()
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "run-scoped realm"):
+      keycloakctl_cli.verify_readiness_discovery(
+          self.SERVICE_ORIGIN, adapter, runtime_version=3, realm="master",
+          args=SimpleNamespace(allow_live=True))
+    self.assertEqual([], adapter.calls)
+
+  def test_v3_preflight_fails_closed_when_service_tls_is_unavailable(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def check_tls(self, origin):
+        self.calls.append(("tls", origin))
+        raise TimeoutError
+
+      def fetch(self, url):
+        self.calls.append(("fetch", url))
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    adapter = Adapter()
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "proxy_ip": "100.64.0.10"}
+
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "service TLS unavailable"):
+      keycloakctl_cli.verify_readiness_origins(
+          remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+          phase="preflight")
+
+    self.assertEqual([("tls", self.SERVICE_ORIGIN)], adapter.calls)
+
+  def test_remote_preflight_wires_both_origin_probes_after_readonly_target_checks(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def check_tls(self, origin):
+        self.calls.append(("tls", origin))
+
+      def fetch(self, url):
+        self.calls.append(("fetch", url))
+        return 200, SplitOriginPreflightTest.ASSETLINKS
+
+    adapter = Adapter()
+    remote = {"target_host": "ben-x260", "target_dns_name": "ben-x260.tailnet.ts.net",
+        "target_user": "ben", "target_ip": "100.64.0.10", "proxy_ip": "100.64.0.10",
+        "proxy_topology": "same-host", "public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN, "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(), "route_attested": True}
+    config = {"version": 3, "profile": "readiness", "remote": remote}
+    baseline = keycloakctl_cli.canonical_json({"target": {"tailscale_node_id": "node-1"}})
+
+    def fake_run(arguments, **_kwargs):
+      command = arguments[-1]
+      if command == "tailscale status --json":
+        output = keycloakctl_cli.canonical_json({"Self": {"ID": "node-1",
+            "DNSName": "ben-x260.tailnet.ts.net.", "TailscaleIPs": ["100.64.0.10"]}})
+      elif command == "ss -H -ltn":
+        output = b""
+      elif command == "podman info --format json":
+        output = keycloakctl_cli.canonical_json({"host": {"security": {"rootless": True}}})
+      else:
+        output = b"tool version\\n"
+      return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr=b"")
+
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+          patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run)):
+      keycloakctl_cli.perform_preflight(
+          config, baseline, origin_adapter=adapter,
+          args=SimpleNamespace(allow_live=True))
+
+    self.assertEqual([
+        ("tls", self.SERVICE_ORIGIN),
+        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
+        adapter.calls)
+
+    unlisted_proxy_adapter = Adapter()
+    separate_host_remote = {**remote, "proxy_ip": "100.64.0.11",
+                            "proxy_topology": "separate-host"}
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+          patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run)):
+      with self.assertRaisesRegex(keycloakctl_cli.Rejected, "proxy identity mismatch"):
+        keycloakctl_cli.perform_preflight(
+            {"version": 3, "profile": "readiness", "remote": separate_host_remote},
+            baseline, origin_adapter=unlisted_proxy_adapter,
+            args=SimpleNamespace(allow_live=True))
+    self.assertEqual([], unlisted_proxy_adapter.calls)
+
+    def fake_run_with_proxy_peer(arguments, **kwargs):
+      result = fake_run(arguments, **kwargs)
+      if arguments[-1] == "tailscale status --json":
+        status = json.loads(result.stdout)
+        status["Peer"] = {"proxy-node": {"TailscaleIPs": ["100.64.0.11"]}}
+        return subprocess.CompletedProcess(arguments, 0,
+            stdout=keycloakctl_cli.canonical_json(status), stderr=b"")
+      return result
+
+    listed_proxy_adapter = Adapter()
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+          patch.object(keycloakctl_cli, "run_bounded_subprocess",
+                       side_effect=fake_run_with_proxy_peer)):
+      keycloakctl_cli.perform_preflight(
+          {"version": 3, "profile": "readiness", "remote": separate_host_remote},
+          baseline, origin_adapter=listed_proxy_adapter,
+          args=SimpleNamespace(allow_live=True))
+    self.assertEqual([
+        ("tls", self.SERVICE_ORIGIN),
+        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
+        listed_proxy_adapter.calls)
+
+  def test_v3_preflight_rejects_assetlinks_byte_mismatch_and_redirect(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self, assetlinks):
+        self.assetlinks = assetlinks
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        if url.endswith("/realms/r-" + "a" * 32 + "/.well-known/openid-configuration"):
+          return 200, keycloakctl_cli.canonical_json({"issuer":
+              SplitOriginPreflightTest.SERVICE_ORIGIN + "/realms/r-" + "a" * 32})
+        return self.assetlinks
+
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "proxy_ip": "100.64.0.10"}
+    for outcome, expected_error in (((200, self.ASSETLINKS + b" "), "byte hash mismatch"),
+                                    ((302, b""), "redirect rejected")):
+      adapter = Adapter(outcome)
+      with self.assertRaisesRegex(keycloakctl_cli.Rejected, expected_error):
+        keycloakctl_cli.verify_readiness_origins(
+            remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+            realm="r-" + "a" * 32)
+      self.assertEqual(2, len(adapter.calls))
+
+  def test_v3_origin_config_rejects_missing_or_malformed_assetlinks_digest(self):
+    base = {"version": 3, "profile": "readiness", "engine": "podman",
+        "remote": {"proxy_topology": "same-host",
+            "public_origin": self.SERVICE_ORIGIN,
+            "rp_public_origin": self.SERVICE_ORIGIN,
+            "assetlinks_origin": self.ASSOCIATION_ORIGIN}}
+    for digest in (None, "f" * 63, "g" * 64):
+      config = json.loads(json.dumps(base))
+      if digest is not None:
+        config["remote"]["assetlinks_sha256"] = digest
+      with self.subTest(digest=digest):
+        with self.assertRaises((ValueError, keycloakctl_cli.Rejected)):
+          keycloakctl_cli.validate_config(config, "readiness")
 
 
 if __name__ == "__main__":
