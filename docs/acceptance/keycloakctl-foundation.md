@@ -12,34 +12,37 @@ required owner-held artifacts remain outstanding. Fake-adapter/local tests do
 not qualify those gates. Issue #74 must remain open until its acceptance
 criteria are verified and the issue is explicitly closed.
 
-Run `./keycloakctl --help` with Python 3.11.13. For the local Java test phase, make
-Java 21 and Maven available on `PATH`. The launcher finds its repository from
+Run `mise exec -- ./keycloakctl --help` with Python 3.11.13. The repository `.mise.toml`
+pins CPython 3.11.13 and Java 21 for local acceptance. After trusting/installing
+the declared tools once (`mise trust`; `mise install`), run commands through
+`mise exec --` so both the CLI and its child processes use the repository-selected
+toolchain. The launcher finds its repository from
 its own location, including when invoked outside the checkout. Explicit `--config`
-paths are relative to the caller. The legacy `scripts/lifecycle.py` entrypoint and its obsolete compatibility/private-runner suites have been retired after migration of active callers, tests, docs, and CI. Retired legacy interfaces include old profiles, plans, run/promote compatibility, and old remote-host execution. Private immediate per-run image cleanup is superseded by the explicit operator-invoked, age-based `./keycloakctl images cleanup` command; acceptance profiles retain built images and do not remove them automatically. `acceptance` owns the ordered Maven package, Surefire validation, provider-service-registration, Python-test, Python-compile, image build/smoke, and diff-check stages used locally and by PR CI. Use `./keycloakctl acceptance --profile offline` locally or `--profile ci` in PR CI. The internal `scripts.keycloakctl_local_gates` commands remain available only to their owning CLI/tests. Criterion 2 remains unchecked in the live Issue #74 pending PR review/merge. Acceptance writes a keycloakctl-owned durable receipt.
+paths are relative to the caller. The legacy `scripts/lifecycle.py` entrypoint and its obsolete compatibility/private-runner suites have been retired after migration of active callers, tests, docs, and CI. Retired legacy interfaces include old profiles, plans, run/promote compatibility, and old remote-host execution. Private immediate per-run image cleanup is superseded by the explicit operator-invoked, age-based `mise exec -- ./keycloakctl images cleanup` command; acceptance profiles retain built images and do not remove them automatically. `acceptance` owns the ordered Maven package, Surefire validation, provider-service-registration, Python-test, Python-compile, image build/smoke, and diff-check stages used locally and by PR CI. Use `mise exec -- ./keycloakctl acceptance --profile offline` locally; PR CI invokes `./keycloakctl acceptance --profile ci` with Python and Java supplied by its setup actions. The internal `scripts.keycloakctl_local_gates` commands remain available only to their owning CLI/tests. The live Issue #74 body records criteria 1, 2, and 4 complete based on previously accepted evidence; criteria 3 and 5–10 remain open. Issue #74 remains open because other criteria lack evidence. Acceptance writes a keycloakctl-owned durable receipt.
 
-The `acceptance --profile offline` command is the local entry point; PR CI uses `acceptance --profile ci`. Both profiles perform local preflight, Maven/Surefire and canonical Python checks, provider registration, both local image builds and smokes, diff-check, and sanitized source-bound receipt writing. They retain the built local images and record cleanup as `not_run`; image retention cleanup is a separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke runs the configured image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed rejection response, and shuts down without issuer access. This is startup evidence, not an RP server/browser flow or qualification. The PR workflow invokes `./keycloakctl acceptance --profile ci`. Resolver provenance receipts and live/remote phases remain open; this does not complete Issue #74.
+The `acceptance --profile offline` command is the local entry point; PR CI uses `acceptance --profile ci`. Both profiles perform local preflight, Maven/Surefire and canonical Python checks, provider registration, both local image builds and smokes, diff-check, and sanitized source-bound receipt writing. They retain the built local images and record cleanup as `not_run`; image retention cleanup is a separate explicit `mise exec -- ./keycloakctl images cleanup` action. The RP fixture smoke runs the configured image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed rejection response, and shuts down without issuer access. This is startup evidence, not an RP server/browser flow or qualification. The PR workflow invokes `./keycloakctl acceptance --profile ci`. Resolver provenance receipts and live/remote phases remain open; this does not complete Issue #74.
 
 ## Local commands
 
 ```sh
-./keycloakctl validate-config --config config/keycloakctl/readiness.json
-dev_id=$(./keycloakctl setup --profile dev --config config/keycloakctl/dev.json)
+mise exec -- ./keycloakctl validate-config --config config/keycloakctl/readiness.json
+dev_id=$(mise exec -- ./keycloakctl setup --profile dev --config config/keycloakctl/dev.json)
 # Run the currently migrated local acceptance stages through keycloakctl.
-./keycloakctl acceptance --profile offline
+mise exec -- ./keycloakctl acceptance --profile offline
 # The canonical CI caller uses the same named profile through keycloakctl.
-./keycloakctl setup --run-id "$dev_id"
+mise exec -- ./keycloakctl setup --run-id "$dev_id"
 # Fetches locked prerequisites on the host; `--network=none` disables build-step networking, not base-image acquisition.
-./keycloakctl build --run-id "$dev_id" --config config/keycloakctl/dev.json
-./keycloakctl test --run-id "$dev_id" --config config/keycloakctl/dev.json
+mise exec -- ./keycloakctl build --run-id "$dev_id" --config config/keycloakctl/dev.json
+mise exec -- ./keycloakctl test --run-id "$dev_id" --config config/keycloakctl/dev.json
 # Set this to the lowercase SHA-256 of the exact owner-supplied baseline bytes.
 : "${BASELINE_SHA256:?set to the exact baseline-byte SHA-256}"
 BASELINE_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/keycloakctl/baselines/${BASELINE_SHA256}.json"
 # The ten-case projection is the public checked-in canonical source-bound artifact.
 PROJECTION_FILE="config/keycloakctl/issue66-case-projection.json"
 : "${RUN_PLAN_FILE:?set to the restricted per-run plan JSON}"
-./keycloakctl full --profile dev --new-run --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
+mise exec -- ./keycloakctl full --profile dev --new-run --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
 # Set full_id to the ID printed by full --new-run.
-./keycloakctl full --profile dev --run-id "$full_id" --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
+mise exec -- ./keycloakctl full --profile dev --run-id "$full_id" --config config/keycloakctl/dev.json --baseline "$BASELINE_FILE" --projection "$PROJECTION_FILE" --run-plan "$RUN_PLAN_FILE"
 ```
 
 Use the ID printed by the corresponding setup or `full --new-run`. `setup` with
@@ -101,9 +104,11 @@ against someone who can rewrite run data. Keep `target/keycloakctl/runs/` and
 
 [The closed schema](../../config/keycloakctl/config.schema.json) and the four
 examples cover `dev`, `ci`, `readiness`, and `qualification`. `dev` and `ci`
-remain version 1 local profiles; the live examples use version 2 and explicitly
-declare `same-host` with synthetic equal Tailscale IPs. They remain unready:
-their `.invalid` origins and `route_attested: false` are intentional. Without a config,
+remain version 1 local profiles. The live examples use runtime-config version 3,
+preserve the explicit `same-host` topology with synthetic equal Tailscale IPs,
+and bind separate service (`:8443`) and Asset Links (standard HTTPS 443) origins.
+They remain unready: their `.invalid` origins and `route_attested: false` are
+intentional. Without a config,
 `setup` defaults to `dev` (Podman); `ci` defaults to Docker. `--profile`, if
 supplied with a config, must match it. The CLI also rejects duplicate JSON keys,
 floating-point spellings, non-finite numbers, non-UTF-8 input and files over 8 KiB.
@@ -139,9 +144,59 @@ exactly `true`. Probe output is
 not printed, no images are built/pulled/run/removed, no Tailscale command is
 invoked, and no run state is written. Success prints only `preflight passed`.
 
-## Single public HTTPS/App Link origin (Issue #74 input contract)
+## Versioned HTTPS origins (Issue #74 input contract)
 
-For either live profile, preflight requires both runtime origin fields, a baseline
+Runtime-config v1 and v2 preserve their existing shared-origin contracts. Version 3
+retains `public_origin` and `rp_public_origin` (required to match exactly), adds
+`assetlinks_origin` on the exact same hostname with no explicit port, and requires
+`assetlinks_sha256`, the lowercase SHA-256 of the exact expected
+`/.well-known/assetlinks.json` response bytes. The CLI never infers, strips, or
+normalizes ports. The Asset Links origin therefore denotes standard HTTPS port
+443 separately from the service listener. The digest is part of the exact
+runtime-config bytes bound by the baseline; the example digest is a placeholder
+and must be replaced with the reviewed expected file digest.
+
+For the adopted split-origin design, the run-scoped Keycloak realm is served
+directly under `/realms/`, the RP under `/rp/` with callback `/rp/callback`, and
+`/.well-known/assetlinks.json` is served at the association origin root. V3
+read-only preflight performs a certificate- and hostname-validated TLS handshake
+on the service origin without requesting a Keycloak route, and fetches the exact
+Asset Links route without following redirects; the response must match
+`assetlinks_sha256` byte-for-byte by SHA-256. Both v3 probes connect directly to
+`remote.proxy_ip`, which must be a canonical Tailscale IPv4 present in the target's
+current `tailscale status --json` Self/Peer view; same-host mode binds it to the
+target IP, while separate-host mode requires a listed peer. The configured
+origin hostname remains the TLS SNI/certificate identity and HTTP Host value, but
+v3 probes do not resolve that hostname or consult environment proxy settings.
+This pins network traffic to the reviewed tailnet proxy address without
+weakening hostname verification. After configuration,
+`verify readiness` checks discovery at the exact run realm
+`<service-origin>/realms/r-<run-id>/.well-known/openid-configuration`, then
+exercises the RP `/rp/login` to `/rp/callback` Code + PKCE flow. The Master realm
+is not a public route. These checks do not inspect proxy internals or establish
+Android domain verification. A valid config is not operational authorization or
+readiness evidence.
+
+## Owner-attested environment inputs
+
+Treat an existing owner attestation for an environment input as current until
+concrete contradictory evidence, a known configuration change, or an explicit
+expiry/freshness rule indicates drift. Do not request routine re-attestation
+solely because time has passed. Refresh only the affected value after a failed
+access/test, observed configuration drift, an owner-reported change, or an
+applicable explicit expiry.
+
+Preserve exact owner responses in restricted durable storage outside the
+repository. Public docs and tracker updates may carry sanitized status only.
+Label owner-reported values separately from independent readback; do not
+upgrade them to independently verified facts. Attestations do not establish
+readiness or authorize operations.
+
+## Legacy shared-origin live contract (Issue #74 input contract)
+
+The remaining shared-origin instructions in this section apply only to legacy
+runtime-config v1/v2; they do not override the adopted v3 split-origin routes.
+For v1/v2 live profiles, preflight requires both runtime origin fields, a baseline
 and projection, a valid configured Tailscale SSH user, the exact expected
 Tailscale `Self.DNSName` (`target_dns_name`, no trailing dot), topology-consistent
 target/proxy Tailscale IPv4 addresses (version 1 requires distinct IPs; version 2
@@ -163,8 +218,10 @@ admin and management denial remain `inconclusive`: the accepted route/status
 policy has not been adopted, so the command does not guess. It does not verify
 the route's full behavior or App Links response.
 
-The operator supplies DNS/TLS for the public HTTPS origin and preconfigures a
-proxy that routes privately over the tailnet to `ben-x260` by default. The fixed
+The operator supplies valid TLS for the private tailnet HTTPS origins and
+preconfigures a proxy that routes privately over the tailnet to `ben-x260` by
+default. Public DNS, public-network reachability, and Funnel are deferred to #116
+and are not current development/testing/acceptance requirements. The fixed
 backend listeners are `TAILSCALE_IP:18080` (Keycloak) and `TAILSCALE_IP:18081` (RP),
 with one active run at a time. Host firewall/proxy ACLs must allow only the
 attested proxy tailnet source to reach those listeners. The operator signs off
@@ -250,7 +307,7 @@ canonical UTC date-time syntax and `date-time` format, but Draft 2020-12 treats 
 a format checker to reject invalid calendar dates. This CLI does so, and checks
 chronology at runtime with exact fractional precision.
 
-The standalone `./keycloakctl wallet-login-qualification --run-id RUN_ID --allow-live` capability is separate from `full` and the fixed ten-case #66 qualification profile. It requires a persisted, write-once `wallet-login-run-intent.json` whose closed scope binds the exact 13 gates, operation, local-Podman target, config, same-run build/test receipts, immutable provider image and source fingerprints. Qualification verifies this record before Podman endpoint/image inspection or live-adapter access, then writes version-4 attempt/receipt records with the intent hash. Fake-adapter public-dispatch tests cover success and missing/invalid-scope refusals; these prove offline contract handling only, not live qualification. Promotion preserves version-3 receipt support and accepts version-4 wallet receipts only when the receipt hash matches the persisted canonical run-intent and the overlapping run/build/test/image/source bindings validate. The former `scripts/lifecycle.py run wallet-login-qualification` entrypoint was retired; use the run-intent-bound keycloakctl command. No live wallet qualification or publication was performed; the live Issue #74 criterion remains unchecked pending PR review/merge.
+The standalone `mise exec -- ./keycloakctl wallet-login-qualification --run-id RUN_ID --allow-live` capability is separate from `full` and the fixed ten-case #66 qualification profile. It requires a persisted, write-once `wallet-login-run-intent.json` whose closed scope binds the exact 13 gates, operation, local-Podman target, config, same-run build/test receipts, immutable provider image and source fingerprints. Qualification verifies this record before Podman endpoint/image inspection or live-adapter access, then writes version-4 attempt/receipt records with the intent hash. Fake-adapter public-dispatch tests cover success and missing/invalid-scope refusals; these prove offline contract handling only, not live qualification. Promotion preserves version-3 receipt support and accepts version-4 wallet receipts only when the receipt hash matches the persisted canonical run-intent and the overlapping run/build/test/image/source bindings validate. The former `scripts/lifecycle.py run wallet-login-qualification` entrypoint was retired; use the run-intent-bound keycloakctl command. No live wallet qualification or publication was performed; this offline evidence does not establish live wallet outcomes.
 
 The older phase-sequencing description below is retained as historical design
 context and is superseded by the adopted #73 run-intent contract above.
@@ -291,7 +348,7 @@ remain unproven.
 The earlier #86 diagnostic proposal used an unprefixed Keycloak realm issuer
 and root App Links on one host and `/rp` on a different host. That split-host
 proposal and the older ungated-preflight description are historical only;
-they do not govern Issue #74 inputs or authorize operation. See the one-origin
+they do not govern Issue #74 inputs or authorize operation. See the versioned-origin
 contract and current preflight gates above.
 
 ## Local build and remaining gated phases
@@ -313,7 +370,7 @@ inputs; a fresh source capture/readback check is required before sealing. Existi
 build/test receipts are accepted only when their source/config/image fingerprints
 match the sealed run; otherwise they are preserved and the invocation is refused.
 
-The PR workflow invokes `./keycloakctl acceptance --profile ci`; it runs the same bounded local acceptance stages documented above. Legacy lifecycle profiles/plans/run/promote compatibility and the legacy entrypoint are retired. Private immediate per-run image cleanup is superseded by explicit operator-invoked age-based `./keycloakctl images cleanup`; acceptance profiles retain images and do not clean them automatically. The legacy remote-host execution route is retired; the distinct schema-v5 `deploy` command is now wired to a bounded Tailscale SSH/rootless Podman adapter for run-owned Keycloak and RP containers. It remains separate from `full`, which stops after local intent sealing. The live Issue #74 criterion remains unchecked pending PR review/merge.
+The PR workflow invokes `./keycloakctl acceptance --profile ci`; it runs the same bounded local acceptance stages documented above. Legacy lifecycle profiles/plans/run/promote compatibility and the legacy entrypoint are retired. Private immediate per-run image cleanup is superseded by explicit operator-invoked age-based `mise exec -- ./keycloakctl images cleanup`; acceptance profiles retain images and do not clean them automatically. The legacy remote-host execution route is retired; the distinct schema-v5 `deploy` command is now wired to a bounded Tailscale SSH/rootless Podman adapter for run-owned Keycloak and RP containers. It remains separate from `full`, which stops after local intent sealing. Offline fake-adapter coverage does not establish live readiness, qualification, or teardown.
 - `readiness`: historical proposed phase sequence `setup → preflight → build → test → publish → deploy → configure → verify readiness → teardown`.
   This remote sequence is not the current `full` behavior; `full` stops after
   local intent sealing. Intended readiness evidence was a non-qualifying
@@ -362,4 +419,4 @@ records.
 Run the public subprocess tests directly with
 `python3.11 -m unittest -v scripts.test_keycloakctl`. They use scratch fixtures
 and start the executable without inherited runtime credentials. The canonical
-Python suite includes this module in `./keycloakctl acceptance --profile offline`.
+Python suite includes this module in `mise exec -- ./keycloakctl acceptance --profile offline`.

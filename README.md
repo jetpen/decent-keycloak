@@ -12,13 +12,13 @@ The provider supports explicit `login` and, when enabled by the realm, `signup` 
 
 ## Build and verify locally
 
-The `keycloakctl` acceptance entry point is used locally and by pull-request CI. Start with a narrow test while developing, then run the shared offline profile before treating an artifact as an install candidate:
+The `keycloakctl` acceptance entry point is used locally and by pull-request CI. The checked-in `.mise.toml` selects the local Python 3.11.13 and Java 21 versions; after the one-time `mise trust` and `mise install`, use `mise exec --` for local CLI commands. Start with a narrow test while developing, then run the shared offline profile before treating an artifact as an install candidate:
 
 ```bash
-./keycloakctl acceptance --profile offline
+mise exec -- ./keycloakctl acceptance --profile offline
 ```
 
-The command runs local preflight, Maven/Surefire and canonical Python suites, compiles Python sources, builds both provider and test-only RP fixture images, runs their offline smokes, checks whitespace, and writes a sanitized source-bound receipt. Offline acceptance retains its built images and records cleanup as `not_run`; remove eligible repository images only through the separate explicit `./keycloakctl images cleanup` action. The RP fixture smoke executes the image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed safe response, and shuts down without issuer access. This is local startup evidence only, not browser/Keycloak or live qualification. See [CONTRIBUTING.md](CONTRIBUTING.md) and the migration map.
+The command runs local preflight, Maven/Surefire and canonical Python suites, compiles Python sources, builds both provider and test-only RP fixture images, runs their offline smokes, checks whitespace, and writes a sanitized source-bound receipt. Offline acceptance retains its built images and records cleanup as `not_run`; remove eligible repository images only through the separate explicit `mise exec -- ./keycloakctl images cleanup` action. The RP fixture smoke executes the image entrypoint, starts a loopback listener on an ephemeral port, checks a fixed safe response, and shuts down without issuer access. This is local startup evidence only, not browser/Keycloak or live qualification. See [CONTRIBUTING.md](CONTRIBUTING.md) and the migration map.
 
 This inventory describes repository-built images used by local lifecycle helpers.
 
@@ -38,7 +38,7 @@ This inventory describes repository-built images used by local lifecycle helpers
 The supported local acceptance path uses `keycloakctl`; it builds the provider image, records its immutable ID in a sanitized acceptance receipt, and retains images for explicit local cleanup. This does not run live qualification or contact a remote target.
 
 ```bash
-./keycloakctl acceptance --profile offline
+mise exec -- ./keycloakctl acceptance --profile offline
 # Read image identity from the verified receipt under target/keycloakctl/acceptance/.
 podman run --rm --entrypoint /opt/keycloak/bin/kc.sh \
   "sha256:<immutable-image-id>" --version
@@ -53,11 +53,11 @@ Repository-built images carry repository/component/role and source-revision labe
 Run the safe cleanup command periodically (for example, every 3 days from a user-owned scheduled job). It removes only images with all exact `io.decent.image.*` repository/component/role labels that are older than three days, and only after read-back confirms the same image ID/labels and no container uses it. It never runs `image prune`, and never selects upstream bases, builder caches, unlabeled images, recent images, pinned images, or active-container images.
 
 ```bash
-./keycloakctl images cleanup
-DECENT_IMAGE_RETENTION_DAYS=7 ./keycloakctl images cleanup
-./keycloakctl images pin sha256:<immutable-image-id> integration-test
-./keycloakctl images extend sha256:<immutable-image-id> 14
-./keycloakctl images unpin sha256:<immutable-image-id> integration-test
+mise exec -- ./keycloakctl images cleanup
+DECENT_IMAGE_RETENTION_DAYS=7 mise exec -- ./keycloakctl images cleanup
+mise exec -- ./keycloakctl images pin sha256:<immutable-image-id> integration-test
+mise exec -- ./keycloakctl images extend sha256:<immutable-image-id> 14
+mise exec -- ./keycloakctl images unpin sha256:<immutable-image-id> integration-test
 ```
 
 The `pin-*` tag protects an image indefinitely until removed with `unpin`; `retain-until-<UTC timestamp>` tags created by `extend` protect it until that expiry. Extension days are bounded to 1–3650. Cleanup checks active containers both before selection and immediately before removal, and fails closed if inventory, ownership readback, or removal verification is inconclusive.

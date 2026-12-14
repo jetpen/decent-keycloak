@@ -151,9 +151,10 @@ def run_login(public_origin: str, expected_issuer: str, client_id: str,
       raise ReadinessFlowError("invalid flow input")
     issuer = urlsplit(expected_issuer)
     issuer_origin = _origin(urlunsplit((issuer.scheme, issuer.netloc, "", "", "")))
+    legacy_issuer_path = re.fullmatch(r"/keycloak/realms/[A-Za-z0-9._~-]+", issuer.path)
+    run_issuer_path = re.fullmatch(r"/realms/r-[0-9a-f]{32}", issuer.path)
     if (issuer_origin != origin or issuer.query or issuer.fragment
-        or issuer.path != "/keycloak/realms/" + issuer.path.split("/keycloak/realms/", 1)[-1]
-        or not re.fullmatch(r"/keycloak/realms/[A-Za-z0-9._~-]+", issuer.path)):
+        or not (legacy_issuer_path or run_issuer_path)):
       raise ReadinessFlowError("unexpected issuer")
     rp_base = public_origin.rstrip("/")
     login = _url(rp_base + "/rp/login", origin, {"/rp/login"})

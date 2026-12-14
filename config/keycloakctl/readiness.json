@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "profile": "readiness",
   "engine": "podman",
   "remote": {
@@ -9,8 +9,10 @@
     "target_ip": "100.64.0.10",
     "proxy_ip": "100.64.0.10",
     "proxy_topology": "same-host",
-    "public_origin": "https://readiness.example.invalid",
-    "rp_public_origin": "https://readiness.example.invalid",
+    "public_origin": "https://readiness.example.invalid:8443",
+    "rp_public_origin": "https://readiness.example.invalid:8443",
+    "assetlinks_origin": "https://readiness.example.invalid",
+    "assetlinks_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "route_attested": false
   }
 }

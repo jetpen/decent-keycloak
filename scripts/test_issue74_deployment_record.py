@@ -307,7 +307,7 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertIn("public command fails closed with unavailable status", criterion_nine)
     self.assertIn("does not claim deployment", criterion_nine)
     self.assertIn("The CLI neither requires nor checks an external approval or revocation/supersession status;", migration_map)
-    self.assertIn("with any remote probe requiring `--allow-live` on that invocation", migration_map)
+    self.assertIn("every standalone invocation requires `--allow-live` before run-manifest reads", migration_map)
     self.assertNotIn("Revocation/supersession remains an out-of-band check", migration_map)
     self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | Offline production dispatch now exercises discovery plus synthetic RP login and writes a readiness-only inconclusive record; no live readiness operation or public denial observation was performed. | Open |", migration_map)
     self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)
