@@ -407,10 +407,12 @@ class AdapterTest(unittest.TestCase):
     for role, inner in (("keycloak", 8080), ("rp", 8081)):
       spec = {"role": role, "name": f"issue74-{role}-{RUN}",
           "labels": LABELS, "image_id": PROVIDER if role == "keycloak" else RP,
-          "network_id": "net-1", "aliases": [role], "private_network": True,
+          "network_id": "net-1",          "aliases": [role], "private_network": True,
           "host_address": None, "host_port": None, "container_port": inner,
           "admin_host_port": None,
           "data_volume": adapter.data_volume_id if role == "keycloak" else None}
+      if role == "keycloak":
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
       adapter._validate_container_spec(spec)
       bad = dict(spec, host_address=TARGET["ip_address"], host_port=18080 if role == "keycloak" else 18081)
       with self.subTest(role=role), self.assertRaises(remote.RemoteOperationRejected):
@@ -783,8 +785,9 @@ elif args[0] == "create":
       index += 2
     else:
       index += 1
-  s["containers"][cid] = {"Id": cid, "Image": args[-1],
-    "Config": {"Labels": labels(args)}, "Mounts": mounts,
+  image_index = next(i for i, value in enumerate(args) if value.startswith("sha256:"))
+  s["containers"][cid] = {"Id": cid, "Image": args[image_index],
+    "Config": {"Labels": labels(args), "Cmd": args[image_index+1:]}, "Mounts": mounts,
     "State": {"Running": False},
     "HostConfig": {"PortBindings": bindings},
     "NetworkSettings": {"Networks": {"network": {"NetworkID": network_id,
@@ -887,7 +890,8 @@ else:
         "labels": LABELS, "image_id": PROVIDER, "network_id": "net-1",
         "aliases": ["keycloak"], "private_network": True,
         "host_address": None, "host_port": None, "container_port": 8080,
-        "admin_host_port": None, "data_volume": volume}
+        "admin_host_port": None, "data_volume": volume,
+        "command": ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]}
       cid = adapter.create_container(spec)
       self.assertEqual({"id": cid, **spec, "running": False}, adapter.read_container(cid))
     commands = [event[1:] for event in self._events() if event[0] == "podman"]

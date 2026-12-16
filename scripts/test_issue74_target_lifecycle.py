@@ -136,6 +136,8 @@ class FakeAdapter:
     value = copy.deepcopy(self.objects.get(("container", resource_id)))
     if value and self.mismatch == "container-image":
       value["image_id"] = "sha256:" + "f" * 64
+    if value and self.mismatch == "keycloak-proxy-command" and value["role"] == "keycloak":
+      value["command"] = ["start-dev", "--proxy-headers=forwarded", "--proxy-trusted-addresses=0.0.0.0/0"]
     if value and self.mismatch == "ports":
       value["ports"] = {"admin": 9000}
     if value and self.mismatch == "labels":
@@ -357,9 +359,9 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       "route_attested": False})
     self.config_raw = json.dumps(config, sort_keys=True, separators=(",", ":")).encode() + b"\n"
     self.intent["config_sha256"] = hashlib.sha256(self.config_raw).hexdigest()
-    self.plan = issue74_deploy_plan.build_plan(
-      RUN, lifecycle._canonical_intent(self.intent), self.config_raw)
     self.intent.update(schema_version=6,
+      remote_operations=["preflight", "publish", "deploy", "configure", "verify-readiness"],
+      cleanup_operations=["teardown"], helper_jar_sha256="9" * 64,
       caddy_image_id="sha256:" + "3" * 64,
       caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
       assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
@@ -372,13 +374,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           "published_ports": [443, 8443]},
         "backends": {"host_published_ports": []}})
     self.intent_raw = lifecycle._canonical_intent(self.intent)
-    self.plan.update(schema_version=2,
-      caddyfile_sha256=self.intent["caddyfile_sha256"],
-      assetlinks_sha256=self.intent["assetlinks_sha256"],
-      caddy_tls=self.intent["caddy_tls"], run_topology=self.intent["run_topology"])
-    self.plan["resources"].append({"role": "caddy", "resource_id": "issue74-caddy-" + RUN,
-      "owner_run_id": RUN, "image_id": self.intent["caddy_image_id"], "state": "not_started"})
-    self.plan["intent_sha256"] = hashlib.sha256(self.intent_raw).hexdigest()
+    self.plan = issue74_deploy_plan.build_plan(RUN, self.intent_raw, self.config_raw)
     self.root = Path("/safe/fake-root")
 
   def test_v5_intent_cannot_start_or_configure_resources_but_remains_teardown_eligible(self):
@@ -457,6 +453,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           "host_address": None, "host_port": None, "container_port": port,
           "admin_host_port": None,
           "data_volume": volume_id if role == "keycloak" else None}
+      if role == "keycloak":
+        backend_spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
       entry = {"kind": kind, "locator": backend_spec["name"],
           "owner_run_id": RUN, "network_id": network_id,
           "image_id": image_id, "spec_sha256": hashlib.sha256(json.dumps(
@@ -541,6 +539,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual(2, len(backend_specs))
     self.assertTrue(all(item["host_address"] is None and item["host_port"] is None
                         for item in backend_specs))
+    keycloak = next(item for item in backend_specs if item["role"] == "keycloak")
+    self.assertEqual(["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"], keycloak["command"])
     caddy = next(item for name, item in self.adapter.objects.items()
                  if name[0] == "container" and item["role"] == "caddy")
     self.assertEqual("100.64.0.2", caddy["host_address"])
@@ -820,6 +820,20 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual("client-server-actual",
         next(item["resource_id"] for item in configured["record"]["resources"]
              if item["kind"] == "client"))
+
+  def test_v6_configure_rejects_keycloak_proxy_command_readback_mismatch_before_staging(self):
+    adapter = FakeAdapter()
+    deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    adapter.events.clear()
+    adapter.mismatch = "keycloak-proxy-command"
+
+    with self.assertRaises(lifecycle.LifecycleRejected):
+      lifecycle.configure(self.intent, self.plan, RUN, self.root, adapter, deployed)
+
+    event_names = [event[0] for event in adapter.events]
+    self.assertIn("read_container", event_names)
+    self.assertNotIn("stage_config", event_names)
+    self.assertNotIn("run_admin_helper", event_names)
 
   def test_configure_rechecks_deploy_resources_before_staging(self):
     for mismatch in ("container-image", "network", "ports", "labels"):

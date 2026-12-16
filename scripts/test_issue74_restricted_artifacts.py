@@ -21,7 +21,8 @@ from scripts import keycloakctl_cli
 class CaddyfileRenderTests(unittest.TestCase):
   def test_template_renders_expected_private_routes_and_rejects_unbound_inputs(self):
     template = (Path(__file__).resolve().parents[1] / "config/keycloakctl/caddyfile.template").read_bytes()
-    expected_hash = "b75565069f6a8e7254a449e191b772507908f1146738d74d1f5989206f3f1543"
+    expected_hash = "afa178f866db0f58fc82f48218fbd5d55b8f9e828b9ec18c9245b20424ebe753"
+    self.assertEqual(expected_hash, sha256(template).hexdigest())
     rendered = issue74_caddyfile.render_caddyfile(
         template, expected_hash, "ben-x260.tailca8b51.ts.net")
     self.assertEqual(rendered.count(b"https://ben-x260.tailca8b51.ts.net"), 2)

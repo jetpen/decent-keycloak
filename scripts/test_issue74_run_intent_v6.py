@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -39,6 +40,20 @@ def v5_intent():
 
 
 class RunIntentV6Test(unittest.TestCase):
+  def test_rendered_caddyfile_strips_untrusted_forwarded_header_on_both_backends(self):
+    from scripts import issue74_caddyfile
+    template = (ROOT / "config/keycloakctl/caddyfile.template").read_bytes()
+    rendered = issue74_caddyfile.render_caddyfile(
+        template, sha256(template).hexdigest(), "login.example.test").decode()
+    backend_blocks = re.findall(
+        r"reverse_proxy\s+(keycloak:8080|rp:8081)\s*\{([^{}]*)\}", rendered)
+    self.assertEqual({"keycloak:8080", "rp:8081"},
+                     {upstream for upstream, _ in backend_blocks})
+    for upstream, block in backend_blocks:
+      with self.subTest(upstream=upstream):
+        self.assertIn("header_up -Forwarded", block)
+    self.assertIn("respond 404", rendered)
+
   def test_v6_schema_requires_all_run_scoped_caddy_bindings(self):
     document = v5_intent()
     document.update(schema_version=6,

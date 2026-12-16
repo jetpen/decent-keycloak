@@ -19,11 +19,15 @@ https://{{HOSTNAME}}:8443 {
   }
   @keycloak path /realms/*
   handle @keycloak {
-    reverse_proxy keycloak:8080
+    reverse_proxy keycloak:8080 {
+      header_up -Forwarded
+    }
   }
   @rp path /rp/callback
   handle @rp {
-    reverse_proxy rp:8081
+    reverse_proxy rp:8081 {
+      header_up -Forwarded
+    }
   }
   handle {
     respond 404
