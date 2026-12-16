@@ -164,6 +164,8 @@ def validate_container(cid,role):
   labels=cfg.get("Labels") or {}; ports=hc.get("PortBindings") or {}
   expected_volume="issue74-keycloak-data-"+runid if role=="keycloak" else None
   mounts=v.get("Mounts") or []
+  if role=="keycloak" and p.get("private_backends") is True:
+    if cfg.get("Cmd") != ["start-dev","--proxy-headers=xforwarded","--proxy-trusted-addresses=caddy"]: raise RuntimeError()
   if role=="keycloak":
     if (len(mounts)!=1 or mounts[0].get("Type")!="volume"
         or mounts[0].get("Name")!=expected_volume
@@ -250,11 +252,14 @@ def inspect(kind,rid):
       "role":"caddy","running":state}
   if p.get("private_backends") is True:
     cp=8080 if labels.get("io.decent.lifecycle.role")=="keycloak" else 8081
-  return {"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),"labels":{label:labels.get(label)},
+  result={"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),"labels":{label:labels.get(label)},
     "image_id":v.get("Image"),"network_id":netid,"aliases":aliases,"private_network":bool(netid),
     "host_address":ha,"host_port":hp,"container_port":cp,"admin_host_port":None,
     "data_volume":("issue74-keycloak-data-"+runid if labels.get("io.decent.lifecycle.role")=="keycloak" else None),
     "role":labels.get("io.decent.lifecycle.role"),"running":state}
+  if labels.get("io.decent.lifecycle.role")=="keycloak" and p.get("private_backends") is True:
+    result["command"]=cfg.get("Cmd")
+  return result
 def private_run_dir(create):
   home=os.environ.get("HOME")
   if type(home) is not str or not os.path.isabs(home): raise RuntimeError()
@@ -509,6 +514,12 @@ elif op=="create_container":
   cmd.append(s["image_id"])
   if expected_volume is not None:
     cmd[-1:-1]=["--volume",expected_volume+":/opt/keycloak/data:Z,U"]
+  if role=="keycloak" and p.get("private_backends") is True:
+    expected_command=["start-dev","--proxy-headers=xforwarded","--proxy-trusted-addresses=caddy"]
+    if s.get("command")!=expected_command: raise RuntimeError()
+    cmd.extend(expected_command)
+  elif "command" in s:
+    raise RuntimeError()
   verify_target(); out=run(cmd).decode().strip()
   if not out: raise RuntimeError()
   verify_target(); validate_container(out,role); verify_target()
@@ -1486,6 +1497,8 @@ class TailscalePodmanAdapter:
       "host_port": None if self.caddy_image_id is not None else port,
       "container_port": inner, "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}
+    if role == "keycloak" and self.caddy_image_id is not None:
+      expected["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
     if type(spec.get("network_id")) is not str or not spec["network_id"]:
       self._reject()
     if self.network_id is not None and spec["network_id"] != self.network_id:
@@ -1527,6 +1540,8 @@ class TailscalePodmanAdapter:
       "container_port": 8080 if role == "keycloak" else 8081,
       "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}
+    if role == "keycloak" and self.caddy_image_id is not None:
+      spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
     network_id = observed.get("network_id")
     if (type(observed.get("running")) is not bool
       or type(network_id) is not str or not network_id

@@ -253,6 +253,8 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
               "host_port": None if is_v6 else host_port,
               "container_port": internal_port, "admin_host_port": None,
               "data_volume": volume_id if role == "keycloak" else None}
+      if is_v6 and role == "keycloak":
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
       kind = "keycloak-container" if role == "keycloak" else "rp-container"
       journal_entry = {"kind": kind, "owner_run_id": run_id,
           "locator": spec["name"], "spec_sha256": hashlib.sha256(
@@ -488,6 +490,8 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
         "admin_host_port": None,
         "data_volume": volume_id if role == "keycloak" else None,
         "id": container_id, "running": True}
+    if role == "keycloak":
+      expected["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
     if (entry.get("container_id") != container_id
         or entry.get("network_id") != network_id or entry.get("image_id") != image_id
         or adapter.read_container(container_id) != expected):
@@ -885,6 +889,8 @@ def _journal_expected_spec(entry, journal, intent, run_id):
           "host_port": None if private else (18080 if role == "keycloak" else 18081),
           "container_port": 8080 if role == "keycloak" else 8081,
           "admin_host_port": None, "data_volume": data_volume}
+      if private and role == "keycloak":
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
     else:
       tls = intent.get("caddy_tls")
       topology = intent.get("run_topology")
