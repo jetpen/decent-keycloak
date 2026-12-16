@@ -1,24 +1,40 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:decent-keycloak:issue-74:deployment-resources:v2",
-  "title": "Issue #74 local deployment resource ownership record",
+  "$id": "urn:decent-keycloak:issue-74:deployment-resources:v3",
+  "title": "Issue #74 local deployment resource ownership record v3",
   "description": "Offline syntax and internal-consistency data only. A valid record is untrusted local ownership/readback assertion data and provides no deployment, owner authentication, proof of ownership, actual cleanup, approval, readiness, or qualification evidence. Resource identifiers are bounded and non-secret; never store credential contents.",
   "type": "object",
   "additionalProperties": false,
   "required": ["document_type", "schema_version", "run_id", "intent_sha256", "resources"],
   "properties": {
     "document_type": {"const": "keycloakctl-local-deployment-resources"},
-    "schema_version": {"type": "integer", "enum": [1, 2]},
+    "schema_version": {"type": "integer", "enum": [1, 2, 3]},
     "run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "intent_sha256": {"$ref": "#/$defs/sha256"},
     "resources": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "object"}},
     "helper_jar_sha256": {"$ref": "#/$defs/sha256"},
     "config_sources": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/configSource"}},
     "derived_configs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/derivedConfig"}},
-    "pre_create_locators": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/preCreateLocator"}}
+    "pre_create_locators": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/preCreateLocator"}},
+    "caddyfile_sha256": {"$ref": "#/$defs/sha256"},
+    "assetlinks_sha256": {"$ref": "#/$defs/sha256"},
+    "run_topology": {"$ref": "#/$defs/runTopology"},
+    "caddy_tls": {"$ref": "#/$defs/caddyTls"}
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "caddyTls": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "certificate_ref", "private_key_ref", "directory_mode", "private_key_mode", "mount_mode"],
+      "properties": {
+        "source": {"const": "tailscale-issued-https"},
+        "certificate_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+        "private_key_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+        "directory_mode": {"const": "0700"},
+        "private_key_mode": {"const": "0600"},
+        "mount_mode": {"const": "read-only"}
+      }
+    },
     "identifier": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^*?\\[\\]{}\\u0000-\\u001f\\u007f]+$"},
     "v1Resource": {
       "type": "object", "additionalProperties": false,
@@ -47,6 +63,45 @@
         "path": {"type": "string", "maxLength": 128, "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "file_mode": {"const": 384},
         "directory_mode": {"const": 448}
+      }
+    },
+    "v3Resource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "resource_id", "owner_run_id"],
+      "properties": {
+        "kind": {"enum": ["network", "keycloak-data-volume", "keycloak-container", "rp-container", "caddy-container", "realm", "client", "temporary-admin-account", "verifier-principal", "temporary-config", "temporary-credential", "published-endpoint", "podman-secret", "temporary-secret-file", "caddy-config", "tls-material-mount"]},
+        "resource_id": {"$ref": "#/$defs/identifier"},
+        "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "image_id": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "network_id": {"$ref": "#/$defs/identifier"},
+        "data_volume": {"$ref": "#/$defs/identifier"},
+        "container_id": {"$ref": "#/$defs/identifier"},
+        "address": {"type": "string", "maxLength": 128},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "secret_name": {"const": "issue74-bootstrap-admin"},
+        "verifier_user_id": {"$ref": "#/$defs/identifier"},
+        "path": {"type": "string", "maxLength": 160, "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,159}$"},
+        "file_mode": {"const": 384},
+        "directory_mode": {"const": 448},
+        "read_only": {"type": "boolean"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "source_ref": {"type": "string", "minLength": 1, "maxLength": 256,
+          "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+$"}
+      }
+    },
+    "runTopology": {
+      "type": "object", "additionalProperties": false,
+      "required": ["network_scope", "caddy", "backends"],
+      "properties": {
+        "network_scope": {"const": "run-scoped-private-podman-network"},
+        "caddy": {"type": "object", "additionalProperties": false,
+          "required": ["host_ip", "host_binding", "published_ports"],
+          "properties": {"host_ip": {"type": "string", "maxLength": 64},
+            "host_binding": {"const": "target-tailscale-ip"},
+            "published_ports": {"const": [443, 8443]}}},
+        "backends": {"type": "object", "additionalProperties": false,
+          "required": ["host_published_ports"],
+          "properties": {"host_published_ports": {"type": "array", "maxItems": 0}}}
       }
     },
     "configSource": {
@@ -91,6 +146,13 @@
       "then": {
         "required": ["helper_jar_sha256", "config_sources", "derived_configs", "pre_create_locators"],
         "properties": {"resources": {"items": {"$ref": "#/$defs/v2Resource"}}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+      "then": {
+        "required": ["helper_jar_sha256", "config_sources", "derived_configs", "pre_create_locators", "caddyfile_sha256", "assetlinks_sha256", "run_topology", "caddy_tls"],
+        "properties": {"resources": {"items": {"$ref": "#/$defs/v3Resource"}}}
       }
     }
   ]

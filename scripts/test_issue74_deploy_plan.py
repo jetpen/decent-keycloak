@@ -99,6 +99,60 @@ class DeployPlanTest(unittest.TestCase):
     with self.assertRaises(deploy_plan.DeployPlanRejected):
       deploy_plan.build_plan("b" * 32, self.intent, CONFIG)
 
+  def test_v6_plan_binds_caddy_and_preserves_private_backend_topology(self):
+    document = intent_document()
+    document["schema_version"] = 6
+    document.pop("planned_remote_operations")
+    document["remote_operations"] = ["preflight", "publish", "deploy", "configure", "verify-readiness"]
+    document["cleanup_operations"] = ["teardown"]
+    document["helper_jar_sha256"] = "4" * 64
+    document["target"]["ip_address"] = "100.64.0.2"
+    config = json.dumps({"version": 3, "profile": "readiness", "engine": "podman",
+      "remote": {"target_host": "ssh-alias", "target_dns_name": "host.example",
+        "target_user": "runner", "target_ip": "100.64.0.2", "proxy_ip": "100.64.0.2",
+        "proxy_topology": "same-host", "public_origin": "https://host.example:8443",
+        "rp_public_origin": "https://host.example:8443", "assetlinks_origin": "https://host.example",
+        "assetlinks_sha256": "6" * 64, "route_attested": False}},
+      sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+    document["config_sha256"] = sha256(config).hexdigest()
+    document["caddy_image_id"] = "sha256:" + "4" * 64
+    document["caddyfile_sha256"] = "5" * 64
+    document["assetlinks_sha256"] = "6" * 64
+    document["caddy_tls"] = {"source": "tailscale-issued-https",
+      "certificate_ref": "tls/certificate.pem", "private_key_ref": "tls/private-key.pem",
+      "directory_mode": "0700", "private_key_mode": "0600", "mount_mode": "read-only"}
+    document["run_topology"] = {
+      "network_scope": "run-scoped-private-podman-network",
+      "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+                "published_ports": [443, 8443]},
+      "backends": {"host_published_ports": []},
+    }
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+    plan = deploy_plan.build_plan(RUN, raw, config)
+    self.assertEqual(2, plan["schema_version"])
+    self.assertEqual(["provider", "rp-fixture", "caddy"],
+                     [resource["role"] for resource in plan["resources"]])
+    self.assertEqual("sha256:" + "4" * 64, plan["resources"][2]["image_id"])
+    self.assertEqual("100.64.0.2", plan["run_topology"]["caddy"]["host_ip"])
+    self.assertEqual([], plan["run_topology"]["backends"]["host_published_ports"])
+    self.assertEqual("5" * 64, plan["caddyfile_sha256"])
+    self.assertEqual("6" * 64, plan["assetlinks_sha256"])
+    self.assertEqual(document["caddy_tls"], plan["caddy_tls"])
+
+    # The sealed config's Asset Links bytes and target address are part of the
+    # same v6 deployment contract; a self-consistent but divergent intent must
+    # not produce an executable plan.
+    for field, mutate in (
+        ("assetlinks_sha256", lambda candidate: candidate.__setitem__("assetlinks_sha256", "7" * 64)),
+        ("run_topology", lambda candidate: candidate["run_topology"]["caddy"].__setitem__("host_ip", "100.64.0.3")),
+        ("run_topology", lambda candidate: candidate["run_topology"]["backends"].__setitem__("host_published_ports", [18080])),
+    ):
+      candidate = copy.deepcopy(document)
+      mutate(candidate)
+      candidate_raw = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode("ascii")
+      with self.subTest(field=field, mutation=mutate), self.assertRaises(deploy_plan.DeployPlanRejected):
+        deploy_plan.build_plan(RUN, candidate_raw, config)
+
   def test_v5_run_intent_requires_helper_jar_hash_and_keeps_v1_to_v4_readers(self):
     versions = []
     for version in (1, 2, 3, 4):

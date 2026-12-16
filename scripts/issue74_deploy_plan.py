@@ -73,22 +73,22 @@ def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
   profile = intent.get("profile") if type(intent) is dict else None
   expected_v4_scope = (list(keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE[profile])
                        if profile in keycloakctl_cli.REMOTE_OPERATIONS_BY_PROFILE else None)
-  cleanup_only_v5_scope = (version in (4, 5) and scope == []
-                            and intent.get("cleanup_operations") == ["teardown"])
-  expected_scope = expected_v4_scope if version in (4, 5) else (["publish"] if version == 2 else ["publish", "deploy"])
+  cleanup_only_scope = (version in (4, 5, 6) and scope == []
+                        and intent.get("cleanup_operations") == ["teardown"])
+  expected_scope = expected_v4_scope if version in (4, 5, 6) else (["publish"] if version == 2 else ["publish", "deploy"])
   if (type(intent) is not dict or intent.get("run_id") != run_id
-      or type(version) is not int or version not in (2, 3, 4, 5)
+      or type(version) is not int or version not in (2, 3, 4, 5, 6)
       or intent.get("profile") not in ("readiness", "qualification")
       or intent.get("scope") != "local-only" or intent.get("status") != "verified"
       or (version in (2, 3) and (scope != expected_scope
                                  or "remote_operations" in intent))
-      or (version in (4, 5) and ((scope != expected_scope and not cleanup_only_v5_scope)
+      or (version in (4, 5, 6) and ((scope != expected_scope and not cleanup_only_scope)
                             or intent.get("cleanup_operations") != ["teardown"]
                             or "window" in intent or "planned_remote_operations" in intent))
       or (version == 2 and "window" not in intent)
-      or (version in (3, 4, 5) and "window" in intent)
+      or (version in (3, 4, 5, 6) and "window" in intent)
       or (version in (2, 3, 4) and "helper_jar_sha256" in intent)
-      or (version == 5 and (type(intent.get("helper_jar_sha256")) is not str
+      or (version in (5, 6) and (type(intent.get("helper_jar_sha256")) is not str
                             or re.fullmatch(r"[0-9a-f]{64}", intent["helper_jar_sha256"]) is None))
       or intent.get("operations") != ["local-preflight", "local-build", "local-test"]
       or intent.get("config_sha256") != sha256(config_raw).hexdigest()
@@ -107,6 +107,25 @@ def _validate_intent(run_id: str, intent_raw: bytes, config_raw: bytes,
       or remote.get("target_dns_name") != target["dns_name"]
       or remote.get("target_user") != target["os_account"]):
     raise ValueError
+  if version == 6:
+    topology = intent.get("run_topology")
+    remote = test_config.get("remote", {})
+    if (test_config.get("version") != 3
+        or type(target.get("ip_address")) is not str
+        or remote.get("target_ip") != target["ip_address"]
+        or remote.get("proxy_ip") != target["ip_address"]
+        or remote.get("proxy_topology") != "same-host"
+        or remote.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+        or type(intent.get("caddy_image_id")) is not str
+        or IMAGE_RE.fullmatch(intent["caddy_image_id"]) is None
+        or any(type(intent.get(key)) is not str
+               or re.fullmatch(r"[0-9a-f]{64}", intent[key]) is None
+               for key in ("caddyfile_sha256", "assetlinks_sha256"))
+        or topology != {"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": target["ip_address"], "host_binding": "target-tailscale-ip",
+                    "published_ports": [443, 8443]},
+          "backends": {"host_published_ports": []}}):
+      raise ValueError
   instant = utc_now() if now is None else now
   if instant.tzinfo is None or instant.utcoffset() is None:
     raise ValueError
@@ -132,11 +151,21 @@ def build_plan(run_id: str, intent_raw: bytes, config_raw: bytes,
       {"role": "rp-fixture", "resource_id": f"decent-keycloak-rp-fixture-{run_id}",
        "owner_run_id": run_id, "image_id": intent["rp_fixture_image_id"], "state": "not_started"},
     ]
-    record = {"document_type": "keycloakctl-local-deploy-plan", "schema_version": 1,
+    version = intent["schema_version"]
+    if version == 6:
+      resources.append({"role": "caddy", "resource_id": f"issue74-caddy-{run_id}",
+        "owner_run_id": run_id, "image_id": intent["caddy_image_id"], "state": "not_started"})
+    record = {"document_type": "keycloakctl-local-deploy-plan",
+              "schema_version": 2 if version == 6 else 1,
               "run_id": run_id,
               "intent_sha256": sha256(intent_raw).hexdigest(),
               "config_sha256": sha256(config_raw).hexdigest(), "target": target,
               "resources": resources, "status": "local-intent-only"}
+    if version == 6:
+      record["run_topology"] = intent["run_topology"]
+      record["caddyfile_sha256"] = intent["caddyfile_sha256"]
+      record["assetlinks_sha256"] = intent["assetlinks_sha256"]
+      record["caddy_tls"] = intent["caddy_tls"]
     plan_validator = jsonschema.Draft202012Validator(
         schema, format_checker=keycloakctl_cli.strict_intent_format_checker(jsonschema))
     if list(plan_validator.iter_errors(record)):

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from scripts import issue74_attempt_journal as attempt_journal
 from scripts import issue74_deploy_plan
+from scripts import issue74_deployment_record
 from scripts import issue74_target_lifecycle as lifecycle
 from scripts import keycloakctl_cli
 from scripts.test_issue74_deploy_plan import CONFIG, RUN, intent_document
@@ -30,7 +31,7 @@ def make_intent():
 class FakeAdapter:
   def __init__(self):
     self.events = []
-    self.images = {"sha256:" + "1" * 64, "sha256:" + "2" * 64}
+    self.images = {"sha256:" + "1" * 64, "sha256:" + "2" * 64, "sha256:" + "3" * 64}
     self.objects = {}
     self.volumes = {}
     self.realm = b'{"realm":"owner-realm","enabled":true}\n'
@@ -57,6 +58,12 @@ class FakeAdapter:
     self.stuck_removal_kind: str | None = None
     self.bootstrap_result = None
     self.helper_result = None
+    from scripts import issue74_caddyfile
+    template = (Path(keycloakctl_cli.__file__).resolve().parents[1] /
+                "config/keycloakctl/caddyfile.template").read_bytes()
+    self.caddyfile = issue74_caddyfile.render_caddyfile(
+        template, hashlib.sha256(template).hexdigest(), "host.example")
+    self.assetlinks = b'{"assetlinks":[]}\n'
 
   def generate_bootstrap_secret(self):
     return self.secret
@@ -137,6 +144,10 @@ class FakeAdapter:
       value["network_id"] = "wrong-network"
     return value
 
+  def caddy_artifact_bytes(self, name, root, run_id):
+    self._event("caddy_artifact_bytes", name)
+    return {"caddyfile": self.caddyfile, "assetlinks": self.assetlinks}[name]
+
   def owner_artifact_bytes(self, name, root, run_id):
     self._event("owner_artifact_bytes", name)
     return self.realm if name == "realm-source" else self.client
@@ -151,7 +162,9 @@ class FakeAdapter:
   def stage_config(self, name, data, mode, directory_mode):
     self._event("stage_config", name, hashlib.sha256(data).hexdigest(), mode, directory_mode)
     self.private_dir_missing = False
-    path = f"$HOME/.local/state/keycloakctl/runs/{RUN}/{name}.json"
+    filename = {"caddyfile": "Caddyfile", "assetlinks": "assetlinks.json"}.get(
+        name, name + ".json")
+    path = f"$HOME/.local/state/keycloakctl/runs/{RUN}/{filename}"
     self.staged_configs[path] = {"bytes": data, "mode": mode, "directory_mode": directory_mode}
     return {"path": path, "sha256": hashlib.sha256(data).hexdigest(),
             "file_mode": mode, "directory_mode": directory_mode}
@@ -290,7 +303,7 @@ class FakeAdapter:
 
   def read_exact_resource(self, kind, resource_id):
     self._event("read_exact_resource", kind, resource_id)
-    storage_kind = "container" if kind in ("keycloak-container", "rp-container") else kind
+    storage_kind = "container" if kind in ("keycloak-container", "rp-container", "caddy-container") else kind
     if kind == "keycloak-data-volume":
       value = copy.deepcopy(self.volumes.get(resource_id))
     else:
@@ -308,7 +321,7 @@ class FakeAdapter:
     self._event("remove_exact_resource", kind, resource_id)
     if kind == self.stuck_removal_kind:
       return
-    storage_kind = "container" if kind in ("keycloak-container", "rp-container") else kind
+    storage_kind = "container" if kind in ("keycloak-container", "rp-container", "caddy-container") else kind
     if kind == "keycloak-data-volume":
       self.volumes.pop(resource_id, None)
       for key in list(self.server_resources):
@@ -326,10 +339,373 @@ class FakeAdapter:
 class LifecycleCoordinatorTest(unittest.TestCase):
   def setUp(self):
     self.intent = make_intent()
-    self.intent_raw = json.dumps(self.intent, sort_keys=True, separators=(",", ":")).encode()
-    self.plan = issue74_deploy_plan.build_plan(RUN, self.intent_raw, CONFIG)
     self.adapter = FakeAdapter()
+    from scripts import issue74_caddyfile
+    template = (Path(keycloakctl_cli.__file__).resolve().parents[1] /
+                "config/keycloakctl/caddyfile.template").read_bytes()
+    self.adapter.caddyfile = issue74_caddyfile.render_caddyfile(
+        template, hashlib.sha256(template).hexdigest(), "host.example")
+    config = json.loads(CONFIG)
+    config["version"] = 3
+    config["remote"].update({
+      "target_ip": "100.64.0.2", "proxy_ip": "100.64.0.2",
+      "proxy_topology": "same-host",
+      "public_origin": "https://host.example:8443",
+      "rp_public_origin": "https://host.example:8443",
+      "assetlinks_origin": "https://host.example",
+      "assetlinks_sha256": hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      "route_attested": False})
+    self.config_raw = json.dumps(config, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    self.intent["config_sha256"] = hashlib.sha256(self.config_raw).hexdigest()
+    self.plan = issue74_deploy_plan.build_plan(
+      RUN, lifecycle._canonical_intent(self.intent), self.config_raw)
+    self.intent.update(schema_version=6,
+      caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    self.intent_raw = lifecycle._canonical_intent(self.intent)
+    self.plan.update(schema_version=2,
+      caddyfile_sha256=self.intent["caddyfile_sha256"],
+      assetlinks_sha256=self.intent["assetlinks_sha256"],
+      caddy_tls=self.intent["caddy_tls"], run_topology=self.intent["run_topology"])
+    self.plan["resources"].append({"role": "caddy", "resource_id": "issue74-caddy-" + RUN,
+      "owner_run_id": RUN, "image_id": self.intent["caddy_image_id"], "state": "not_started"})
+    self.plan["intent_sha256"] = hashlib.sha256(self.intent_raw).hexdigest()
     self.root = Path("/safe/fake-root")
+
+  def test_v5_intent_cannot_start_or_configure_resources_but_remains_teardown_eligible(self):
+    intent = make_intent()
+    intent_raw = lifecycle._canonical_intent(intent)
+    plan = issue74_deploy_plan.build_plan(RUN, intent_raw, CONFIG)
+    for operation in ("deploy", "configure"):
+      with self.subTest(operation=operation), self.assertRaises(lifecycle.LifecycleRejected):
+        if operation == "deploy":
+          lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+        else:
+          lifecycle.configure(intent, plan, RUN, self.root, self.adapter,
+                              deployed={})
+    self.assertEqual([], self.adapter.events)
+    lifecycle._validate_inputs(intent, plan, RUN, self.root,
+                               self.adapter, "teardown")
+
+  def test_v6_lifecycle_inputs_accept_only_bound_private_caddy_topology(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "$HOME/.local/share/caddy/certs/host.crt",
+        "private_key_ref": "$HOME/.local/share/caddy/certs/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"],
+      caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"])
+    lifecycle._validate_inputs(intent, plan, RUN, self.root, self.adapter, "deploy")
+    for field, bad_value in (("caddyfile_sha256", "0" * 64),
+                             ("assetlinks_sha256", "0" * 64),
+                             ("run_topology", {"backends": {"host_published_ports": [18080]}})):
+      bad_plan = copy.deepcopy(plan)
+      bad_plan[field] = bad_value
+      with self.subTest(field=field), self.assertRaises(lifecycle.LifecycleRejected):
+        lifecycle._validate_inputs(intent, bad_plan, RUN, self.root, self.adapter, "deploy")
+    bad_plan = copy.deepcopy(plan)
+    next(item for item in bad_plan["resources"] if item["role"] == "caddy")["image_id"] = "sha256:" + "f" * 64
+    with self.assertRaises(lifecycle.LifecycleRejected):
+      lifecycle._validate_inputs(intent, bad_plan, RUN, self.root, self.adapter, "deploy")
+
+  def test_v6_journal_expected_specs_bind_private_backends_and_caddy_tls_mounts(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": ".local/share/caddy/certs/host.crt",
+        "private_key_ref": ".local/share/caddy/certs/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    network_id = "network-v6"
+    volume_id = f"issue74-keycloak-data-{RUN}"
+    journal = {"resources": [
+      {"kind": "network", "resource_id": network_id},
+      {"kind": "keycloak-data-volume", "resource_id": volume_id},
+    ]}
+    labels = {"io.decent.lifecycle.run-id": RUN}
+    for role, kind, image_id, port in (
+        ("keycloak", "keycloak-container", intent["provider_image_id"], 8080),
+        ("rp", "rp-container", intent["rp_fixture_image_id"], 8081)):
+      backend_spec = {"role": role, "name": f"issue74-{role}-{RUN}",
+          "labels": labels, "image_id": image_id, "network_id": network_id,
+          "aliases": [role], "private_network": True,
+          "host_address": None, "host_port": None, "container_port": port,
+          "admin_host_port": None,
+          "data_volume": volume_id if role == "keycloak" else None}
+      entry = {"kind": kind, "locator": backend_spec["name"],
+          "owner_run_id": RUN, "network_id": network_id,
+          "image_id": image_id, "spec_sha256": hashlib.sha256(json.dumps(
+            backend_spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+      spec = lifecycle._journal_expected_spec(entry, journal, intent, RUN)
+      self.assertEqual({"host_address": None, "host_port": None,
+                        "container_port": port},
+                       {key: spec[key] for key in ("host_address", "host_port", "container_port")})
+
+    caddy_spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+      "labels": labels, "image_id": intent["caddy_image_id"],
+      "network_id": network_id, "aliases": ["caddy"], "private_network": True,
+      "host_address": "100.64.0.2",
+      "published_ports": [{"host_port": 443, "container_port": 443},
+                           {"host_port": 8443, "container_port": 8443}],
+      "mounts": [
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/Caddyfile",
+         "destination": "/etc/caddy/Caddyfile", "read_only": True},
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/assetlinks.json",
+         "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+        {"source": "$HOME/" + intent["caddy_tls"]["certificate_ref"],
+         "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+        {"source": "$HOME/" + intent["caddy_tls"]["private_key_ref"],
+         "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+    }
+    caddy_entry = {"kind": "caddy-container", "locator": caddy_spec["name"],
+      "owner_run_id": RUN, "network_id": network_id,
+      "image_id": intent["caddy_image_id"],
+      "spec_sha256": hashlib.sha256(json.dumps(caddy_spec, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()}
+    self.assertEqual(caddy_spec, lifecycle._journal_expected_spec(caddy_entry, journal, intent, RUN))
+    caddy_config_spec = {"kind": "caddy-config", "locator": "Caddyfile",
+      "resource_id": "caddyfile",
+      "path": f"$HOME/.local/state/keycloakctl/runs/{RUN}/Caddyfile",
+      "config_sha256": intent["caddyfile_sha256"],
+      "file_mode": 0o600, "directory_mode": 0o700}
+    caddy_config = {**caddy_config_spec, "owner_run_id": RUN,
+      "spec_sha256": hashlib.sha256(json.dumps(caddy_config_spec, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()}
+    self.assertIsNone(lifecycle._journal_expected_spec(
+      caddy_config, journal, intent, RUN))
+    for mount_kind, source_key, destination, locator in (
+        ("certificate", "certificate_ref", "/run/keycloakctl/tls/certificate.pem", "caddy-tls-cert"),
+        ("private-key", "private_key_ref", "/run/keycloakctl/tls/private-key.pem", "caddy-tls-key")):
+      mount_spec = {"kind": "tls-material-mount", "locator": locator,
+        "resource_id": locator, "mount_destination": destination,
+        "source_ref": intent["caddy_tls"][source_key], "read_only": True,
+        "file_mode": 0o600, "directory_mode": 0o700}
+      mount = {**mount_spec, "owner_run_id": RUN,
+        "spec_sha256": hashlib.sha256(json.dumps(mount_spec, sort_keys=True,
+          separators=(",", ":")).encode()).hexdigest()}
+      self.assertIsNone(lifecycle._journal_expected_spec(mount, journal, intent, RUN))
+      altered = copy.deepcopy(mount)
+      altered["source_ref"] = "tls/unbound.pem"
+      with self.subTest(mount=mount_kind), self.assertRaises(ValueError):
+        lifecycle._journal_expected_spec(altered, journal, intent, RUN)
+
+  def test_v6_deploy_creates_private_backends_and_verified_caddy_only_ingress(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+
+    deployed = lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+
+    backend_specs = [item for name, item in self.adapter.objects.items()
+                     if name[0] == "container" and item["role"] in ("keycloak", "rp")]
+    self.assertEqual(2, len(backend_specs))
+    self.assertTrue(all(item["host_address"] is None and item["host_port"] is None
+                        for item in backend_specs))
+    caddy = next(item for name, item in self.adapter.objects.items()
+                 if name[0] == "container" and item["role"] == "caddy")
+    self.assertEqual("100.64.0.2", caddy["host_address"])
+    self.assertEqual([443, 8443], [binding["host_port"]
+                                   for binding in caddy["published_ports"]])
+    endpoints = [item for item in deployed["record"]["resources"]
+                 if item["kind"] == "published-endpoint"]
+    self.assertEqual({"assetlinks-endpoint": 443, "service-endpoint": 8443},
+                     {item["resource_id"]: item["port"] for item in endpoints})
+    self.assertTrue(all(item["container_id"] == caddy["id"] for item in endpoints))
+    self.assertEqual("verified", next(item["state"] for item in deployed["journal"]["resources"]
+                                       if item["kind"] == "caddy-container"))
+    self.assertEqual("caddyfile", next(item["resource_id"]
+                                       for item in deployed["journal"]["resources"]
+                                       if item["kind"] == "caddy-config"))
+    recovered = lifecycle.deployed_from_journal(
+        intent, plan, RUN, lifecycle._canonical_intent(intent), self.adapter)
+    self.assertEqual(3, recovered["record"]["schema_version"])
+    self.assertEqual("container-caddy", next(item["resource_id"]
+        for item in recovered["record"]["resources"]
+        if item["kind"] == "caddy-container"))
+
+  def test_v6_configure_persists_bound_record_and_teardown_recovers_from_journal(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+    lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+    deployed = lifecycle.deployed_from_journal(
+      intent, plan, RUN, lifecycle._canonical_intent(intent), self.adapter)
+
+    configured = lifecycle.configure(intent, plan, RUN, self.root, self.adapter, deployed)
+
+    record = configured["record"]
+    self.assertTrue(issue74_deployment_record.validate_record(
+      record, RUN, lifecycle._canonical_intent(intent)))
+    self.assertEqual(record, self.adapter.ownership_record)
+    self.assertEqual({"assetlinks-endpoint": 443, "service-endpoint": 8443}, {
+      item["resource_id"]: item["port"] for item in record["resources"]
+      if item["kind"] == "published-endpoint"})
+    caddy_id = next(item["resource_id"] for item in record["resources"]
+                    if item["kind"] == "caddy-container")
+    self.assertTrue(all(item["container_id"] == caddy_id for item in record["resources"]
+                        if item["kind"] == "published-endpoint"))
+
+    self.assertTrue(lifecycle.teardown_from_journal(
+      intent, plan, RUN, self.root, self.adapter))
+    self.assertTrue(all(item["state"] == "absent" for item in self.adapter.attempt["resources"]))
+
+  def test_v6_teardown_from_journal_removes_proxy_before_private_backends(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+    lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+    self.adapter.events.clear()
+
+    self.assertTrue(lifecycle.teardown_from_journal(intent, plan, RUN, self.root, self.adapter))
+
+    removals = [event[2] for event in self.adapter.events if event[0] == "remove_exact_resource"]
+    self.assertEqual("container-caddy", removals[0])
+    self.assertLess(removals.index("container-caddy"), removals.index("container-keycloak"))
+    self.assertLess(removals.index("container-caddy"), removals.index("container-rp"))
+    self.assertTrue(self.adapter.private_dir_missing)
+    self.assertEqual("complete", self.adapter.attempt["state"])
+    self.assertTrue(all(item["state"] == "absent" for item in self.adapter.attempt["resources"]))
+
+  def test_v6_deploy_rejects_caddy_artifact_mismatch_before_resource_creation(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "$HOME/.local/share/caddy/certs/host.crt",
+        "private_key_ref": "$HOME/.local/share/caddy/certs/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"],
+      caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"])
+
+    with self.assertRaises(lifecycle.LifecycleRejected):
+      lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+
+    self.assertEqual(["engine_identity", "caddy_artifact_bytes", "caddy_artifact_bytes"],
+                     [event[0] for event in self.adapter.events])
+    self.assertIsNotNone(self.adapter.attempt)
+    self.assertIsNone(self.adapter.ownership_record)
+    self.assertFalse(any(event[0] in ("create_network", "create_volume", "create_container")
+                         for event in self.adapter.events))
+
+  def test_v6_unconfigured_configure_paths_stay_gated_and_teardown_needs_owned_state(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "$HOME/.local/share/caddy/certs/host.crt",
+        "private_key_ref": "$HOME/.local/share/caddy/certs/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"],
+      caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"])
+
+    operations = (
+      ("configure", lambda: lifecycle.configure(
+        intent, plan, RUN, self.root, self.adapter, deployed=None)),
+      ("teardown", lambda: lifecycle.teardown_from_journal(
+        intent, plan, RUN, self.root, self.adapter)),
+      ("deployed-from-journal", lambda: lifecycle.deployed_from_journal(
+        intent, plan, RUN, lifecycle._canonical_intent(intent), self.adapter)),
+      ("teardown-from-journal", lambda: lifecycle.teardown_from_journal(
+        intent, plan, RUN, self.root, self.adapter)),
+    )
+    for operation, invoke in operations:
+      with self.subTest(operation=operation):
+        self.adapter.events.clear()
+        with self.assertRaises(lifecycle.LifecycleRejected):
+          invoke()
+        expected_events = ["engine_identity"] if operation == "configure" else (
+            [] if operation == "deployed-from-journal" else ["engine_identity"])
+        self.assertEqual(expected_events, [event[0] for event in self.adapter.events])
+        self.assertIsNone(self.adapter.attempt)
+        self.assertIsNone(self.adapter.ownership_record)
 
   def test_deploy_pins_images_and_verifies_private_resources_before_configure(self):
     result = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
@@ -346,7 +722,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual(["image_present", "image_present"],
                      [e[0] for e in self.adapter.events if e[0] == "image_present"][:2])
     self.assertFalse(any(e[0] == "pull_image" for e in self.adapter.events))
-    self.assertEqual({18080, 18081}, {item["port"] for item in result["record"]["resources"] if item["kind"] == "published-endpoint"})
+    self.assertEqual({443, 8443}, {item["port"] for item in result["record"]["resources"] if item["kind"] == "published-endpoint"})
     self.assertNotIn("admin", repr(result["record"]).lower())
 
   def test_production_adapter_persists_journal_locally_with_compare_and_swap(self):
@@ -402,7 +778,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
     names = [event[0] for event in self.adapter.events]
     self.assertIn("bootstrap_admin", names)
-    self.assertEqual(2, names.count("start_container"))
+    self.assertEqual(3, names.count("start_container"))
     self.assertLess(names.index("bootstrap_admin"), names.index("start_container"))
     self.assertEqual({True}, {item["running"] for item in deployed["containers"]})
     journal = attempt_journal.load_journal(RUN, self.intent_raw, self.adapter)
@@ -450,6 +826,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       with self.subTest(mismatch=mismatch):
         adapter = FakeAdapter()
         deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+        adapter.events.clear()
         adapter.mismatch = mismatch
         with self.assertRaises(lifecycle.LifecycleRejected):
           lifecycle.configure(self.intent, self.plan, RUN, self.root, adapter, deployed)
@@ -462,8 +839,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     adapter.stuck_removal_kind = "network"
     before = len(adapter.events)
     with self.assertRaises(lifecycle.LifecycleRejected):
-      lifecycle.teardown(self.intent, self.plan, RUN, self.root, adapter,
-                         configured["record"])
+      lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, adapter)
     teardown_events = adapter.events[before:]
     self.assertTrue(adapter.staged_configs)
     names = [event[0] for event in teardown_events]
@@ -476,6 +852,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
 
   def test_configure_rejects_owner_bytes_that_mismatch_the_bound_hash(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
+    self.adapter.events.clear()
     self.adapter.owner_digest_mismatch = True
     with self.assertRaises(lifecycle.LifecycleRejected):
       lifecycle.configure(self.intent, self.plan, RUN, self.root, self.adapter, deployed)
@@ -527,15 +904,15 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         before = len(adapter.events)
         adapter.mismatch = mismatch
         with self.assertRaises(lifecycle.LifecycleRejected):
-          lifecycle.teardown(self.intent, self.plan, RUN, self.root, adapter, configured["record"])
+          lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, adapter)
         self.assertFalse(any(e[0] == "remove_exact_resource" for e in adapter.events[before:]))
 
   def test_teardown_uses_helper_absence_proof_without_reauthentication(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
     configured = lifecycle.configure(self.intent, self.plan, RUN, self.root,
                                     self.adapter, deployed)
-    self.assertTrue(lifecycle.teardown(
-        self.intent, self.plan, RUN, self.root, self.adapter, configured["record"]))
+    self.assertTrue(lifecycle.teardown_from_journal(
+        self.intent, self.plan, RUN, self.root, self.adapter))
 
   def test_journal_teardown_uses_helper_absence_proof_without_reauthentication(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
@@ -561,9 +938,10 @@ class LifecycleCoordinatorTest(unittest.TestCase):
   def test_teardown_order_and_exact_absent_continuation(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
     configured = lifecycle.configure(self.intent, self.plan, RUN, self.root, self.adapter, deployed)
-    lifecycle.teardown(self.intent, self.plan, RUN, self.root, self.adapter, configured["record"])
+    lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, self.adapter)
     removed = [e[1] for e in self.adapter.events if e[0] == "remove_exact_resource"]
-    self.assertEqual(["rp-container", "keycloak-container", "keycloak-data-volume", "network"], removed)
+    self.assertEqual(["caddy-container", "rp-container", "keycloak-container",
+                      "keycloak-data-volume", "network"], removed)
     event_names = [event[0] for event in self.adapter.events]
     self.assertLess(event_names.index("remove_temporary_admin_account"),
                     event_names.index("remove_bootstrap_secret"))
@@ -576,30 +954,30 @@ class LifecycleCoordinatorTest(unittest.TestCase):
                           and event[1] in ("realm", "client", "verifier-principal")])
     before_retry = len(self.adapter.events)
     creates_before_retry = len([event for event in self.adapter.events if event[0].startswith("create_")])
-    self.assertTrue(lifecycle.teardown(self.intent, self.plan, RUN, self.root,
-                                       self.adapter, configured["record"]))
+    self.assertTrue(lifecycle.teardown_from_journal(
+        self.intent, self.plan, RUN, self.root, self.adapter))
     retry_events = self.adapter.events[before_retry:]
     self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config",
                                       "remove_private_directory") for event in retry_events))
     creates_after_retry = len([event for event in self.adapter.events if event[0].startswith("create_")])
     self.assertEqual(creates_before_retry, creates_after_retry)
 
-  def test_teardown_requires_persisted_record_and_preflights_derived_config_bytes(self):
+  def test_teardown_requires_persisted_journal_and_preflights_caddy_config_bytes(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
-    configured = lifecycle.configure(self.intent, self.plan, RUN, self.root, self.adapter, deployed)
-    record = configured["record"]
-    self.adapter.ownership_record = None
+    lifecycle.configure(self.intent, self.plan, RUN, self.root, self.adapter, deployed)
+    journal = copy.deepcopy(self.adapter.attempt)
+    self.adapter.attempt = None
     before = len(self.adapter.events)
     with self.assertRaises(lifecycle.LifecycleRejected):
-      lifecycle.teardown(self.intent, self.plan, RUN, self.root, self.adapter, record)
+      lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, self.adapter)
     self.assertFalse(any(event[0] == "remove_exact_resource"
                          for event in self.adapter.events[before:]))
 
-    self.adapter.ownership_record = copy.deepcopy(record)
+    self.adapter.attempt = journal
     self.adapter.mismatch = "derived-config"
     before = len(self.adapter.events)
     with self.assertRaises(lifecycle.LifecycleRejected):
-      lifecycle.teardown(self.intent, self.plan, RUN, self.root, self.adapter, record)
+      lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, self.adapter)
     self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config")
                          for event in self.adapter.events[before:]))
 
@@ -626,26 +1004,30 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     configured = lifecycle.configure(self.intent, self.plan, RUN, self.root, adapter, deployed)
     self.assertNotIn("admin_absent", [event[0] for event in adapter.events])
     before = len(adapter.events)
-    lifecycle.teardown(self.intent, self.plan, RUN, self.root, adapter, configured["record"])
+    lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, adapter)
     teardown_events = adapter.events[before:]
-    self.assertEqual(["rp-container", "keycloak-container", "keycloak-data-volume", "network"],
+    self.assertEqual(["caddy-container", "rp-container", "keycloak-container",
+                      "keycloak-data-volume", "network"],
         [event[1] for event in teardown_events if event[0] == "remove_exact_resource"])
 
   def test_public_cli_uses_default_deploy_adapter_from_sealed_run_intent(self):
+    import tempfile
     intent = copy.deepcopy(self.intent)
     state = {"run_id": RUN, "profile": "readiness"}
-    config = {"profile": "readiness", "remote": {
-        "target_dns_name": intent["target"]["dns_name"],
-        "target_user": intent["target"]["os_account"]}}
+    config = json.loads(self.config_raw)
     adapter = object()
-    args_config = CONFIG
+    args_config = self.config_raw
     output = __import__("io").StringIO()
 
-    def checked_deploy_run(args):
-      args.config_raw = args_config
-      return state, config
+    repo_root = Path(keycloakctl_cli.__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory() as temporary:
+      assetlinks_path = Path(temporary) / "assetlinks.json"
+      assetlinks_path.write_bytes(self.adapter.assetlinks)
+      def checked_deploy_run(args):
+        args.config_raw = args_config
+        return state, config
 
-    with (patch.object(keycloakctl_cli, "ROOT", self.root),
+      with (patch.object(keycloakctl_cli, "ROOT", repo_root),
           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
           patch.object(keycloakctl_cli, "authorize"),
           patch.object(keycloakctl_cli, "guard_phase"),
@@ -659,8 +1041,9 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           patch("scripts.issue74_target_lifecycle.deploy",
                 return_value={"journal": {"state": "deploying"}}) as deploy,
           __import__("contextlib").redirect_stdout(output)):
-      result = keycloakctl_cli.main(["deploy", "--run-id", RUN,
-                                     "--config", "unused.json", "--allow-live"])
+        result = keycloakctl_cli.main(["deploy", "--run-id", RUN,
+            "--config", "unused.json", "--assetlinks", str(assetlinks_path),
+            "--allow-live"])
 
     self.assertEqual(0, result)
     self.assertGreaterEqual(publish.call_count, 1)
@@ -669,8 +1052,13 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         provider_image_id=intent["provider_image_id"],
         rp_fixture_image_id=intent["rp_fixture_image_id"],
         bound_intent_sha256="a" * 64,
-        baseline_raw=None)
-    deploy.assert_called_once_with(intent, self.plan, RUN, self.root, adapter)
+        baseline_raw=None, caddy_image_id=intent["caddy_image_id"],
+        caddyfile_sha256=intent["caddyfile_sha256"],
+        assetlinks_sha256=intent["assetlinks_sha256"],
+        caddy_tls=intent["caddy_tls"],
+        caddyfile_bytes=self.adapter.caddyfile,
+        assetlinks_bytes=self.adapter.assetlinks)
+    deploy.assert_called_once_with(intent, self.plan, RUN, repo_root, adapter)
     self.assertIn("deploy operation completed", output.getvalue())
 
   def test_public_cli_refuses_if_the_sealed_intent_changes_after_adapter_binding(self):
@@ -681,13 +1069,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     second = copy.deepcopy(self.intent)
     second["target"]["ip_address"] = "100.64.0.9"
     state = {"run_id": RUN, "profile": "readiness"}
-    config = {"profile": "readiness", "remote": {
-        "target_dns_name": first["target"]["dns_name"],
-        "target_user": first["target"]["os_account"]}}
+    config = json.loads(self.config_raw)
     errors = io.StringIO()
 
     def checked_deploy_run(args):
-      args.config_raw = CONFIG
+      args.config_raw = self.config_raw
       return state, config
 
     with (patch.object(keycloakctl_cli, "ROOT", self.root),
@@ -699,15 +1085,16 @@ class LifecycleCoordinatorTest(unittest.TestCase):
               (first, "runner@host.example", "a" * 64),
               (second, "runner@host.example", "b" * 64)]),
           patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=self.plan),
-          patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY", None),
-          patch("scripts.issue74_remote_adapter.subprocess.Popen") as popen,
+          patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY",
+                       return_value=__import__("types").SimpleNamespace(
+                           bound_intent_sha256="a" * 64)) as factory,
           contextlib.redirect_stderr(errors)):
       result = keycloakctl_cli.main(["deploy", "--run-id", RUN,
                                      "--config", "unused.json", "--allow-live"])
 
     self.assertEqual(2, result)
     self.assertIn("run-intent readback conflict", errors.getvalue())
-    popen.assert_not_called()
+    factory.assert_called_once()
 
   def test_public_cli_deploy_dispatches_through_fake_adapter_and_refuses_without_authorization(self):
     adapter = FakeAdapter()
@@ -715,9 +1102,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     intent = copy.deepcopy(self.intent)
     output = __import__("io").StringIO()
     errors = __import__("io").StringIO()
+    config = {"remote": {"target_dns_name": intent["target"]["dns_name"],
+                         "target_user": intent["target"]["os_account"]}}
     def checked_deploy_run(args):
       args.config_raw = CONFIG
-      return state, {}
+      return state, config
 
     with (patch.object(keycloakctl_cli, "ROOT", self.root),
           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
@@ -752,6 +1141,124 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertFalse(unauthorized.events)
     self.assertFalse(output.getvalue())
 
+  def test_public_dispatch_v6_deploy_runs_the_caddy_only_lifecycle(self):
+    from types import SimpleNamespace
+
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    intent_raw = lifecycle._canonical_intent(intent)
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(intent_raw).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+    adapter = FakeAdapter()
+    args = SimpleNamespace(allow_live=True, config_raw=CONFIG)
+    state = {"run_id": RUN, "profile": "readiness"}
+    config = json.loads(CONFIG)
+    config.update(remote={"target_dns_name": intent["target"]["dns_name"],
+      "target_user": intent["target"]["os_account"]})
+    digest = hashlib.sha256(intent_raw).hexdigest()
+    with (patch.object(keycloakctl_cli, "publish_target_and_intent",
+                       return_value=(intent, "runner@host.example", digest)),
+          patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=plan)):
+      result = keycloakctl_cli.dispatch_issue74_target_operation(
+          "deploy", state, config, args, adapter)
+
+    self.assertIn("caddy-container", [entry["kind"] for entry in result["record"]["resources"]])
+    self.assertEqual([], [entry for entry in result["record"]["resources"]
+                          if entry["kind"] == "published-endpoint"
+                          and entry["container_id"] not in {
+                              item["resource_id"] for item in result["record"]["resources"]
+                              if item["kind"] == "caddy-container"}])
+    self.assertEqual({"host_address": None, "host_port": None}, {
+        key: next(item for item in result["containers"] if item["role"] == "keycloak")[key]
+        for key in ("host_address", "host_port")})
+    self.assertIn("create_container", [event[0] for event in adapter.events])
+
+  def test_public_dispatch_v6_teardown_uses_journal_and_requires_invocation_flag(self):
+    import tempfile
+    from types import SimpleNamespace
+
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      schema_dir = root / "config/keycloakctl"
+      schema_dir.mkdir(parents=True)
+      source_schema_dir = Path(keycloakctl_cli.__file__).resolve().parents[1] / "config/keycloakctl"
+      for name in ("config.schema.json", "issue74-run-intent.schema.json",
+                   "issue74-deploy-plan.schema.json",
+                   "issue74-deployment-resources.schema.json",
+                   "issue74-attempt-journal.schema.json"):
+        (schema_dir / name).write_bytes((source_schema_dir / name).read_bytes())
+      run_dir = root / "target/keycloakctl/runs" / RUN
+      run_dir.mkdir(parents=True, mode=0o700)
+      run_dir.chmod(0o700)
+      intent_raw = lifecycle._canonical_intent(intent)
+      (run_dir / "run-intent.json").write_bytes(intent_raw)
+      (run_dir / "run-intent.json").chmod(0o600)
+      plan = copy.deepcopy(self.plan)
+      plan.update(schema_version=2, intent_sha256=hashlib.sha256(intent_raw).hexdigest(),
+        caddyfile_sha256=intent["caddyfile_sha256"],
+        assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+        run_topology=intent["run_topology"])
+      lifecycle.deploy(intent, plan, RUN, root, self.adapter)
+      self.adapter.events.clear()
+      digest = hashlib.sha256(intent_raw).hexdigest()
+      args = SimpleNamespace(allow_live=False, config_raw=CONFIG)
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "publish_target_and_intent",
+                         return_value=(intent, "runner@host.example", digest)) as publish,
+            patch.object(issue74_deploy_plan, "read_plan", return_value=plan)):
+        with self.assertRaises(keycloakctl_cli.Rejected):
+          keycloakctl_cli.dispatch_issue74_target_operation(
+              "teardown", {"run_id": RUN}, {}, args, self.adapter)
+        publish.assert_not_called()
+        self.assertFalse(self.adapter.events)
+        args.allow_live = True
+        output = __import__("io").StringIO()
+        errors = __import__("io").StringIO()
+        config = json.loads(CONFIG)
+        config["version"] = 3
+        def checked_run(_args):
+          _args.config_raw = CONFIG
+          return {"run_id": RUN, "profile": "readiness"}, config
+        with (patch.object(keycloakctl_cli, "authorize"),
+              patch.object(keycloakctl_cli, "checked_run", side_effect=checked_run),
+              patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY",
+                           return_value=self.adapter),
+              __import__("contextlib").redirect_stdout(output),
+              __import__("contextlib").redirect_stderr(errors)):
+          result = keycloakctl_cli.main(
+              ["teardown", "--run-id", RUN, "--config", "unused.json", "--allow-live"])
+
+    self.assertEqual(0, result, errors.getvalue())
+    self.assertFalse(output.getvalue())
+    removed = [event[2] for event in self.adapter.events if event[0] == "remove_exact_resource"]
+    self.assertLess(removed.index("container-caddy"), removed.index("container-keycloak"))
+    self.assertEqual("complete", self.adapter.attempt["state"])
+
   def test_public_cli_configure_and_teardown_dispatch_through_fake_adapter(self):
     import contextlib
     import io
@@ -762,7 +1269,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     state = {"run_id": RUN, "profile": "readiness"}
     intent = copy.deepcopy(self.intent)
     intent.update(baseline_sha256="a" * 64, projection_sha256="b" * 64)
-    config = json.loads(CONFIG)
+    config = json.loads(self.config_raw)
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       schema_directory = root / "config/keycloakctl"
@@ -771,6 +1278,10 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       shutil.copyfile(source_schema, schema_directory / "config.schema.json")
       intent_schema = schema_directory / "issue74-run-intent.schema.json"
       shutil.copyfile(source_schema.parent / "issue74-run-intent.schema.json", intent_schema)
+      shutil.copyfile(source_schema.parent / "issue74-deploy-plan.schema.json",
+                      schema_directory / "issue74-deploy-plan.schema.json")
+      shutil.copyfile(source_schema.parent / "caddyfile.template",
+                      schema_directory / "caddyfile.template")
       run_dir = root
       for part in ("target", "keycloakctl", "runs", RUN):
         run_dir = run_dir / part
@@ -780,11 +1291,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       intent_path = run_dir / "run-intent.json"
       intent_path.write_bytes(raw)
       intent_path.chmod(0o600)
-      plan = issue74_deploy_plan.persist_plan(RUN, raw, CONFIG, root=root)
+      plan = issue74_deploy_plan.persist_plan(RUN, raw, self.config_raw, root=root)
       lifecycle.deploy(intent, plan, RUN, root, adapter)
 
       def checked_run(args):
-        args.config_raw = CONFIG
+        args.config_raw = self.config_raw
         return state, config
 
       baseline_raw = b'{"fixture":"baseline"}'
@@ -797,6 +1308,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       baseline_path.write_bytes(baseline_raw)
       baseline_path.chmod(0o600)
       (root / "projection.json").write_bytes(projection_raw)
+      assetlinks_path = root / "assetlinks.json"
+      assetlinks_path.write_bytes(adapter.assetlinks)
       output = io.StringIO()
       errors = io.StringIO()
       target_adapter = patch("scripts.issue74_remote_adapter.TailscalePodmanAdapter",
@@ -810,7 +1323,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           patch.object(keycloakctl_cli, "validate_artifact_bytes", return_value={
               "baseline_sha256": "a" * 64, "projection_sha256": "b" * 64}),
           patch.object(keycloakctl_cli, "load_config_source",
-                       return_value=(config, CONFIG)),
+                       return_value=(config, self.config_raw)),
           patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY", None),
       )
       with contextlib.ExitStack() as stack:
@@ -823,7 +1336,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         configure_result = keycloakctl_cli.main(
             ["configure", "--run-id", RUN, "--config", "unused.json",
              "--baseline", str(baseline_path),
-             "--projection", str(root / "projection.json"), "--allow-live"])
+             "--projection", str(root / "projection.json"),
+             "--assetlinks", str(assetlinks_path), "--allow-live"])
         teardown_result = keycloakctl_cli.main(
             ["teardown", "--run-id", RUN, "--config", "unused.json", "--allow-live"])
 
@@ -841,6 +1355,124 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       self.assertEqual("a" * 64, call.kwargs["bound_intent_sha256"])
       self.assertEqual(baseline_raw if index == 0 else None,
                        call.kwargs["baseline_raw"])
+
+  def test_public_cli_v6_configure_and_teardown_use_bound_caddy_adapter(self):
+    import contextlib
+    import io
+    import shutil
+    import tempfile
+    from hashlib import sha256
+    from scripts import issue74_caddyfile
+
+    adapter = FakeAdapter()
+    config = json.loads((Path(keycloakctl_cli.__file__).resolve().parents[1] /
+                         "config/keycloakctl/readiness.json").read_bytes())
+    intent = copy.deepcopy(self.intent)
+    config["remote"]["target_dns_name"] = intent["target"]["dns_name"]
+    config["remote"]["target_user"] = intent["target"]["os_account"]
+    config["remote"]["target_ip"] = intent["target"]["ip_address"]
+    config["remote"]["proxy_ip"] = intent["target"]["ip_address"]
+    config["remote"]["public_origin"] = f"https://{intent['target']['dns_name']}:8443"
+    config["remote"]["rp_public_origin"] = config["remote"]["public_origin"]
+    config["remote"]["assetlinks_sha256"] = sha256(adapter.assetlinks).hexdigest()
+    config_raw = keycloakctl_cli.canonical_json(config)
+    template_raw = (Path(keycloakctl_cli.__file__).resolve().parents[1] /
+                    "config/keycloakctl/caddyfile.template").read_bytes()
+    adapter.caddyfile = issue74_caddyfile.render_caddyfile(
+        template_raw, sha256(template_raw).hexdigest(), intent["target"]["dns_name"])
+    intent.update(config_sha256=sha256(config_raw).hexdigest())
+    intent.update(schema_version=6, baseline_sha256="a" * 64,
+        projection_sha256="b" * 64, caddy_image_id="sha256:" + "3" * 64,
+        caddyfile_sha256=sha256(adapter.caddyfile).hexdigest(),
+        assetlinks_sha256=sha256(adapter.assetlinks).hexdigest(),
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+          "directory_mode": "0700", "private_key_mode": "0600",
+          "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": intent["target"]["ip_address"],
+            "host_binding": "target-tailscale-ip", "published_ports": [443, 8443]},
+          "backends": {"host_published_ports": []}})
+    intent_raw = lifecycle._canonical_intent(intent)
+    keycloakctl_cli.validate_run_intent_document(intent)
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=sha256(intent_raw).hexdigest(),
+        caddyfile_sha256=intent["caddyfile_sha256"],
+        assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+        run_topology=intent["run_topology"])
+    state = {"run_id": RUN, "profile": "readiness"}
+
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      schema_directory = root / "config/keycloakctl"
+      schema_directory.mkdir(parents=True)
+      source_schema = Path(keycloakctl_cli.__file__).resolve().parents[1] / "config/keycloakctl"
+      for name in ("config.schema.json", "issue74-run-intent.schema.json", "caddyfile.template"):
+        shutil.copyfile(source_schema / name, schema_directory / name)
+      run_dir = root / "target/keycloakctl/runs" / RUN
+      run_dir.mkdir(parents=True, mode=0o700)
+      run_dir.chmod(0o700)
+      (run_dir / "run-intent.json").write_bytes(intent_raw)
+      (run_dir / "run-intent.json").chmod(0o600)
+      # The v6 plan producer/readback is covered separately; inject its exact
+      # validated record here to exercise the executable public dispatch path.
+      persisted_plan = plan
+      lifecycle.deploy(intent, persisted_plan, RUN, root, adapter)
+      assetlinks_path = root / "assetlinks.json"
+      assetlinks_path.write_bytes(adapter.assetlinks)
+      baseline_path = root / "baseline.json"
+      baseline_path.write_bytes(b"baseline fixture")
+      projection_path = root / "projection.json"
+      projection_path.write_bytes(b"projection fixture")
+      data_home = root / "xdg-data"
+      baseline_store = data_home / "keycloakctl/baselines"
+      baseline_store.mkdir(parents=True, mode=0o700)
+      baseline_store.chmod(0o700)
+      baseline_raw = b'{"fixture":"baseline"}'
+      stored_baseline = baseline_store / f"{sha256(baseline_raw).hexdigest()}.json"
+      stored_baseline.write_bytes(baseline_raw)
+      stored_baseline.chmod(0o600)
+      output, errors = io.StringIO(), io.StringIO()
+      def checked_run(args):
+        args.config_raw = config_raw
+        return state, config
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(keycloakctl_cli, "ROOT", root))
+        stack.enter_context(patch.object(keycloakctl_cli, "authorize"))
+        stack.enter_context(patch.object(keycloakctl_cli, "checked_run", side_effect=checked_run))
+        stack.enter_context(patch.object(keycloakctl_cli, "load_config_source",
+            return_value=(config, config_raw)))
+        stack.enter_context(patch.object(keycloakctl_cli, "publish_target_and_intent",
+            return_value=(intent, "runner@host.example", sha256(intent_raw).hexdigest())))
+        stack.enter_context(patch.object(issue74_deploy_plan, "read_plan",
+            return_value=persisted_plan))
+        stack.enter_context(patch.object(keycloakctl_cli, "read_restricted_baseline",
+            return_value=baseline_raw))
+        stack.enter_context(patch.object(keycloakctl_cli, "validate_artifact_bytes",
+            return_value={"baseline_sha256": "a" * 64, "projection_sha256": "b" * 64}))
+        stack.enter_context(patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY", None))
+        adapter_factory = stack.enter_context(patch(
+            "scripts.issue74_remote_adapter.TailscalePodmanAdapter", return_value=adapter))
+        stack.enter_context(patch.dict("os.environ", {"XDG_DATA_HOME": str(data_home)}))
+        stack.enter_context(contextlib.redirect_stdout(output))
+        stack.enter_context(contextlib.redirect_stderr(errors))
+        configure_result = keycloakctl_cli.main([
+            "configure", "--run-id", RUN, "--config", str(root / "runtime.json"),
+            "--assetlinks", str(assetlinks_path), "--baseline", str(stored_baseline),
+            "--projection", str(projection_path), "--allow-live"])
+        teardown_result = keycloakctl_cli.main([
+            "teardown", "--run-id", RUN, "--config", str(root / "runtime.json"),
+            "--allow-live"])
+      self.assertEqual(0, configure_result, errors.getvalue())
+      self.assertEqual(0, teardown_result, errors.getvalue())
+      self.assertEqual(2, adapter_factory.call_count)
+      for call in adapter_factory.call_args_list:
+        self.assertEqual(intent["caddy_image_id"], call.kwargs["caddy_image_id"])
+        self.assertEqual(intent["caddy_tls"], call.kwargs["caddy_tls"])
+        self.assertEqual(intent["caddyfile_sha256"], call.kwargs["caddyfile_sha256"])
+      self.assertIn("run_admin_helper", [event[0] for event in adapter.events])
+      self.assertIn("remove_exact_resource", [event[0] for event in adapter.events])
+      self.assertEqual("complete", adapter.attempt["state"])
 
   def test_production_adapter_persists_and_reads_back_configured_ownership_record(self):
     import shutil
@@ -890,7 +1522,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     journal = attempt_journal.load_journal(RUN, self.intent_raw, adapter)
     self.assertEqual("configuring", journal["state"])
     self.assertIn(("podman-secret", lifecycle.SECRET_NAME), adapter.server_resources)
-    self.assertEqual(2, len(adapter.staged_configs))
+    self.assertEqual(4, len(adapter.staged_configs))
 
     adapter.failure = None
     self.assertTrue(lifecycle.teardown_from_journal(

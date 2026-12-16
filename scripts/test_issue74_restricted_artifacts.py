@@ -14,7 +14,35 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import issue74_restricted_artifacts as restricted
+from scripts import issue74_caddyfile
 from scripts import keycloakctl_cli
+
+
+class CaddyfileRenderTests(unittest.TestCase):
+  def test_template_renders_expected_private_routes_and_rejects_unbound_inputs(self):
+    template = (Path(__file__).resolve().parents[1] / "config/keycloakctl/caddyfile.template").read_bytes()
+    expected_hash = "b75565069f6a8e7254a449e191b772507908f1146738d74d1f5989206f3f1543"
+    rendered = issue74_caddyfile.render_caddyfile(
+        template, expected_hash, "ben-x260.tailca8b51.ts.net")
+    self.assertEqual(rendered.count(b"https://ben-x260.tailca8b51.ts.net"), 2)
+    self.assertIn(b"path /.well-known/assetlinks.json", rendered)
+    self.assertIn(b"rewrite * /assetlinks.json", rendered)
+    self.assertIn(b"root * /run/keycloakctl/assetlinks", rendered)
+    self.assertIn(b"path /realms/*", rendered)
+    self.assertIn(b"@private path /admin* /realms/master /realms/master/* /health* /metrics*", rendered)
+    self.assertIn(b"path /rp/callback", rendered)
+    self.assertNotIn(b"path /rp/*", rendered)
+    self.assertIn(b"reverse_proxy keycloak:8080", rendered)
+    self.assertIn(b"reverse_proxy rp:8081", rendered)
+    self.assertEqual(rendered.count(b"respond 404"), 3)
+    for bad_template, digest, hostname in (
+        (template + b"# drift\\n", expected_hash, "ben-x260.tailca8b51.ts.net"),
+        (template, "0" * 64, "ben-x260.tailca8b51.ts.net"),
+        (template, expected_hash, "https://ben-x260.tailca8b51.ts.net"),
+    ):
+      with self.subTest(hostname=hostname, digest=digest), self.assertRaises(
+          issue74_caddyfile.CaddyfileRejected):
+        issue74_caddyfile.render_caddyfile(bad_template, digest, hostname)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +60,7 @@ def fixture_baseline(realm_ref="realm.json", client_ref="client.json"):
       "cases": {case_id: {"definition_projection": "definition", "expected_observations": ["observed"]}
                 for case_id in cases}}
   projection_raw = json.dumps(projection, sort_keys=True, separators=(",", ":")).encode()
-  return {"document_type": "environment-baseline", "schema_version": 2,
+  return {"document_type": "environment-baseline", "schema_version": 3,
       "baseline_id": "offline-test", "revision": 1, "created_at": "2026-11-27T12:00:00Z",
       "supersedes": None,
       "runtime_config": {"sha256": sha256(config).hexdigest(), "artifact_ref": "runtime"},
@@ -42,7 +70,18 @@ def fixture_baseline(realm_ref="realm.json", client_ref="client.json"):
           "ssh_acl_attestation": {"sha256": "2" * 64, "artifact_ref": "acl"}, "operator_scope_ref": "operators"},
       "route": {"route_id": "route-17", "configuration_sha256": "3" * 64,
           "public_origin": ORIGIN + "/", "rp_public_origin": ORIGIN,
+          "assetlinks_origin": "https://keycloak.example.net",
+          "assetlinks_path": "/.well-known/assetlinks.json",
+          "service_path_allowlist": ["/realms/", "/rp/callback"],
           "forwarded_header_contract_sha256": "4" * 64, "owner_attestation_ref": "route"},
+      "caddy_policy": {"image_reference": "docker.io/library/caddy:2.11.9",
+          "image_digest": "sha256:" + "b" * 64,
+          "template_ref": "caddyfile.template", "template_sha256": "c" * 64,
+          "network_scope": "run-scoped-private-podman-network", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443], "backend_host_ports": False,
+          "tls": {"source": "tailscale-issued-https", "certificate_ref": "tls/certificate.pem",
+              "private_key_ref": "tls/private-key.pem", "directory_mode": "0700",
+              "private_key_mode": "0600", "mount_mode": "read-only"}},
       "software_constraints": {"keycloak_source_ref": "source/keycloak", "rp_fixture_source_ref": "source/rp",
           "realm_config": {"artifact_ref": realm_ref, "sha256": "5" * 64},
           "oidc_client_config": {"artifact_ref": client_ref, "sha256": "6" * 64}},
@@ -99,11 +138,12 @@ class RestrictedArtifactTests(unittest.TestCase):
     self.assertEqual(self.realm_raw, result.realm_bytes)
     self.assertEqual(self.client_raw, result.oidc_client_bytes)
 
-  def test_explicit_reader_rejects_non_v2_and_malformed_reference_pairs_before_store_access(self):
+  def test_explicit_reader_rejects_non_v3_and_malformed_reference_pairs_before_store_access(self):
     cases = []
-    old = deepcopy(self.baseline)
-    old["schema_version"] = 1
-    cases.append(old)
+    for version in (1, 2):
+      old = deepcopy(self.baseline)
+      old["schema_version"] = version
+      cases.append(old)
     wrong_type = deepcopy(self.baseline)
     wrong_type["document_type"] = "other"
     cases.append(wrong_type)
@@ -126,20 +166,51 @@ class RestrictedArtifactTests(unittest.TestCase):
       with self.assertRaises(restricted.Rejected):
         restricted.load_restricted_configs(candidate)
 
-  def test_canonical_baseline_schema_is_v2_and_config_refs_are_closed_pairs(self):
+  def test_explicit_reader_rejects_unbound_route_or_caddy_policy_before_store_access(self):
+    mutations = (
+        lambda value: value["route"].pop("assetlinks_origin"),
+        lambda value: value["route"].update(assetlinks_path="/.well-known/other.json"),
+        lambda value: value["route"].update(assetlinks_origin="https://keycloak.example.net:443"),
+        lambda value: value["route"].update(service_path_allowlist=["/realms/", "/admin/"]),
+        lambda value: value.pop("caddy_policy"),
+        lambda value: value["caddy_policy"].update(host_binding="0.0.0.0"),
+        lambda value: value["caddy_policy"].update(published_ports=[443, 18080]),
+        lambda value: value["caddy_policy"].update(backend_host_ports=True),
+        lambda value: value["caddy_policy"].update(image_id="latest"),
+        lambda value: value["caddy_policy"]["tls"].pop("private_key_ref"),
+        lambda value: value["caddy_policy"].update(unrecognized_policy=True),
+        lambda value: value["caddy_policy"]["tls"].update(mount_mode="read-write"),
+    )
+    for mutate in mutations:
+      candidate = deepcopy(self.baseline)
+      mutate(candidate)
+      with self.subTest(candidate=candidate), patch.object(
+          restricted, "_open_store", side_effect=AssertionError("opened store for invalid route policy")):
+        with self.assertRaises(restricted.Rejected):
+          restricted.load_restricted_configs(candidate)
+
+  def test_canonical_baseline_schema_is_v3_and_config_refs_are_closed_pairs(self):
     import jsonschema
     schema = json.loads((ROOT / "config/keycloakctl/issue74-artifact.schema.json").read_text())
     validator = jsonschema.Draft202012Validator(schema)
     self.assertFalse(list(validator.iter_errors(self.baseline)))
-    for change in ("v1", "hash-only", "extra-field"):
+    for change in ("v1", "v2", "hash-only", "extra-field", "backend-host-port", "wrong-port", "writable-key"):
       bad = deepcopy(self.baseline)
       if change == "v1":
         bad["schema_version"] = 1
+      elif change == "v2":
+        bad["schema_version"] = 2
       elif change == "hash-only":
         bad["software_constraints"]["realm_config_sha256"] = "a" * 64
         bad["software_constraints"].pop("realm_config")
-      else:
+      elif change == "extra-field":
         bad["software_constraints"]["realm_config"]["extra"] = "x"
+      elif change == "backend-host-port":
+        bad["caddy_policy"]["backend_host_ports"] = True
+      elif change == "wrong-port":
+        bad["caddy_policy"]["published_ports"] = [443, 18080]
+      else:
+        bad["caddy_policy"]["tls"]["mount_mode"] = "read-write"
       self.assertTrue(list(validator.iter_errors(bad)), change)
 
   def test_references_reject_path_forms(self):
@@ -256,7 +327,10 @@ class RestrictedArtifactTests(unittest.TestCase):
     projection_raw = (ROOT / "config/keycloakctl/issue66-case-projection.json").read_bytes()
     projection = json.loads(projection_raw)
     self.baseline["case_inventory"]["case_ids"] = projection["case_ids"]
-    config_raw = b'{"version":1,"profile":"readiness","engine":"podman"}'
+    config_raw = json.dumps({"version": 3, "profile": "readiness", "engine": "podman",
+        "remote": {"proxy_topology": "same-host", "public_origin": ORIGIN,
+            "rp_public_origin": ORIGIN, "assetlinks_origin": "https://keycloak.example.net",
+            "assetlinks_sha256": "d" * 64}}, sort_keys=True, separators=(",", ":")).encode()
     self.baseline["runtime_config"]["sha256"] = sha256(config_raw).hexdigest()
     self.baseline["case_inventory"]["sha256"] = sha256(projection_raw).hexdigest()
     baseline_raw = json.dumps(self.baseline, separators=(",", ":")).encode()

@@ -42,7 +42,8 @@
         2,
         3,
         4,
-        5
+        5,
+        6
       ]
     },
     "run_id": {
@@ -164,6 +165,40 @@
     "helper_jar_sha256": {
       "$ref": "#/$defs/sha256",
       "description": "Selected helper JAR content digest; a binding, not proof of execution."
+    },
+    "caddy_image_id": {
+      "$ref": "#/$defs/imageId"
+    },
+    "caddyfile_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "assetlinks_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "caddy_tls": {
+      "$ref": "#/$defs/caddyTls"
+    },
+    "run_topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network_scope", "caddy", "backends"],
+      "properties": {
+        "network_scope": {"const": "run-scoped-private-podman-network"},
+        "caddy": {
+          "type": "object", "additionalProperties": false,
+          "required": ["host_ip", "host_binding", "published_ports"],
+          "properties": {
+            "host_ip": {"type": "string", "format": "ipv4"},
+            "host_binding": {"const": "target-tailscale-ip"},
+            "published_ports": {"const": [443, 8443]}
+          }
+        },
+        "backends": {
+          "type": "object", "additionalProperties": false,
+          "required": ["host_published_ports"],
+          "properties": {"host_published_ports": {"const": []}}
+        }
+      }
     }
   },
   "$defs": {
@@ -174,6 +209,21 @@
     "imageId": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "caddyTls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "certificate_ref", "private_key_ref", "directory_mode", "private_key_mode", "mount_mode"],
+      "properties": {
+        "source": {"const": "tailscale-issued-https"},
+        "certificate_ref": {"type": "string", "minLength": 1, "maxLength": 256,
+          "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+$"},
+        "private_key_ref": {"type": "string", "minLength": 1, "maxLength": 256,
+          "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+$"},
+        "directory_mode": {"const": "0700"},
+        "private_key_mode": {"const": "0600"},
+        "mount_mode": {"const": "read-only"}
+      }
     },
     "nonEmpty": {
       "type": "string",
@@ -784,8 +834,28 @@
       "then": {"required": ["helper_jar_sha256"], "not": {"anyOf": [{"required": ["window"]}, {"required": ["planned_remote_operations"]}]}}
     },
     {
+      "if": {"properties": {"schema_version": {"const": 6}}, "required": ["schema_version"]},
+      "then": {"required": ["helper_jar_sha256", "caddy_image_id", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls", "run_topology"], "not": {"anyOf": [{"required": ["window"]}, {"required": ["planned_remote_operations"]}]}}
+    },
+    {
       "if": {"properties": {"schema_version": {"enum": [1, 2, 3, 4]}}, "required": ["schema_version"]},
       "then": {"not": {"required": ["helper_jar_sha256"]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"enum": [1, 2, 3, 4, 5]}}, "required": ["schema_version"]},
+      "then": {"not": {"anyOf": [{"required": ["caddy_image_id"]}, {"required": ["caddyfile_sha256"]}, {"required": ["assetlinks_sha256"]}, {"required": ["caddy_tls"]}, {"required": ["run_topology"]}]}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 6}, "profile": {"const": "readiness"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "verify-readiness"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 6}, "profile": {"const": "qualification"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "integration-test", "verify-qualification"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 6}, "profile": {"enum": ["dev", "ci"]}}, "required": ["schema_version", "profile"]},
+      "then": {"not": {"anyOf": [{"required": ["remote_operations"]}, {"required": ["cleanup_operations"]}]}}
     },
     {
       "if": {"properties": {"schema_version": {"const": 5}, "profile": {"const": "readiness"}}, "required": ["schema_version", "profile"]},

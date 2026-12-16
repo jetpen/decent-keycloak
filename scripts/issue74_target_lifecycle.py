@@ -51,7 +51,21 @@ def _validate_inputs(intent, plan, run_id, root, adapter, operation):
     raise ValueError
   if type(intent) is not dict or type(plan) is not dict or type(run_id) is not str or RUN_RE.fullmatch(run_id) is None:
     raise ValueError
-  if intent.get("schema_version") != 5 or type(intent.get("schema_version")) is not int:
+  if type(intent.get("schema_version")) is not int or intent.get("schema_version") not in (5, 6):
+    raise ValueError
+  if intent.get("schema_version") == 6:
+    caddy_resources = [item for item in plan.get("resources", [])
+                       if type(item) is dict and item.get("role") == "caddy"]
+    if (plan.get("schema_version") != 2 or len(caddy_resources) != 1
+        or caddy_resources[0].get("owner_run_id") != run_id
+        or caddy_resources[0].get("image_id") != intent.get("caddy_image_id")
+        or plan.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
+        or plan.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+        or plan.get("caddy_tls") != intent.get("caddy_tls")
+        or plan.get("run_topology") != intent.get("run_topology")
+        or intent.get("run_topology", {}).get("backends", {}).get("host_published_ports") != []):
+      raise LifecycleRejected("v6 plan does not match the sealed Caddy/private-topology intent")
+  elif plan.get("schema_version") != 1:
     raise ValueError
   if intent.get("run_id") != run_id or plan.get("run_id") != run_id:
     raise ValueError
@@ -114,9 +128,18 @@ def _record_valid(record, run_id, intent_raw):
   return issue74_deployment_record.validate_record(record, run_id, intent_raw)
 
 
+def _reject_unsupported_v6(intent, operation):
+  version = intent.get("schema_version") if type(intent) is dict else None
+  if version == 5 and operation != "teardown":
+    raise LifecycleRejected("schema-v5 lifecycle intents permit teardown only")
+  if version == 6 and operation not in ("deploy", "configure", "teardown"):
+    raise LifecycleRejected("schema-v6 lifecycle operation is not yet fully wired")
+
+
 def deploy(intent, deploy_plan, run_id, root, adapter=None):
-  """Create and verify only the run-private network and two exact containers."""
+  """Create run-owned resources only for a fully supported lifecycle version."""
   try:
+    _reject_unsupported_v6(intent, "deploy")
     _validate_inputs(intent, deploy_plan, run_id, root, adapter, "deploy")
     assert adapter is not None
     raw = _canonical_intent(intent)
@@ -126,8 +149,28 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
     rp_image = intent["rp_fixture_image_id"]
     if IMAGE_RE.fullmatch(provider) is None or IMAGE_RE.fullmatch(rp_image) is None:
       raise ValueError
-    # Presence checks are deliberately read-only: this coordinator never pulls.
-    if not adapter.image_present(provider) or not adapter.image_present(rp_image):
+    image_ids = [provider, rp_image]
+    if intent.get("schema_version") == 6:
+      caddy_image = intent.get("caddy_image_id")
+      if type(caddy_image) is not str or IMAGE_RE.fullmatch(caddy_image) is None:
+        raise ValueError
+      image_ids.append(caddy_image)
+    is_v6 = intent.get("schema_version") == 6
+    caddy_config_bytes = {}
+    if is_v6:
+      caddy_reader = getattr(adapter, "caddy_artifact_bytes", None)
+      if not callable(caddy_reader):
+        raise ValueError
+      caddy_config_bytes = {
+          "caddyfile": caddy_reader("caddyfile", root, run_id),
+          "assetlinks": caddy_reader("assetlinks", root, run_id),
+      }
+      if any(type(data) is not bytes or len(data) > 16384
+             or hashlib.sha256(data).hexdigest() != intent.get(name + "_sha256")
+             for name, data in caddy_config_bytes.items()):
+        raise ValueError
+    # Check every immutable image before the first resource mutation.
+    if not all(adapter.image_present(image_id) for image_id in image_ids):
       raise ValueError
     ip = intent["target"].get("ip_address")
     if type(ip) is not str or not ip:
@@ -176,13 +219,38 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
     journal = issue74_attempt_journal.record_resource_progress(
         journal, raw, adapter, volume_entry, state="verified")
     resources.append(_resource("keycloak-data-volume", volume_id, run_id))
+    if is_v6:
+      for name, filename in (("caddyfile", "Caddyfile"),
+                             ("assetlinks", "assetlinks.json")):
+        path_name = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{filename}"
+        config_spec = {"kind": "caddy-config", "locator": filename,
+            "resource_id": name, "path": path_name,
+            "config_sha256": intent[name + "_sha256"],
+            "file_mode": 0o600, "directory_mode": 0o700}
+        config_entry = {**config_spec, "owner_run_id": run_id,
+            "spec_sha256": hashlib.sha256(json.dumps(config_spec, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest(), "state": "planned"}
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter, config_entry)
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter, config_entry, state="creating")
+        staged = adapter.stage_config(name, caddy_config_bytes[name], 0o600, 0o700)
+        expected_staged = {"path": path_name, "sha256": intent[name + "_sha256"],
+                           "file_mode": 0o600, "directory_mode": 0o700}
+        if staged != expected_staged or adapter.read_staged_config(path_name) != {
+            "bytes": caddy_config_bytes[name], "mode": 0o600, "directory_mode": 0o700}:
+          raise ValueError
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter,
+            {**config_entry, "resource_id": name}, state="verified")
     containers = []
     for role, image_id, alias, host_port, internal_port in (
         ("keycloak", provider, "keycloak", 18080, 8080),
         ("rp", rp_image, "rp", 18081, 8081)):
       spec = {"role": role, "name": f"issue74-{role}-{run_id}", "labels": labels,
               "image_id": image_id, "network_id": network_id, "aliases": [alias],
-              "private_network": True, "host_address": ip, "host_port": host_port,
+              "private_network": True, "host_address": None if is_v6 else ip,
+              "host_port": None if is_v6 else host_port,
               "container_port": internal_port, "admin_host_port": None,
               "data_volume": volume_id if role == "keycloak" else None}
       kind = "keycloak-container" if role == "keycloak" else "rp-container"
@@ -210,6 +278,57 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
       resources.append(_resource(kind, resource_id, run_id, image_id=image_id,
                                  network_id=network_id, container_id=resource_id,
                                  **({"data_volume": volume_id} if role == "keycloak" else {})))
+    if is_v6:
+      caddy_spec = {"role": "caddy", "name": f"issue74-caddy-{run_id}",
+          "labels": labels, "image_id": intent["caddy_image_id"],
+          "network_id": network_id, "aliases": ["caddy"], "private_network": True,
+          "host_address": intent["target"]["ip_address"],
+          "published_ports": [{"host_port": 443, "container_port": 443},
+                               {"host_port": 8443, "container_port": 8443}],
+          "mounts": [
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+               "destination": "/etc/caddy/Caddyfile", "read_only": True},
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
+               "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+              {"source": "$HOME/" + intent["caddy_tls"]["certificate_ref"],
+               "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+              {"source": "$HOME/" + intent["caddy_tls"]["private_key_ref"],
+               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+      }
+      caddy_entry = {"kind": "caddy-container", "owner_run_id": run_id,
+          "locator": caddy_spec["name"], "spec_sha256": hashlib.sha256(json.dumps(
+              caddy_spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+          "image_id": intent["caddy_image_id"], "network_id": network_id,
+          "config_sha256": intent["caddyfile_sha256"], "state": "planned"}
+      journal = issue74_attempt_journal.record_resource_progress(
+          journal, raw, adapter, caddy_entry)
+      journal = issue74_attempt_journal.record_resource_progress(
+          journal, raw, adapter, caddy_entry, state="creating")
+      caddy_id = adapter.create_container(caddy_spec)
+      caddy_observed = adapter.read_container(caddy_id)
+      if caddy_observed != {**caddy_spec, "id": caddy_id, "running": False}:
+        raise ValueError
+      caddy_entry = {**caddy_entry, "resource_id": caddy_id}
+      journal = issue74_attempt_journal.record_resource_progress(
+          journal, raw, adapter, caddy_entry, state="created")
+      journal = issue74_attempt_journal.record_resource_progress(
+          journal, raw, adapter, caddy_entry, state="verified")
+      for destination, source_key, locator in (
+          ("/run/keycloakctl/tls/certificate.pem", "certificate_ref", "caddy-tls-cert"),
+          ("/run/keycloakctl/tls/private-key.pem", "private_key_ref", "caddy-tls-key")):
+        mount_spec = {"kind": "tls-material-mount", "locator": locator,
+            "resource_id": locator, "mount_destination": destination,
+            "source_ref": intent["caddy_tls"][source_key], "read_only": True,
+            "file_mode": 0o600, "directory_mode": 0o700}
+        mount_entry = {**mount_spec, "owner_run_id": run_id,
+            "spec_sha256": hashlib.sha256(json.dumps(mount_spec, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest(), "state": "planned"}
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter, mount_entry)
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter, mount_entry, state="creating")
+        journal = issue74_attempt_journal.record_resource_progress(
+            journal, raw, adapter, mount_entry, state="verified")
     secret_spec = {"name": SECRET_NAME, "owner_run_id": run_id,
                    "purpose": "bootstrap-admin"}
     secret_entry = {"kind": "podman-secret", "owner_run_id": run_id,
@@ -267,15 +386,50 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
     if (type(running_rp) is not dict or running_rp.get("id") != rp_id
         or running_rp.get("running") is not True or running_rp.get("role") != "rp"):
       raise ValueError
+    if is_v6:
+      running_caddy = adapter.start_container(caddy_id)
+      caddy_readback = adapter.read_container(caddy_id)
+      if (type(running_caddy) is not dict or running_caddy.get("id") != caddy_id
+          or running_caddy.get("running") is not True or running_caddy.get("role") != "caddy"
+          or caddy_readback != {**caddy_spec, "id": caddy_id, "running": True}):
+        raise ValueError
+      containers.append(caddy_readback)
     containers = [adapter.read_container(item["id"]) for item in containers]
     if any(item.get("running") is not True for item in containers):
       raise ValueError
-    resources.extend((_resource("published-endpoint", "public-keycloak", run_id,
-                                address=ip, port=18080),
-                      _resource("published-endpoint", "public-rp", run_id,
-                                address=ip, port=18081)))
+    if not is_v6:
+      resources.extend((_resource("published-endpoint", "public-keycloak", run_id,
+                                  address=ip, port=18080),
+                        _resource("published-endpoint", "public-rp", run_id,
+                                  address=ip, port=18081)))
     record = _v2_base(intent, deploy_plan, run_id)
-    record["resources"] = resources
+    if is_v6:
+      record.update(schema_version=3, caddyfile_sha256=intent["caddyfile_sha256"],
+          assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+          run_topology=intent["run_topology"])
+      record["resources"].extend((
+          {"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": run_id,
+              "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+              "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
+          {"kind": "caddy-config", "resource_id": "assetlinks", "owner_run_id": run_id,
+              "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
+              "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
+          _resource("caddy-container", caddy_id, run_id, image_id=intent["caddy_image_id"],
+              network_id=network_id, container_id=caddy_id),
+          _resource("published-endpoint", "assetlinks-endpoint", run_id,
+              address=intent["target"]["ip_address"], port=443, container_id=caddy_id),
+          _resource("published-endpoint", "service-endpoint", run_id,
+              address=intent["target"]["ip_address"], port=8443, container_id=caddy_id)))
+      for locator, source_key, path_name in (
+          ("caddy-tls-cert", "certificate_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-cert.pem"),
+          ("caddy-tls-key", "private_key_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-key.pem")):
+        record["resources"].append(_resource("tls-material-mount", locator, run_id,
+            source_ref=intent["caddy_tls"][source_key], path=path_name,
+            read_only=True, file_mode=0o600, directory_mode=0o700))
+    record["resources"].extend(resources)
+    return {"network_id": network_id, "containers": containers,
+            "record": record, "journal": journal,
+            "intent_sha256": deploy_plan["intent_sha256"]}
     # V2 has no representation for a deploy-only partial ownership state. Keep
     # this exact readback in the returned coordinator state; do not invent a
     # second wire format or falsely validate it as a complete v2 record.
@@ -286,7 +440,109 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
     raise LifecycleRejected("target deploy unresolved; retain resources for authorized teardown") from None
 
 
+def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
+  record = deployed["record"]
+  raw = _canonical_intent(intent)
+  if (record.get("schema_version") != 3
+      or record.get("run_id") != run_id
+      or record.get("intent_sha256") != hashlib.sha256(raw).hexdigest()
+      or record.get("helper_jar_sha256") != intent.get("helper_jar_sha256")
+      or record.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
+      or record.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+      or record.get("caddy_tls") != intent.get("caddy_tls")
+      or record.get("run_topology") != intent.get("run_topology")):
+    raise ValueError
+  resources = record["resources"]
+  by_kind = {kind: [item for item in resources if item.get("kind") == kind]
+             for kind in ("network", "keycloak-data-volume", "keycloak-container",
+                          "rp-container", "caddy-container", "caddy-config",
+                          "published-endpoint")}
+  if any(len(by_kind[kind]) != count for kind, count in {
+      "network": 1, "keycloak-data-volume": 1, "keycloak-container": 1,
+      "rp-container": 1, "caddy-container": 1, "caddy-config": 2,
+      "published-endpoint": 2}.items()):
+    raise ValueError
+  network_id = by_kind["network"][0]["resource_id"]
+  volume_id = by_kind["keycloak-data-volume"][0]["resource_id"]
+  caddy_id = by_kind["caddy-container"][0]["resource_id"]
+  if deployed.get("network_id") != network_id:
+    raise ValueError
+  if adapter.read_network(network_id) != {"id": network_id,
+      "name": f"issue74-{run_id}",
+      "labels": {"io.decent.lifecycle.run-id": run_id}, "private": True}:
+    raise ValueError
+  if adapter.read_volume(volume_id) != {"name": volume_id,
+      "labels": {"io.decent.lifecycle.run-id": run_id},
+      "owner_run_id": run_id, "private": True}:
+    raise ValueError
+  containers = []
+  for role, kind, image_id, alias, port in (
+      ("keycloak", "keycloak-container", intent["provider_image_id"], "keycloak", 8080),
+      ("rp", "rp-container", intent["rp_fixture_image_id"], "rp", 8081)):
+    entry = by_kind[kind][0]
+    container_id = entry["resource_id"]
+    expected = {"role": role, "name": f"issue74-{role}-{run_id}",
+        "labels": {"io.decent.lifecycle.run-id": run_id}, "image_id": image_id,
+        "network_id": network_id, "aliases": [alias], "private_network": True,
+        "host_address": None, "host_port": None, "container_port": port,
+        "admin_host_port": None,
+        "data_volume": volume_id if role == "keycloak" else None,
+        "id": container_id, "running": True}
+    if (entry.get("container_id") != container_id
+        or entry.get("network_id") != network_id or entry.get("image_id") != image_id
+        or adapter.read_container(container_id) != expected):
+      raise ValueError
+    containers.append(expected)
+  caddy_entry = by_kind["caddy-container"][0]
+  caddy_id = caddy_entry["resource_id"]
+  caddy_spec = _journal_expected_spec({"kind": "caddy-container",
+      "network_id": network_id, "owner_run_id": run_id,
+      "locator": f"issue74-caddy-{run_id}", "image_id": intent["caddy_image_id"],
+      "spec_sha256": hashlib.sha256(json.dumps({
+          "role": "caddy", "name": f"issue74-caddy-{run_id}",
+          "labels": {"io.decent.lifecycle.run-id": run_id},
+          "image_id": intent["caddy_image_id"], "network_id": network_id,
+          "aliases": ["caddy"], "private_network": True,
+          "host_address": intent["target"]["ip_address"],
+          "published_ports": [{"host_port":443,"container_port":443},
+                               {"host_port":8443,"container_port":8443}],
+          "mounts": [{"source":f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile","destination":"/etc/caddy/Caddyfile","read_only":True},
+                     {"source":f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json","destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
+                     {"source":"$HOME/"+intent["caddy_tls"]["certificate_ref"],"destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
+                     {"source":"$HOME/"+intent["caddy_tls"]["private_key_ref"],"destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]},
+          sort_keys=True,separators=(",", ":")).encode()).hexdigest()},
+      {"resources": [{"kind": "network", "resource_id": network_id}]}, intent, run_id)
+  caddy_expected = {**caddy_spec, "id": caddy_id, "running": True}
+  if (caddy_entry.get("container_id") != caddy_id
+      or caddy_entry.get("network_id") != network_id
+      or caddy_entry.get("image_id") != intent["caddy_image_id"]
+      or adapter.read_container(caddy_id) != caddy_expected):
+    raise ValueError
+  for name, file_name, digest in (
+      ("caddyfile", "Caddyfile", intent["caddyfile_sha256"]),
+      ("assetlinks", "assetlinks.json", intent["assetlinks_sha256"])):
+    path_name = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{file_name}"
+    entry = next(item for item in by_kind["caddy-config"]
+                 if item.get("resource_id") == name)
+    observed = adapter.read_staged_config(path_name)
+    if (entry.get("path") != path_name or entry.get("sha256") != digest
+        or observed is None or type(observed.get("bytes")) is not bytes
+        or hashlib.sha256(observed["bytes"]).hexdigest() != digest
+        or observed.get("mode") != 0o600 or observed.get("directory_mode") != 0o700):
+      raise ValueError
+  expected_endpoints = {"assetlinks-endpoint": 443, "service-endpoint": 8443}
+  if ({item["resource_id"]: item["port"] for item in by_kind["published-endpoint"]}
+      != expected_endpoints
+      or any(item.get("container_id") != caddy_id
+             or item.get("address") != intent["target"]["ip_address"]
+             for item in by_kind["published-endpoint"])):
+    raise ValueError
+  deployed["containers"] = containers + [caddy_expected]
+
+
 def _verify_deployed_state(intent, run_id, deployed, adapter):
+  if intent.get("schema_version") == 6:
+    return _verify_v6_deployed_state(intent, run_id, deployed, adapter)
   record = deployed["record"]
   resources = record.get("resources")
   if type(resources) is not list or any(type(item) is not dict for item in resources):
@@ -345,7 +601,85 @@ def _verify_deployed_state(intent, run_id, deployed, adapter):
     raise ValueError
 
 
+def _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter):
+  try:
+    journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
+    expected_plan_hash = hashlib.sha256(json.dumps(
+        deploy_plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if (journal.get("plan_sha256") != expected_plan_hash
+        or journal.get("operation") not in ("deploy", "configure")
+        or journal.get("state") not in ("deploying", "configuring", "teardown-required")):
+      raise ValueError
+    required_counts = {"network": 1, "keycloak-data-volume": 1,
+        "keycloak-container": 1, "rp-container": 1, "caddy-container": 1,
+        "caddy-config": 2, "tls-material-mount": 2,
+        "podman-secret": 1, "temporary-admin-account": 1}
+    by_kind = {kind: [item for item in journal["resources"]
+                     if item.get("kind") == kind]
+               for kind in required_counts}
+    if any(len(by_kind[kind]) != count for kind, count in required_counts.items()):
+      raise ValueError
+    for entries in by_kind.values():
+      for entry in entries:
+        if entry.get("state") != "verified":
+          raise ValueError
+        spec = _journal_expected_spec(entry, journal, intent, run_id)
+        observed = _read_journal_resource(adapter, entry, run_id, journal)
+        _validate_journal_observation(entry, observed, spec, run_id)
+        if observed is None:
+          raise ValueError
+
+    network_id = by_kind["network"][0]["resource_id"]
+    volume_id = by_kind["keycloak-data-volume"][0]["resource_id"]
+    resources = [_resource("network", network_id, run_id),
+        _resource("keycloak-data-volume", volume_id, run_id)]
+    containers = []
+    for kind, image_id, role, alias, port in (
+        ("keycloak-container", intent["provider_image_id"], "keycloak", "keycloak", 8080),
+        ("rp-container", intent["rp_fixture_image_id"], "rp", "rp", 8081)):
+      resource_id = by_kind[kind][0]["resource_id"]
+      resources.append(_resource(kind, resource_id, run_id, image_id=image_id,
+          network_id=network_id, container_id=resource_id,
+          **({"data_volume": volume_id} if role == "keycloak" else {})))
+      containers.append(adapter.read_container(resource_id))
+    caddy_id = by_kind["caddy-container"][0]["resource_id"]
+    resources.extend((
+        {"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": run_id,
+         "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+         "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
+        {"kind": "caddy-config", "resource_id": "assetlinks", "owner_run_id": run_id,
+         "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
+         "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
+        _resource("caddy-container", caddy_id, run_id,
+            image_id=intent["caddy_image_id"], network_id=network_id,
+            container_id=caddy_id),
+        _resource("published-endpoint", "assetlinks-endpoint", run_id,
+            address=intent["target"]["ip_address"], port=443, container_id=caddy_id),
+        _resource("published-endpoint", "service-endpoint", run_id,
+            address=intent["target"]["ip_address"], port=8443, container_id=caddy_id)))
+    for locator, source_key, path_name in (
+        ("caddy-tls-cert", "certificate_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-cert.pem"),
+        ("caddy-tls-key", "private_key_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-key.pem")):
+      resources.append(_resource("tls-material-mount", locator, run_id,
+          source_ref=intent["caddy_tls"][source_key], path=path_name,
+          read_only=True, file_mode=0o600, directory_mode=0o700))
+    record = _v2_base(intent, deploy_plan, run_id)
+    record.update(schema_version=3, caddyfile_sha256=intent["caddyfile_sha256"],
+        assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+        run_topology=intent["run_topology"], resources=resources)
+    deployed = {"network_id": network_id, "containers": containers,
+        "record": record, "journal": journal,
+        "intent_sha256": deploy_plan["intent_sha256"]}
+    _verify_v6_deployed_state(intent, run_id, deployed, adapter)
+    return deployed
+  except Exception:
+    raise LifecycleRejected("target deployed state unresolved; preserve journal and resources") from None
+
+
 def deployed_from_journal(intent, deploy_plan, run_id, raw, adapter):
+  if intent.get("schema_version") == 6:
+    return _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter)
+  _reject_unsupported_v6(intent, "configure")
   journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
   if journal["state"] not in ("deploying", "configuring", "teardown-required"):
     raise ValueError
@@ -411,17 +745,25 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
   baseline; this coordinator compares the returned bytes before staging them.
   """
   try:
+    _reject_unsupported_v6(intent, "configure")
     _validate_inputs(intent, deploy_plan, run_id, root, adapter, "configure")
     assert adapter is not None
     if type(deployed) is not dict or type(deployed.get("record")) is not dict:
       raise ValueError
     raw = _canonical_intent(intent)
     record = json.loads(json.dumps(deployed["record"]))
-    if (record.get("schema_version") != 2 or record.get("run_id") != run_id
+    is_v6 = intent.get("schema_version") == 6
+    expected_record_version = 3 if is_v6 else 2
+    required_kinds = {"network", "keycloak-container", "rp-container"}
+    if is_v6:
+      required_kinds |= {"caddy-container", "caddy-config", "tls-material-mount",
+                         "published-endpoint"}
+    else:
+      required_kinds.add("published-endpoint")
+    if (record.get("schema_version") != expected_record_version or record.get("run_id") != run_id
         or record.get("intent_sha256") != hashlib.sha256(raw).hexdigest()
         or record.get("helper_jar_sha256") != intent.get("helper_jar_sha256")
-        or {item.get("kind") for item in record.get("resources", [])}
-           < {"network", "keycloak-container", "rp-container", "published-endpoint"}):
+        or not required_kinds <= {item.get("kind") for item in record.get("resources", [])}):
       raise ValueError
     _verify_deployed_state(intent, run_id, deployed, adapter)
     journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
@@ -519,34 +861,119 @@ def _journal_expected_spec(entry, journal, intent, run_id):
   elif kind == "keycloak-data-volume":
     spec = {"name": f"issue74-keycloak-data-{run_id}",
             "labels": labels, "private": True}
-  elif kind in ("keycloak-container", "rp-container"):
-    role = "keycloak" if kind == "keycloak-container" else "rp"
+  elif kind in ("keycloak-container", "rp-container", "caddy-container"):
     network = next((item for item in journal["resources"]
                     if item["kind"] == "network"), None)
-    volume = next((item for item in journal["resources"]
-                   if item["kind"] == "keycloak-data-volume"), None)
     network_id = entry.get("network_id")
     if (type(network_id) is not str or not network_id or network is None
         or network.get("resource_id") != network_id):
       raise ValueError
-    image_id = intent["provider_image_id"] if role == "keycloak" else intent["rp_fixture_image_id"]
-    data_volume = volume.get("resource_id") if role == "keycloak" and volume else None
-    if role == "keycloak" and (
-        type(data_volume) is not str or volume.get("resource_id") != data_volume):
-      raise ValueError
-    spec = {"role": role, "name": f"issue74-{role}-{run_id}",
-        "labels": labels, "image_id": image_id, "network_id": network_id,
-        "aliases": [role], "private_network": True,
-        "host_address": intent["target"]["ip_address"],
-        "host_port": 18080 if role == "keycloak" else 18081,
-        "container_port": 8080 if role == "keycloak" else 8081,
-        "admin_host_port": None, "data_volume": data_volume}
+    if kind in ("keycloak-container", "rp-container"):
+      role = "keycloak" if kind == "keycloak-container" else "rp"
+      volume = next((item for item in journal["resources"]
+                     if item["kind"] == "keycloak-data-volume"), None)
+      image_id = intent["provider_image_id"] if role == "keycloak" else intent["rp_fixture_image_id"]
+      data_volume = volume.get("resource_id") if role == "keycloak" and volume else None
+      if role == "keycloak" and (
+          type(data_volume) is not str or volume.get("resource_id") != data_volume):
+        raise ValueError
+      private = intent.get("schema_version") == 6
+      spec = {"role": role, "name": f"issue74-{role}-{run_id}",
+          "labels": labels, "image_id": image_id, "network_id": network_id,
+          "aliases": [role], "private_network": True,
+          "host_address": None if private else intent["target"]["ip_address"],
+          "host_port": None if private else (18080 if role == "keycloak" else 18081),
+          "container_port": 8080 if role == "keycloak" else 8081,
+          "admin_host_port": None, "data_volume": data_volume}
+    else:
+      tls = intent.get("caddy_tls")
+      topology = intent.get("run_topology")
+      target = intent.get("target")
+      target_ip = target.get("ip_address") if type(target) is dict else None
+      if (intent.get("schema_version") != 6 or type(tls) is not dict
+          or topology != {"network_scope": "run-scoped-private-podman-network",
+              "caddy": {"host_ip": target_ip, "host_binding": "target-tailscale-ip",
+                        "published_ports": [443, 8443]},
+              "backends": {"host_published_ports": []}}
+          or type(target_ip) is not str
+          or type(intent.get("caddy_image_id")) is not str
+          or IMAGE_RE.fullmatch(intent["caddy_image_id"]) is None
+          or any(type(intent.get(field)) is not str
+                 or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
+                 for field in ("caddyfile_sha256", "assetlinks_sha256"))
+          or set(tls) != {"source", "certificate_ref", "private_key_ref",
+                          "directory_mode", "private_key_mode", "mount_mode"}
+          or tls.get("source") != "tailscale-issued-https"
+          or tls.get("directory_mode") != "0700"
+          or tls.get("private_key_mode") != "0600"
+          or tls.get("mount_mode") != "read-only"
+          or any(type(tls.get(field)) is not str
+                 or re.fullmatch(r"(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+",
+                                 tls[field]) is None
+                 or any(part in ("", ".", "..") for part in tls[field].split("/"))
+                 for field in ("certificate_ref", "private_key_ref"))
+          or tls["certificate_ref"] == tls["private_key_ref"]):
+        raise ValueError
+      spec = {"role": "caddy", "name": f"issue74-caddy-{run_id}",
+          "labels": labels, "image_id": intent["caddy_image_id"],
+          "network_id": network_id, "aliases": ["caddy"], "private_network": True,
+          "host_address": target_ip,
+          "published_ports": [{"host_port": 443, "container_port": 443},
+                               {"host_port": 8443, "container_port": 8443}],
+          "mounts": [
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+               "destination": "/etc/caddy/Caddyfile", "read_only": True},
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
+               "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+              {"source": "$HOME/" + tls["certificate_ref"],
+               "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+              {"source": "$HOME/" + tls["private_key_ref"],
+               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+      }
   elif kind == "podman-secret":
     spec = {"name": SECRET_NAME, "owner_run_id": run_id,
             "purpose": "bootstrap-admin"}
   elif kind == "temporary-admin-account":
     client_id = "keycloakctl-bootstrap-admin-" + run_id
     spec = {"client_id": client_id, "purpose": "bootstrap-admin"}
+  elif kind == "caddy-config":
+    config_name = entry.get("locator")
+    config_bindings = {
+        "Caddyfile": ("caddyfile", "Caddyfile"),
+        "assetlinks.json": ("assetlinks", "assetlinks.json"),
+    }
+    binding = config_bindings.get(config_name)
+    if binding is None:
+      raise ValueError
+    expected_path = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{binding[1]}"
+    config_spec = {"kind": "caddy-config", "locator": config_name,
+        "resource_id": binding[0], "path": expected_path,
+        "config_sha256": intent.get(binding[0] + "_sha256"),
+        "file_mode": 0o600, "directory_mode": 0o700}
+    if (intent.get("schema_version") != 6
+        or any(entry.get(field) != value for field, value in config_spec.items())
+        or hashlib.sha256(json.dumps(config_spec, sort_keys=True,
+             separators=(",", ":")).encode()).hexdigest() != entry.get("spec_sha256")):
+      raise ValueError
+    return None
+  elif kind == "tls-material-mount":
+    tls = intent.get("caddy_tls")
+    expected_mounts = {
+        "/run/keycloakctl/tls/certificate.pem": ("certificate_ref", "caddy-tls-cert"),
+        "/run/keycloakctl/tls/private-key.pem": ("private_key_ref", "caddy-tls-key"),
+    }
+    binding = expected_mounts.get(entry.get("mount_destination"))
+    if intent.get("schema_version") != 6 or type(tls) is not dict or binding is None:
+      raise ValueError
+    mount_spec = {"kind": "tls-material-mount", "locator": binding[1],
+        "resource_id": binding[1], "mount_destination": entry.get("mount_destination"),
+        "source_ref": tls.get(binding[0]), "read_only": True,
+        "file_mode": 0o600, "directory_mode": 0o700}
+    if (any(entry.get(field) != value for field, value in mount_spec.items())
+        or hashlib.sha256(json.dumps(mount_spec, sort_keys=True,
+             separators=(",", ":")).encode()).hexdigest() != entry.get("spec_sha256")):
+      raise ValueError
+    return None
   elif kind == "derived-config":
     expected_path = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{entry.get('locator')}.json"
     if (entry.get("locator") not in ("realm-marker-config", "client-marker-config")
@@ -568,9 +995,9 @@ def _journal_expected_spec(entry, journal, intent, run_id):
   return spec
 
 
-def _read_journal_resource(adapter, entry, run_id):
+def _read_journal_resource(adapter, entry, run_id, journal=None):
   kind = entry["kind"]
-  if kind == "derived-config":
+  if kind in ("derived-config", "caddy-config"):
     observed = adapter.read_staged_config(entry["path"])
     if observed is None:
       return None
@@ -579,6 +1006,25 @@ def _read_journal_resource(adapter, entry, run_id):
         or observed.get("mode") != 0o600 or observed.get("directory_mode") != 0o700):
       raise ValueError
     return observed
+  if kind == "tls-material-mount":
+    if type(journal) is not dict:
+      raise ValueError
+    caddy_entries = [item for item in journal["resources"]
+                     if item.get("kind") == "caddy-container"]
+    if len(caddy_entries) != 1:
+      raise ValueError
+    caddy = caddy_entries[0]
+    caddy_id = caddy.get("resource_id")
+    if type(caddy_id) is not str or not caddy_id:
+      return None
+    observed = adapter.read_exact_resource("caddy-container", caddy_id)
+    if observed is None:
+      return None
+    expected_mount = {"source": "$HOME/" + entry["source_ref"],
+        "destination": entry["mount_destination"], "read_only": True}
+    if type(observed) is not dict or expected_mount not in observed.get("mounts", []):
+      raise ValueError
+    return {"mounted": True}
   if kind == "podman-secret":
     return adapter.read_bootstrap_secret(entry["locator"])
   if kind == "temporary-admin-account":
@@ -593,7 +1039,11 @@ def _validate_journal_observation(entry, observed, spec, run_id):
   if observed is None:
     return None
   kind = entry["kind"]
-  if kind == "derived-config":
+  if kind in ("derived-config", "caddy-config"):
+    return entry.get("resource_id") or entry["locator"]
+  if kind == "tls-material-mount":
+    if observed != {"mounted": True}:
+      raise ValueError
     return entry.get("resource_id") or entry["locator"]
   if kind == "podman-secret":
     if observed != spec:
@@ -637,6 +1087,7 @@ def _validate_journal_observation(entry, observed, spec, run_id):
 def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
   """Recover and tear down only exact resources proven by the durable journal."""
   try:
+    _reject_unsupported_v6(intent, "teardown")
     _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown")
     raw = _canonical_intent(intent)
     journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
@@ -666,7 +1117,7 @@ def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
       if state == "absent" and entry["kind"] == "temporary-admin-account":
         observed = None
       else:
-        observed = _read_journal_resource(adapter, entry, run_id)
+        observed = _read_journal_resource(adapter, entry, run_id, journal)
       if state == "absent" and observed is not None:
         raise ValueError
       resource_id = _validate_journal_observation(entry, observed, spec, run_id)
@@ -677,8 +1128,9 @@ def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
     journal = issue74_attempt_journal.persist_journal(
         transitioning, run_id, raw, adapter)
     order = {"temporary-admin-account": 0, "podman-secret": 1,
-             "rp-container": 2, "keycloak-container": 3,
-             "keycloak-data-volume": 4, "network": 5, "derived-config": 6}
+             "caddy-container": 2, "caddy-config": 3, "tls-material-mount": 4,
+             "rp-container": 5, "keycloak-container": 6,
+             "keycloak-data-volume": 7, "network": 8, "derived-config": 9}
     for entry, spec, resource_id, observed in sorted(
         preflight, key=lambda item: order[item[0]["kind"]]):
       current = next(item for item in journal["resources"]
@@ -695,9 +1147,11 @@ def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
       journal = issue74_attempt_journal.record_resource_progress(
           journal, raw, adapter, removing, state="removing")
       kind = current["kind"]
-      if kind == "derived-config":
+      if kind in ("derived-config", "caddy-config"):
         adapter.remove_derived_config(current["path"], current["config_sha256"])
         absent = adapter.derived_config_absent(current["path"])
+      elif kind == "tls-material-mount":
+        absent = _read_journal_resource(adapter, current, run_id, journal) is None
       elif kind == "podman-secret":
         adapter.remove_bootstrap_secret()
         absent = adapter.read_bootstrap_secret(current["locator"]) is None
@@ -730,6 +1184,7 @@ def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
 def teardown(intent, deploy_plan, run_id, root, adapter=None, record=None):
   """Preflight every recorded exact resource before any ordered deletion."""
   try:
+    _reject_unsupported_v6(intent, "teardown")
     _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown")
     assert adapter is not None
     raw = _canonical_intent(intent)
