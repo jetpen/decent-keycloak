@@ -2423,6 +2423,9 @@ class KeycloakctlTest(unittest.TestCase):
         "exit 0\n", encoding="utf-8")
     fake_maven.chmod(0o755)
     shutil.copy2(ROOT / "keycloakctl", self.repo)
+    (self.repo / "requirements").mkdir()
+    shutil.copy2(ROOT / "requirements/issue8-oidc.lock",
+                 self.repo / "requirements/issue8-oidc.lock")
     (self.repo / "container/rp-fixture").mkdir(parents=True)
     shutil.copy2(ROOT / "container/Dockerfile", self.repo / "container/Dockerfile")
     shutil.copy2(ROOT / "container/rp-fixture/Dockerfile", self.repo / "container/rp-fixture/Dockerfile")
@@ -3829,7 +3832,7 @@ with patch.object(cli, 'ROOT', root), \
       destination = self.repo / relative
       destination.parent.mkdir(parents=True, exist_ok=True)
       shutil.copy2(source, destination)
-    shutil.copytree(ROOT / "requirements", self.repo / "requirements")
+    shutil.copytree(ROOT / "requirements", self.repo / "requirements", dirs_exist_ok=True)
     (self.repo / "container").mkdir(exist_ok=True)
     self.env["MATERIALIZER_LOG"] = str(self.cwd / "materializer.jsonl")
     (self.repo / "container/build_resolver_runtime.py").write_text('''import os, sys
@@ -5956,7 +5959,9 @@ if args == ["--version"] and os.environ.get("OVERSIZED_LOCAL_TOOL") == "podman":
     # or production test flags; inject only the UUID source at interpreter startup.
     (self.cwd / "sitecustomize.py").write_text(
         f"import uuid\nuuid.uuid4 = lambda: uuid.UUID('{run_id}')\n", encoding="ascii")
-    self.env["PYTHONPATH"] = str(self.cwd)
+    existing_pythonpath = self.env.get("PYTHONPATH", "")
+    self.env["PYTHONPATH"] = os.pathsep.join(
+        (str(self.cwd), existing_pythonpath))
 
   def test_concurrent_setup_exclusively_creates_one_run_and_never_reuses_its_id(self):
     run_id = "a" * 32
@@ -6016,6 +6021,9 @@ class ArtifactValidationCliTest(unittest.TestCase):
                  self.repo / "config/keycloakctl/issue66-case-projection.json")
     shutil.copy2(ROOT / "config/keycloakctl/config.schema.json",
                  self.repo / "config/keycloakctl/config.schema.json")
+    (self.repo / "requirements").mkdir()
+    shutil.copy2(ROOT / "requirements/issue8-oidc.lock",
+                 self.repo / "requirements/issue8-oidc.lock")
     self.bin = self.root / "bin"
     self.bin.mkdir()
     python311 = self.bin / "python3.11"
@@ -6145,6 +6153,205 @@ class ArtifactValidationCliTest(unittest.TestCase):
     result = self.validate()
     self.assertEqual((0, "artifacts valid\n", ""), (result.returncode, result.stdout, result.stderr))
 
+  def test_acceptance_subcommand_uses_current_interpreter_without_uv_bootstrap(self):
+    (self.repo / "scripts/keycloakctl_cli.py").write_text(
+        "print('acceptance stayed on the invoking interpreter')" + chr(10), encoding="utf-8")
+    capture = self.root / "uv-was-not-called"
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf 'called' > "$CAPTURE"
+exit 99
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "acceptance", "--profile", "offline"], cwd=self.root,
+        capture_output=True, text=True, env={**os.environ, "PATH": str(self.bin),
+            "CAPTURE": str(capture), "PYTHONPATH": "", "TMPDIR": str(self.root),
+            "XDG_DATA_HOME": str(self.xdg_data_home)})
+    self.assertEqual((0, "acceptance stayed on the invoking interpreter" + chr(10), ""),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertFalse(capture.exists())
+
+  def test_entrypoint_does_not_bootstrap_when_locked_jsonschema_is_present(self):
+    site_packages = self.root / "locked-site-packages"
+    metadata = site_packages / "jsonschema-4.26.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text(chr(10).join((
+        "Metadata-Version: 2.1", "Name: jsonschema", "Version: 4.26.0", "")), encoding="utf-8")
+    (site_packages / "jsonschema").mkdir()
+    (site_packages / "jsonschema/__init__.py").write_text("pass" + chr(10), encoding="utf-8")
+    (self.repo / "scripts/keycloakctl_cli.py").write_text(
+        "print('direct execution')" + chr(10), encoding="utf-8")
+    capture = self.root / "uv-should-not-run"
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf 'called' > "$CAPTURE"
+exit 99
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "validate-artifacts"], cwd=self.root, capture_output=True, text=True,
+        env={**os.environ, "PATH": str(self.bin), "PYTHONPATH": str(site_packages),
+            "CAPTURE": str(capture), "TMPDIR": str(self.root),
+            "XDG_DATA_HOME": str(self.xdg_data_home)})
+    self.assertEqual((0, "direct execution" + chr(10), ""),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertFalse(capture.exists())
+
+  def test_entrypoint_excludes_ambient_modules_from_locked_runtime(self):
+    ambient = self.root / "ambient-pythonpath"
+    ambient.mkdir()
+    (ambient / "jsonschema.py").write_text("raise RuntimeError('ambient shadow')" + chr(10), encoding="utf-8")
+    (ambient / "jsonschema-4.25.0.dist-info").mkdir()
+    (ambient / "jsonschema-4.25.0.dist-info/METADATA").write_text(
+        chr(10).join(("Metadata-Version: 2.1", "Name: jsonschema", "Version: 4.25.0", "")),
+        encoding="utf-8")
+    capture = self.root / "locked-pythonpath.txt"
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf '%s' "$PYTHONPATH" > "$CAPTURE"
+printf 'uv stub invoked\n'
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    environment = {**os.environ, "CAPTURE": str(capture), "PATH": str(self.bin),
+        "PYTHONPATH": str(ambient), "TMPDIR": str(self.root),
+        "XDG_DATA_HOME": str(self.xdg_data_home)}
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "validate-artifacts"], cwd=self.root, capture_output=True, text=True, env=environment)
+    self.assertEqual((0, "uv stub invoked\n", ""),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertEqual(str(self.repo), capture.read_text(encoding="utf-8"))
+
+  def test_entrypoint_bootstraps_when_jsonschema_module_and_metadata_are_split(self):
+    ambient = self.root / "ambient-jsonschema"
+    metadata_root = self.root / "distribution-metadata"
+    ambient.mkdir()
+    metadata_root.mkdir()
+    (ambient / "jsonschema.py").write_text("raise RuntimeError('shadow module')" + chr(10), encoding="utf-8")
+    (metadata_root / "jsonschema-4.26.0.dist-info").mkdir()
+    (metadata_root / "jsonschema-4.26.0.dist-info/METADATA").write_text(
+        chr(10).join(("Metadata-Version: 2.1", "Name: jsonschema", "Version: 4.26.0", "")),
+        encoding="utf-8")
+    (metadata_root / "jsonschema").mkdir()
+    (metadata_root / "jsonschema/__init__.py").write_text("pass" + chr(10), encoding="utf-8")
+    (self.repo / "scripts/keycloakctl_cli.py").write_text(
+        "print('direct execution')" + chr(10), encoding="utf-8")
+    capture = self.root / "split-dependency-fallback.txt"
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf 'invoked' > "$CAPTURE"
+printf 'uv fallback\n'
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    environment = {**os.environ, "CAPTURE": str(capture), "PATH": str(self.bin),
+        "PYTHONPATH": os.pathsep.join((str(ambient), str(metadata_root))),
+        "TMPDIR": str(self.root), "XDG_DATA_HOME": str(self.xdg_data_home)}
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "validate-artifacts"], cwd=self.root, capture_output=True, text=True, env=environment)
+    self.assertEqual((0, "uv fallback\n", ""),
+                     (result.returncode, result.stdout, result.stderr))
+    self.assertTrue(capture.exists())
+
+  def test_entrypoint_uses_locked_runtime_for_unlocked_jsonschema_version(self):
+    site_packages = self.root / "ambient-site-packages"
+    metadata = site_packages / "jsonschema-4.25.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text(chr(10).join((
+        "Metadata-Version: 2.1", "Name: jsonschema", "Version: 4.25.0", "")), encoding="utf-8")
+    (site_packages / "jsonschema.py").write_text("pass" + chr(10), encoding="utf-8")
+    (self.repo / "scripts/keycloakctl_cli.py").write_text(
+        "print('direct execution')" + chr(10), encoding="utf-8")
+    capture = self.root / "uv-version-fallback.txt"
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf '%s\\n' "$@" > "$CAPTURE"
+printf 'uv stub invoked\\n'
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    environment = {**os.environ, "CAPTURE": str(capture), "PATH": str(self.bin),
+        "PYTHONPATH": str(site_packages), "TMPDIR": str(self.root),
+        "XDG_DATA_HOME": str(self.xdg_data_home)}
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "validate-artifacts", "--baseline", str(self.baseline_path),
+        "--projection", str(self.projection_path), "--config", str(self.config_path)],
+        cwd=self.root, capture_output=True, text=True, env=environment)
+    self.assertEqual(0, result.returncode, result.stderr)
+    self.assertTrue(capture.exists(), "unlocked ambient jsonschema must not bypass the locked runtime")
+
+  def test_entrypoint_preserves_arguments_and_working_directory_without_cwd_pythonpath(self):
+    capture = self.root / "uv-arguments.txt"
+    (self.root / "jsonschema.py").write_text("raise RuntimeError('shadowed')\n", encoding="utf-8")
+    fake_uv = self.bin / "uv"
+    fake_uv.write_text(r"""#!/bin/sh
+printf '%s\n' "$PYTHONPATH" > "$CAPTURE"
+pwd > "$CWD_CAPTURE"
+printf '%s\n' "$@" >> "$CAPTURE"
+printf 'uv stub invoked\n'
+""", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    environment = {**os.environ, "CAPTURE": str(capture),
+                   "CWD_CAPTURE": str(self.root / "uv-cwd.txt"), "PATH": str(self.bin),
+                   "PYTHONPATH": "", "TMPDIR": str(self.root),
+                   "XDG_DATA_HOME": str(self.xdg_data_home)}
+    result = subprocess.run([sys.executable, "-S", str(self.repo / "keycloakctl"),
+        "validate-artifacts", "--baseline", str(self.baseline_path),
+        "--projection", str(self.projection_path), "--config", str(self.config_path)],
+        cwd=self.root, capture_output=True, text=True, env=environment)
+    self.assertEqual((0, "uv stub invoked\n", ""),
+                     (result.returncode, result.stdout, result.stderr))
+    captured = capture.read_text(encoding="utf-8").splitlines()
+    self.assertEqual(str(self.repo), captured[0])
+    self.assertEqual(str(self.root), (self.root / "uv-cwd.txt").read_text(encoding="utf-8").strip())
+    self.assertEqual(["run", "--quiet", "--isolated", "--no-project",
+        "--with-requirements", str(self.repo / "requirements/issue8-oidc.lock"),
+        "--python", "3.11.13", "python", str(self.repo / "scripts/keycloakctl_cli.py"),
+        "validate-artifacts", "--baseline", str(self.baseline_path),
+        "--projection", str(self.projection_path), "--config", str(self.config_path)],
+        captured[1:])
+
+  def test_entrypoint_reports_missing_uv_without_traceback(self):
+    bare_python = sys.executable
+    shim = self.bin / "python3.11"
+    shim.write_text("#!/bin/sh" + chr(10) + "exec " + str(bare_python) + " -S " + chr(34) + "$@" + chr(34) + chr(10), encoding="utf-8")
+    shim.chmod(0o755)
+    result = subprocess.run([str(self.repo / "keycloakctl"), "validate-artifacts",
+        "--baseline", str(self.baseline_path), "--projection", str(self.projection_path),
+        "--config", str(self.config_path)], cwd=self.root, capture_output=True, text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "",
+             "TMPDIR": str(self.root), "XDG_DATA_HOME": str(self.xdg_data_home),
+             "PATH": str(self.bin)})
+    self.assertEqual((2, "", "error: install uv to run the CLI with its locked dependencies\n"),
+                     (result.returncode, result.stdout, result.stderr))
+
+  def test_entrypoint_reports_uv_launch_error_without_claiming_it_is_missing(self):
+    bare_python = sys.executable
+    shim = self.bin / "python3.11"
+    shim.write_text("#!/bin/sh" + chr(10) + "exec " + str(bare_python) + " -S " + chr(34) + "$@" + chr(34) + chr(10), encoding="utf-8")
+    shim.chmod(0o755)
+    uv = self.bin / "uv"
+    uv.write_text("#!/bin/sh" + chr(10) + "exit 0" + chr(10), encoding="utf-8")
+    uv.chmod(0o600)
+    result = subprocess.run([str(self.repo / "keycloakctl"), "validate-artifacts",
+        "--baseline", str(self.baseline_path), "--projection", str(self.projection_path),
+        "--config", str(self.config_path)], cwd=self.root, capture_output=True, text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "",
+             "TMPDIR": str(self.root), "XDG_DATA_HOME": str(self.xdg_data_home),
+             "PATH": str(self.bin)})
+    self.assertEqual(2, result.returncode)
+    self.assertEqual("", result.stdout)
+    self.assertIn("error: unable to start uv", result.stderr)
+    self.assertNotIn("install uv", result.stderr)
+    self.assertNotIn("Traceback", result.stderr)
+
+  def test_entrypoint_supplies_locked_dependencies_to_bare_python(self):
+    bare_python = sys.executable
+    shim = self.bin / "python3.11"
+    shim.write_text("#!/bin/sh" + chr(10) + "exec " + str(bare_python) + " -S " + chr(34) + "$@" + chr(34) + chr(10), encoding="utf-8")
+    shim.chmod(0o755)
+    result = self.validate()
+    self.assertEqual((0, "artifacts valid\n", ""),
+                     (result.returncode, result.stdout, result.stderr))
+
   def test_public_cli_binds_v3_split_origins_to_exact_baseline_config(self):
     service_origin = "https://keycloak.example.net:8443"
     config = {"version": 3, "profile": "readiness", "engine": "podman",
@@ -6253,7 +6460,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
                      (denied.returncode, denied.stdout, denied.stderr))
     self.baseline_store.chmod(0o700)
 
-    sitecustomize = self.root / "sitecustomize.py"
+    sitecustomize = self.repo / "sitecustomize.py"
     sitecustomize.write_text("\n".join((
         "import os, stat",
         "from types import SimpleNamespace",
@@ -6266,7 +6473,7 @@ class ArtifactValidationCliTest(unittest.TestCase):
         "os.fstat = _owner_mismatch",
     )) + "\n", encoding="utf-8")
     owner_env = {**os.environ, "XDG_DATA_HOME": str(self.xdg_data_home),
-                 "PYTHONPATH": str(self.root), "PYTHONDONTWRITEBYTECODE": "1"}
+                 "PYTHONPATH": str(self.repo), "PYTHONDONTWRITEBYTECODE": "1"}
     owner_denied = subprocess.run(
         [str(self.repo / "keycloakctl"), "validate-artifacts", "--baseline",
          str(self.baseline_path), "--projection", str(self.projection_path),
