@@ -49,6 +49,7 @@ PYTHON_TESTS = (
   "scripts.test_issue61_native_roles",
   "scripts.test_keycloakctl_qualification_policy",
   "scripts.test_keycloakctl_wallet80_artifact",
+  "scripts.test_issue74_run_intent_v6",
 )
 
 

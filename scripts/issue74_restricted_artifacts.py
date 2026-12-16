@@ -160,7 +160,7 @@ def _validate_baseline_config_inputs(baseline: dict) -> tuple[dict, dict, str]:
   if (type(baseline) is not dict
       or baseline.get("document_type") != "environment-baseline"
       or type(baseline.get("schema_version")) is not int
-      or baseline["schema_version"] != 2):
+      or baseline["schema_version"] != 3):
     raise ValueError
   constraints = baseline.get("software_constraints")
   if type(constraints) is not dict:
@@ -179,12 +179,54 @@ def _validate_baseline_config_inputs(baseline: dict) -> tuple[dict, dict, str]:
   normalized_origin = public_origin.removesuffix("/")
   if rp_origin != normalized_origin:
     raise ValueError
+  service = urlsplit(normalized_origin)
+  assetlinks_origin = route.get("assetlinks_origin")
+  association = urlsplit(assetlinks_origin) if type(assetlinks_origin) is str else None
+  if (service.scheme != "https" or not service.hostname or service.port != 8443
+      or service.netloc != f"{service.hostname}:8443"
+      or service.username is not None or service.password is not None
+      or service.path or service.query or service.fragment
+      or association is None or association.scheme != "https"
+      or association.hostname != service.hostname or association.port is not None
+      or association.netloc != service.hostname
+      or association.username is not None or association.password is not None
+      or association.path or association.query or association.fragment
+      or route.get("assetlinks_path") != "/.well-known/assetlinks.json"
+      or route.get("service_path_allowlist") != ["/realms/", "/rp/callback"]):
+    raise ValueError
+  policy = baseline.get("caddy_policy")
+  if (type(policy) is not dict
+      or set(policy) != {"image_reference", "image_digest", "template_ref",
+                         "template_sha256", "network_scope", "host_binding", "published_ports",
+                         "backend_host_ports", "tls"}
+      or type(policy.get("image_reference")) is not str or not policy["image_reference"]
+      or type(policy.get("image_digest")) is not str
+      or re.fullmatch(r"sha256:[a-f0-9]{64}", policy["image_digest"]) is None
+      or type(policy.get("template_ref")) is not str or not policy["template_ref"]
+      or type(policy.get("template_sha256")) is not str
+      or re.fullmatch(r"[a-f0-9]{64}", policy["template_sha256"]) is None
+      or policy.get("network_scope") != "run-scoped-private-podman-network"
+      or policy.get("host_binding") != "target-tailscale-ip"
+      or policy.get("published_ports") != [443, 8443]
+      or policy.get("backend_host_ports") is not False):
+    raise ValueError
+  tls = policy.get("tls")
+  if (type(tls) is not dict
+      or set(tls) != {"source", "certificate_ref", "private_key_ref", "directory_mode",
+                      "private_key_mode", "mount_mode"}
+      or tls.get("source") != "tailscale-issued-https"
+      or type(tls.get("certificate_ref")) is not str or not tls["certificate_ref"]
+      or type(tls.get("private_key_ref")) is not str or not tls["private_key_ref"]
+      or tls.get("directory_mode") != "0700"
+      or tls.get("private_key_mode") != "0600"
+      or tls.get("mount_mode") != "read-only"):
+    raise ValueError
   return {"artifact_ref": realm_ref, "sha256": realm_hash}, \
          {"artifact_ref": client_ref, "sha256": client_hash}, normalized_origin
 
 
 def load_restricted_configs(baseline: dict) -> RestrictedConfigs:
-  """Read only the two selected artifacts from a v2 structurally bound baseline."""
+  """Read only the two selected artifacts from a v3 structurally bound baseline."""
   try:
     realm_binding, client_binding, _origin = _validate_baseline_config_inputs(baseline)
     store_fd = _open_store()

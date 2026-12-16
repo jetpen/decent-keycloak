@@ -399,15 +399,24 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
 
 
 class ReadinessDispatchTest(unittest.TestCase):
-  def test_public_verify_command_persists_readiness_only_inconclusive_record(self):
+  def test_public_verify_command_rejects_schema_v5_before_adapter(self):
+    self._assert_public_verify_command_persists_readiness_only_record(5)
+
+  def test_public_verify_command_supports_schema_v6(self):
+    self._assert_public_verify_command_persists_readiness_only_record(6)
+
+  def _assert_public_verify_command_persists_readiness_only_record(self, schema_version):
     run_id = "a" * 32
     origin = "https://readiness.example:8443"
     association_origin = "https://readiness.example"
     state = {"run_id": run_id, "profile": "readiness", "completed": []}
     config = {"version": 3, "profile": "readiness", "engine": "podman",
         "remote": {"public_origin": origin, "rp_public_origin": origin,
+            "target_dns_name": "readiness.example", "target_user": "readiness-user",
             "assetlinks_origin": association_origin, "assetlinks_sha256": "0" * 64}}
-    intent = {"schema_version": 5, "run_id": run_id}
+    intent = {"schema_version": schema_version, "run_id": run_id,
+        "target": {"dns_name": "readiness.example", "os_account": "readiness-user"},
+        "remote_operations": ["preflight", "publish", "deploy", "configure", "verify-readiness"]}
     intent_raw = keycloakctl_cli.canonical_json(intent)
     deployment_record = {"run_id": run_id, "resources": []}
 
@@ -425,6 +434,9 @@ class ReadinessDispatchTest(unittest.TestCase):
       def run_readiness_login(self, *, public_origin, issuer, client_id):
         self.calls.append(("login", public_origin, issuer, client_id))
         return {"status": "authenticated"}
+      def fetch(self, url):
+        self.calls.append(("probe", url))
+        return 404, b"not found"
 
     adapter = FakeAdapter()
     with tempfile.TemporaryDirectory(prefix="keycloakctl-readiness-dispatch-") as temporary:
@@ -461,15 +473,23 @@ class ReadinessDispatchTest(unittest.TestCase):
           repeated = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
               "--config", str(config_path), "--allow-live"])
 
-      self.assertEqual(2, result)
+      self.assertEqual(0 if schema_version == 6 else 2, result)
       self.assertEqual(2, repeated)
+      self.assertEqual("", repeat_output.getvalue())
+      if schema_version == 5:
+        self.assertIn("verify-readiness requires a schema-v6 run-intent", errors.getvalue())
+        self.assertIn("verify-readiness requires a schema-v6 run-intent", repeat_errors.getvalue())
+        self.assertEqual("", output.getvalue())
+        self.assertEqual([], adapter.calls)
+        origins.assert_not_called()
+        self.assertFalse((run_dir / "readiness-record.json").exists())
+        return
+
       self.assertIn("readiness record already exists", repeat_errors.getvalue())
       self.assertEqual(calls_after_first, adapter.calls)
-      self.assertEqual("", repeat_output.getvalue())
-      self.assertEqual("readiness record: inconclusive (public denial policies are not adopted)\n",
+      self.assertEqual("readiness record: ready (not qualification eligible)\n",
                        output.getvalue())
-      self.assertEqual("error: readiness incomplete; sanitized record is inconclusive\n",
-                       errors.getvalue())
+      self.assertEqual("", errors.getvalue())
       origins.assert_called_once()
       self.assertEqual((config["remote"], 3), origins.call_args.args)
       self.assertEqual("verify readiness", origins.call_args.kwargs["phase"])
@@ -487,8 +507,8 @@ class ReadinessDispatchTest(unittest.TestCase):
           "deployment_record_sha256": keycloakctl_cli.sha256(
               keycloakctl_cli.canonical_json(deployment_record)).hexdigest(),
           "qualification_eligible": False, "login_flow": "pass",
-          "public_admin_denial": "inconclusive",
-          "public_management_denial": "inconclusive", "overall": "inconclusive"}, evidence)
+          "public_admin_denial": "pass",
+          "public_management_denial": "pass", "overall": "pass"}, evidence)
       self.assertEqual(0o600, evidence_path.stat().st_mode & 0o777)
       self.assertNotIn(USERNAME, evidence_path.read_text(encoding="utf-8"))
       self.assertNotIn(PASSWORD, evidence_path.read_text(encoding="utf-8"))
@@ -498,6 +518,37 @@ class SplitOriginPreflightTest(unittest.TestCase):
   SERVICE_ORIGIN = "https://ben-x260.tailca8b51.ts.net:8443"
   ASSOCIATION_ORIGIN = "https://ben-x260.tailca8b51.ts.net"
   ASSETLINKS = b'[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"org.decentwallet.wallet.client.qualification","sha256_cert_fingerprints":["47:C2:4A:98:50:ED:B6:2A:3C:35:D0:80:7B:85:E2:47:B8:73:D1:75:22:16:53:6B:97:90:82:81:AC:E0:EF:66"]}}]'
+
+  def test_post_deploy_v3_readiness_checks_denied_ingress_paths(self):
+    class Adapter:
+      proxy_ip = "100.64.12.100"
+      def __init__(self, status=404):
+        self.status = status
+        self.calls = []
+      def fetch(self, url):
+        self.calls.append(url)
+        return self.status, b"not found"
+
+    adapter = Adapter()
+    keycloakctl_cli.verify_readiness_denials(
+        self.SERVICE_ORIGIN, self.ASSOCIATION_ORIGIN, adapter,
+        args=SimpleNamespace(allow_live=True), proxy_ip=adapter.proxy_ip)
+    self.assertEqual([
+        self.SERVICE_ORIGIN + "/admin/",
+        self.SERVICE_ORIGIN + "/realms/master",
+        self.SERVICE_ORIGIN + "/realms/master/.well-known/openid-configuration",
+        self.SERVICE_ORIGIN + "/health",
+        self.SERVICE_ORIGIN + "/metrics",
+        self.ASSOCIATION_ORIGIN + "/admin/",
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json/extra",
+        self.ASSOCIATION_ORIGIN + "/health",
+        self.ASSOCIATION_ORIGIN + "/metrics"], adapter.calls)
+    adapter.status = 200
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected,
+                                "readiness public route is not denied"):
+      keycloakctl_cli.verify_readiness_denials(
+          self.SERVICE_ORIGIN, self.ASSOCIATION_ORIGIN, adapter,
+          args=SimpleNamespace(allow_live=True), proxy_ip=adapter.proxy_ip)
 
   def test_v3_config_schema_enforces_role_specific_https_ports(self):
     validator = jsonschema.Draft202012Validator(keycloakctl_cli.config_schema())
@@ -748,7 +799,7 @@ class SplitOriginPreflightTest(unittest.TestCase):
       self.assertIsInstance(failure, keycloakctl_cli.Rejected)
       self.assertIn("verify readiness requires --allow-live", str(failure))
 
-  def test_v3_preflight_checks_service_tls_and_exact_assetlinks_bytes_without_master(self):
+  def test_v3_preflight_does_not_request_service_or_assetlinks_routes(self):
     from hashlib import sha256
 
     class Adapter:
@@ -776,10 +827,7 @@ class SplitOriginPreflightTest(unittest.TestCase):
         remote, 3, adapter, args=SimpleNamespace(allow_live=True),
         phase="preflight")
 
-    self.assertEqual([
-        ("tls", self.SERVICE_ORIGIN),
-        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
-        adapter.calls)
+    self.assertEqual([], adapter.calls)
 
   def test_v3_readiness_probes_only_the_configured_run_realm(self):
     from hashlib import sha256
@@ -815,9 +863,18 @@ class SplitOriginPreflightTest(unittest.TestCase):
     self.assertEqual([
         self.SERVICE_ORIGIN + "/realms/" + run_realm
             + "/.well-known/openid-configuration",
-        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json"], adapter.calls)
-    self.assertNotIn(self.SERVICE_ORIGIN
-                     + "/realms/master/.well-known/openid-configuration", adapter.calls)
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json",
+        self.SERVICE_ORIGIN + "/admin/",
+        self.SERVICE_ORIGIN + "/realms/master",
+        self.SERVICE_ORIGIN + "/realms/master/.well-known/openid-configuration",
+        self.SERVICE_ORIGIN + "/health",
+        self.SERVICE_ORIGIN + "/metrics",
+        self.ASSOCIATION_ORIGIN + "/admin/",
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json/extra",
+        self.ASSOCIATION_ORIGIN + "/health",
+        self.ASSOCIATION_ORIGIN + "/metrics"], adapter.calls)
+    self.assertEqual(1, adapter.calls.count(self.SERVICE_ORIGIN
+        + "/realms/master/.well-known/openid-configuration"))
 
   def test_v3_readiness_rejects_master_realm_before_any_probe(self):
     class Adapter:
@@ -835,7 +892,7 @@ class SplitOriginPreflightTest(unittest.TestCase):
           args=SimpleNamespace(allow_live=True))
     self.assertEqual([], adapter.calls)
 
-  def test_v3_preflight_fails_closed_when_service_tls_is_unavailable(self):
+  def test_v3_preflight_does_not_probe_service_tls_before_deployment(self):
     from hashlib import sha256
 
     class Adapter:
@@ -857,12 +914,10 @@ class SplitOriginPreflightTest(unittest.TestCase):
         "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
         "proxy_ip": "100.64.0.10"}
 
-    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "service TLS unavailable"):
-      keycloakctl_cli.verify_readiness_origins(
-          remote, 3, adapter, args=SimpleNamespace(allow_live=True),
-          phase="preflight")
-
-    self.assertEqual([("tls", self.SERVICE_ORIGIN)], adapter.calls)
+    keycloakctl_cli.verify_readiness_origins(
+        remote, 3, adapter, args=SimpleNamespace(allow_live=True),
+        phase="preflight")
+    self.assertEqual([], adapter.calls)
 
   def test_remote_preflight_wires_both_origin_probes_after_readonly_target_checks(self):
     from hashlib import sha256
@@ -885,7 +940,13 @@ class SplitOriginPreflightTest(unittest.TestCase):
         "rp_public_origin": self.SERVICE_ORIGIN, "assetlinks_origin": self.ASSOCIATION_ORIGIN,
         "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(), "route_attested": True}
     config = {"version": 3, "profile": "readiness", "remote": remote}
-    baseline = keycloakctl_cli.canonical_json({"target": {"tailscale_node_id": "node-1"}})
+    baseline = keycloakctl_cli.canonical_json({
+        "target": {"tailscale_node_id": "node-1", "dns_name": "ben-x260.tailnet.ts.net",
+            "ip_address": "100.64.0.10"},
+        "caddy_policy": {"tls": {
+            "source": "tailscale-issued-https", "certificate_ref": "tls/cert.pem",
+            "private_key_ref": "tls/key.pem", "directory_mode": "0700",
+            "private_key_mode": "0600", "mount_mode": "read-only"}}})
 
     def fake_run(arguments, **_kwargs):
       command = arguments[-1]
@@ -896,6 +957,8 @@ class SplitOriginPreflightTest(unittest.TestCase):
         output = b""
       elif command == "podman info --format json":
         output = keycloakctl_cli.canonical_json({"host": {"security": {"rootless": True}}})
+      elif command.startswith("python3 -c "):
+        output = keycloakctl_cli.canonical_json({"verified": True})
       else:
         output = b"tool version\\n"
       return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr=b"")
@@ -906,10 +969,7 @@ class SplitOriginPreflightTest(unittest.TestCase):
           config, baseline, origin_adapter=adapter,
           args=SimpleNamespace(allow_live=True))
 
-    self.assertEqual([
-        ("tls", self.SERVICE_ORIGIN),
-        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
-        adapter.calls)
+    self.assertEqual([], adapter.calls)
 
     unlisted_proxy_adapter = Adapter()
     separate_host_remote = {**remote, "proxy_ip": "100.64.0.11",
@@ -940,10 +1000,7 @@ class SplitOriginPreflightTest(unittest.TestCase):
           {"version": 3, "profile": "readiness", "remote": separate_host_remote},
           baseline, origin_adapter=listed_proxy_adapter,
           args=SimpleNamespace(allow_live=True))
-    self.assertEqual([
-        ("tls", self.SERVICE_ORIGIN),
-        ("fetch", self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json")],
-        listed_proxy_adapter.calls)
+    self.assertEqual([], listed_proxy_adapter.calls)
 
   def test_v3_preflight_rejects_assetlinks_byte_mismatch_and_redirect(self):
     from hashlib import sha256

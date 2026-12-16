@@ -27,6 +27,11 @@ TARGET = {
 PROVIDER = "sha256:" + "1" * 64
 RP = "sha256:" + "2" * 64
 LABELS = {"io.decent.lifecycle.run-id": RUN}
+TLS = {"source": "tailscale-issued-https",
+       "certificate_ref": ".local/share/tailscale/certs/host.crt",
+       "private_key_ref": ".local/share/tailscale/certs/host.key",
+       "directory_mode": "0700", "private_key_mode": "0600",
+       "mount_mode": "read-only"}
 _AUTO = object()
 
 
@@ -378,6 +383,83 @@ class AdapterTest(unittest.TestCase):
       with self.subTest(changes=changes), self.assertRaises(ValueError):
         issue74_admin_rest.admin_rest_argv(**args)
 
+  def test_caddy_tls_references_reject_dot_and_directory_components_before_transport(self):
+    caddy_image = "sha256:" + "3" * 64
+    for field, value in (("certificate_ref", "./cert.pem"),
+                         ("private_key_ref", "certs/key.pem/")):
+      tls = dict(TLS, **{field: value})
+      with self.subTest(field=field, value=value), self.assertRaises(remote.RemoteOperationRejected):
+        remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+          provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+          bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+          caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+          caddy_tls=tls, timeout=5)
+
+  def test_v6_adapter_accepts_only_unpublished_backend_container_specs(self):
+    adapter = remote.TailscalePodmanAdapter(
+        target=TARGET, run_id=RUN, provider_image_id=PROVIDER,
+        rp_fixture_image_id=RP, bound_intent_sha256="a" * 64,
+        caddy_image_id="sha256:" + "3" * 64,
+        caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+        caddy_tls=TLS)
+    adapter.network_id = "net-1"
+    adapter.data_volume_id = f"issue74-keycloak-data-{RUN}"
+    for role, inner in (("keycloak", 8080), ("rp", 8081)):
+      spec = {"role": role, "name": f"issue74-{role}-{RUN}",
+          "labels": LABELS, "image_id": PROVIDER if role == "keycloak" else RP,
+          "network_id": "net-1", "aliases": [role], "private_network": True,
+          "host_address": None, "host_port": None, "container_port": inner,
+          "admin_host_port": None,
+          "data_volume": adapter.data_volume_id if role == "keycloak" else None}
+      adapter._validate_container_spec(spec)
+      bad = dict(spec, host_address=TARGET["ip_address"], host_port=18080 if role == "keycloak" else 18081)
+      with self.subTest(role=role), self.assertRaises(remote.RemoteOperationRejected):
+        adapter._validate_container_spec(bad)
+
+  def test_caddy_container_is_owned_by_run_and_can_be_exactly_read_and_removed(self):
+    caddy_image = "sha256:" + "3" * 64
+    adapter = remote.TailscalePodmanAdapter(
+      target=TARGET, run_id=RUN, provider_image_id=PROVIDER,
+      rp_fixture_image_id=RP, bound_intent_sha256="a" * 64,
+      caddy_image_id=caddy_image, caddyfile_sha256="4" * 64,
+      assetlinks_sha256="5" * 64, caddy_tls=TLS)
+    adapter.network_id = "net-1"
+    observed = {"id": "ctr-caddy", "role": "caddy",
+      "name": f"issue74-caddy-{RUN}", "labels": LABELS,
+      "image_id": caddy_image, "network_id": "net-1",
+      "aliases": ["caddy"], "private_network": True,
+      "host_address": TARGET["ip_address"],
+      "published_ports": [{"host_port": 443, "container_port": 443},
+        {"host_port": 8443, "container_port": 8443}],
+      "mounts": [
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/Caddyfile",
+         "destination": "/etc/caddy/Caddyfile", "read_only": True},
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/assetlinks.json",
+         "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+        {"source": "$HOME/" + TLS["certificate_ref"],
+         "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+        {"source": "$HOME/" + TLS["private_key_ref"],
+         "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+      "running": False}
+    calls = []
+    removed = False
+    def request(op, args):
+      nonlocal removed
+      calls.append((op, args))
+      if op == "read_exact_resource":
+        return None if removed else observed
+      if op == "remove_exact_resource":
+        removed = True
+        return {"removed": True}
+      raise AssertionError(op)
+    with patch.object(adapter, "_request", side_effect=request):
+      self.assertEqual(observed, adapter.read_exact_resource("caddy-container", "ctr-caddy"))
+      self.assertIsNone(adapter.remove_exact_resource("caddy-container", "ctr-caddy"))
+    self.assertEqual(["read_exact_resource", "remove_exact_resource", "read_exact_resource"],
+      [op for op, _args in calls])
+    self.assertEqual("caddy-container", calls[0][1]["kind"])
+    self.assertEqual("ctr-caddy", calls[0][1]["id"])
+
   def test_create_readback_and_remove_use_only_exact_run_resources(self):
     self.assertEqual("podman-rootless", self.invoke("engine_identity"))
     net_spec = self.network_spec()
@@ -607,6 +689,11 @@ if args[:2] == ["info", "--format"]:
   print(json.dumps({"host": {"security": {"rootless": True}}}))
 elif args[:2] == ["image", "exists"]:
   raise SystemExit(0)
+elif args[:2] == ["image", "inspect"]:
+  image_id = args[-1]
+  if os.environ.get("FAKE_IMAGE_ID_MISMATCH") == "1":
+    image_id = "sha256:" + "f" * 64
+  print(json.dumps([{"Id": image_id}]))
 elif args[:2] == ["secret", "exists"]:
   raise SystemExit(0 if args[2] in s["secrets"] else 1)
 elif args[:2] == ["secret", "create"]:
@@ -664,20 +751,42 @@ elif args[0] == "create":
   role = labels(args)["io.decent.lifecycle.role"]
   network_id = args[args.index("--network") + 1]
   alias = args[args.index("--network-alias") + 1]
-  host, host_port, container_port = args[args.index("-p") + 1].rsplit(":", 2)
-  if host.startswith("["): host = host[1:-1]
-  host_port, container_port = int(host_port), int(container_port)
+  if "-p" in args:
+    bindings = {}
+    index = 0
+    while index < len(args):
+      if args[index] == "-p":
+        host, host_port, container_port = args[index + 1].rsplit(":", 2)
+        if host.startswith("["): host = host[1:-1]
+        host_port, container_port = int(host_port), int(container_port)
+        bindings.setdefault(str(container_port)+"/tcp", []).append(
+          {"HostIp": host, "HostPort": str(host_port)})
+        index += 2
+      else:
+        index += 1
+    container_port = None
+  else:
+    bindings = {}
+    container_port = None
   cid = "ctr-" + role
   mounts = []
-  if "--volume" in args:
-    volume, destination, _options = args[args.index("--volume") + 1].split(":", 2)
-    mounts = [{"Type": "volume", "Name": volume,
-      "Destination": destination, "RW": True}]
+  index = 0
+  while index < len(args):
+    if args[index] == "--volume":
+      source, destination, mode = args[index + 1].split(":", 2)
+      if mode == "ro":
+        mounts.append({"Type": "bind", "Source": source,
+          "Destination": destination, "RW": False})
+      else:
+        mounts.append({"Type": "volume", "Name": source,
+          "Destination": destination, "RW": True})
+      index += 2
+    else:
+      index += 1
   s["containers"][cid] = {"Id": cid, "Image": args[-1],
     "Config": {"Labels": labels(args)}, "Mounts": mounts,
     "State": {"Running": False},
-    "HostConfig": {"PortBindings": {str(container_port)+"/tcp":
-      [{"HostIp": host, "HostPort": str(host_port)}]}},
+    "HostConfig": {"PortBindings": bindings},
     "NetworkSettings": {"Networks": {"network": {"NetworkID": network_id,
       "Aliases": [alias]}}}}
   save(); print(cid)
@@ -747,6 +856,233 @@ else:
       result = self.adapter.remove_temporary_admin_account(
           "keycloakctl-bootstrap-admin-" + RUN, "admin-user-id")
     self.assertEqual(proof, result)
+
+  def test_v6_caddy_artifact_reader_returns_exact_hash_bound_bytes(self):
+    caddyfile = b"site.example { respond / 403 }\\n"
+    assetlinks = b"{\\\"assetlinks\\\":[]}\\n"
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=sha256(caddyfile).hexdigest(),
+      assetlinks_sha256=sha256(assetlinks).hexdigest(), caddy_tls=TLS,
+      caddyfile_bytes=caddyfile, assetlinks_bytes=assetlinks)
+    self.assertEqual(caddyfile, adapter.caddy_artifact_bytes("caddyfile", None, RUN))
+    self.assertEqual(assetlinks, adapter.caddy_artifact_bytes("assetlinks", None, RUN))
+    with self.assertRaises(remote.RemoteOperationRejected):
+      adapter.caddy_artifact_bytes("realm-marker-config", None, RUN)
+    with self.assertRaises(remote.RemoteOperationRejected):
+      adapter.caddy_artifact_bytes("caddyfile", None, "b" * 32)
+
+  def test_v6_remote_helper_creates_backends_with_no_published_host_ports(self):
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64, caddy_tls=TLS, timeout=5)
+    with patch.dict(os.environ, self.env, clear=True):
+      adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      volume = f"issue74-keycloak-data-{RUN}"
+      adapter.create_volume({"name": volume, "labels": LABELS, "private": True})
+      spec = {"role": "keycloak", "name": f"issue74-keycloak-{RUN}",
+        "labels": LABELS, "image_id": PROVIDER, "network_id": "net-1",
+        "aliases": ["keycloak"], "private_network": True,
+        "host_address": None, "host_port": None, "container_port": 8080,
+        "admin_host_port": None, "data_volume": volume}
+      cid = adapter.create_container(spec)
+      self.assertEqual({"id": cid, **spec, "running": False}, adapter.read_container(cid))
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    create = next(command for command in commands if command[:1] == ["create"])
+    self.assertNotIn("-p", create)
+    self.assertEqual({}, self._state()["containers"][cid]["HostConfig"]["PortBindings"])
+
+  def test_v6_caddy_container_binds_exact_ingress_and_readonly_tls_sources(self):
+    from scripts import issue74_remote_adapter as remote_adapter
+
+    tls = {"source": "tailscale-issued-https",
+      "certificate_ref": ".local/share/tailscale/certs/host.crt",
+      "private_key_ref": ".local/share/tailscale/certs/host.key",
+      "directory_mode": "0700", "private_key_mode": "0600",
+      "mount_mode": "read-only"}
+    caddy_image = "sha256:" + "3" * 64
+    adapter = remote_adapter.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="5" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256="6" * 64, assetlinks_sha256="7" * 64,
+      caddy_tls=tls, timeout=5)
+    spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+      "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+      "aliases": ["caddy"], "private_network": True,
+      "host_address": TARGET["ip_address"],
+      "published_ports": [{"host_port": 443, "container_port": 443},
+        {"host_port": 8443, "container_port": 8443}],
+      "mounts": [
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/Caddyfile",
+         "destination": "/etc/caddy/Caddyfile", "read_only": True},
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/assetlinks.json",
+         "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+        {"source": "$HOME/.local/share/tailscale/certs/host.crt",
+         "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+        {"source": "$HOME/.local/share/tailscale/certs/host.key",
+         "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+    }
+    adapter._validate_container_spec(spec)
+    altered = json.loads(json.dumps(spec))
+    altered["mounts"][3]["source"] = "$HOME/.local/share/tailscale/certs/other.key"
+    with self.assertRaises(remote_adapter.RemoteOperationRejected):
+      adapter._validate_container_spec(altered)
+    with self.assertRaises(remote_adapter.RemoteOperationRejected):
+      remote_adapter.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+        provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+        bound_intent_sha256="5" * 64, caddy_image_id=caddy_image,
+        caddyfile_sha256="6" * 64, assetlinks_sha256="7" * 64, timeout=5)
+
+  def test_v6_caddy_container_binds_only_exact_tailscale_ingress_ports(self):
+    caddy_image = "sha256:" + "3" * 64
+    caddyfile = b"{\n  # sealed test Caddyfile\n}\n"
+    assetlinks = b"[]\n"
+    caddyfile_sha256 = sha256(caddyfile).hexdigest()
+    assetlinks_sha256 = sha256(assetlinks).hexdigest()
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256=caddyfile_sha256, assetlinks_sha256=assetlinks_sha256,
+      caddy_tls=TLS, timeout=5)
+    tls_home = self.root / "remote-home-caddy"
+    tls_dir = tls_home / Path(TLS["certificate_ref"]).parent
+    tls_dir.mkdir(parents=True, mode=0o700)
+    tls_dir.chmod(0o700)
+    (tls_dir / Path(TLS["certificate_ref"]).name).write_bytes(b"certificate test bytes")
+    private_key_path = tls_dir / Path(TLS["private_key_ref"]).name
+    private_key_path.write_bytes(b"private key test bytes")
+    private_key_path.chmod(0o600)
+    test_env = {**self.env, "HOME": str(tls_home)}
+    with patch.dict(os.environ, test_env, clear=True):
+      adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      caddyfile_record = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+      assetlinks_record = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
+      caddyfile_path = caddyfile_record["path"]
+      assetlinks_path = assetlinks_record["path"]
+    spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+      "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+      "aliases": ["caddy"], "private_network": True,
+      "host_address": TARGET["ip_address"],
+      "published_ports": [
+        {"host_port": 443, "container_port": 443},
+        {"host_port": 8443, "container_port": 8443}],
+      "mounts": [
+        {"source": caddyfile_path, "destination": "/etc/caddy/Caddyfile", "read_only": True},
+        {"source": assetlinks_path, "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+        {"source": "$HOME/" + TLS["certificate_ref"],
+         "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+        {"source": "$HOME/" + TLS["private_key_ref"],
+         "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+    }
+    with patch.dict(os.environ, test_env, clear=True):
+      cid = adapter.create_container(spec)
+      self.assertEqual({"id": cid, **spec, "running": False},
+                       adapter.read_container(cid))
+    state = self._state()
+    self.assertEqual({
+      "443/tcp": [{"HostIp": TARGET["ip_address"], "HostPort": "443"}],
+      "8443/tcp": [{"HostIp": TARGET["ip_address"], "HostPort": "8443"}],
+    }, state["containers"][cid]["HostConfig"]["PortBindings"])
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    create = next(command for command in commands if command[:1] == ["create"])
+    self.assertEqual(["-p", "100.64.0.2:443:443"], create[create.index("-p"):create.index("-p") + 2])
+    self.assertIn("100.64.0.2:8443:8443", create)
+    mounts = self._state()["containers"][cid]["Mounts"]
+    self.assertEqual(4, len(mounts))
+    self.assertEqual([
+      str(tls_home / ".local/state/keycloakctl/runs" / RUN / "Caddyfile"),
+      str(tls_home / ".local/state/keycloakctl/runs" / RUN / "assetlinks.json"),
+      str(tls_home / TLS["certificate_ref"]),
+      str(tls_home / TLS["private_key_ref"])], [mount["Source"] for mount in mounts])
+    self.assertTrue(all(mount["RW"] is False for mount in mounts))
+    self.assertIn(str(tls_home / TLS["certificate_ref"]) + ":/run/keycloakctl/tls/certificate.pem:ro", create)
+    self.assertIn(str(tls_home / TLS["private_key_ref"]) + ":/run/keycloakctl/tls/private-key.pem:ro", create)
+
+  def test_caddy_tls_private_key_mode_mismatch_blocks_container_mutation(self):
+    caddy_image = "sha256:" + "3" * 64
+    caddyfile = b"sealed caddyfile"
+    assetlinks = b"[]"
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256=sha256(caddyfile).hexdigest(),
+      assetlinks_sha256=sha256(assetlinks).hexdigest(), caddy_tls=TLS, timeout=5)
+    home = self.root / "remote-home-bad-key-mode"
+    tls_dir = home / Path(TLS["certificate_ref"]).parent
+    tls_dir.mkdir(parents=True, mode=0o700)
+    tls_dir.chmod(0o700)
+    (tls_dir / Path(TLS["certificate_ref"]).name).write_bytes(b"certificate")
+    key = tls_dir / Path(TLS["private_key_ref"]).name
+    key.write_bytes(b"private key")
+    key.chmod(0o644)
+    test_env = {**self.env, "HOME": str(home)}
+    with patch.dict(os.environ, test_env, clear=True):
+      adapter.create_network({"name": f"issue74-{RUN}", "labels": LABELS, "private": True})
+      caddyfile_record = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+      assetlinks_record = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
+      spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+        "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+        "aliases": ["caddy"], "private_network": True,
+        "host_address": TARGET["ip_address"],
+        "published_ports": [{"host_port": 443, "container_port": 443},
+          {"host_port": 8443, "container_port": 8443}],
+        "mounts": [
+          {"source": caddyfile_record["path"], "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": assetlinks_record["path"], "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+          {"source": "$HOME/" + TLS["certificate_ref"], "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+          {"source": "$HOME/" + TLS["private_key_ref"], "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]}
+      with self.assertRaises(remote.RemoteOperationRejected):
+        adapter.create_container(spec)
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    self.assertFalse(any(command[:1] == ["create"] for command in commands))
+    self.assertEqual({}, self._state()["containers"])
+
+  def test_caddy_tls_symlink_source_blocks_container_mutation(self):
+    caddy_image = "sha256:" + "3" * 64
+    caddyfile = b"sealed caddyfile"
+    assetlinks = b"[]"
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256=sha256(caddyfile).hexdigest(),
+      assetlinks_sha256=sha256(assetlinks).hexdigest(), caddy_tls=TLS, timeout=5)
+    home = self.root / "remote-home-symlink-tls"
+    tls_dir = home / Path(TLS["certificate_ref"]).parent
+    tls_dir.mkdir(parents=True, mode=0o700)
+    tls_dir.chmod(0o700)
+    certificate = tls_dir / Path(TLS["certificate_ref"]).name
+    certificate.write_bytes(b"certificate")
+    certificate.chmod(0o600)
+    outside_key = self.root / "outside-private-key"
+    outside_key.write_bytes(b"private key")
+    outside_key.chmod(0o600)
+    key = tls_dir / Path(TLS["private_key_ref"]).name
+    key.symlink_to(outside_key)
+    with patch.dict(os.environ, {**self.env, "HOME": str(home)}, clear=True):
+      adapter.create_network({"name": f"issue74-{RUN}", "labels": LABELS, "private": True})
+      caddyfile_record = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+      assetlinks_record = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
+      spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+        "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+        "aliases": ["caddy"], "private_network": True,
+        "host_address": TARGET["ip_address"],
+        "published_ports": [{"host_port": 443, "container_port": 443},
+          {"host_port": 8443, "container_port": 8443}],
+        "mounts": [
+          {"source": caddyfile_record["path"], "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": assetlinks_record["path"], "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+          {"source": "$HOME/" + TLS["certificate_ref"], "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+          {"source": "$HOME/" + TLS["private_key_ref"], "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]}
+      with self.assertRaises(remote.RemoteOperationRejected):
+        adapter.create_container(spec)
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    self.assertFalse(any(command[:1] == ["create"] for command in commands))
+    self.assertEqual({}, self._state()["containers"])
+    self.assertEqual(b"private key", outside_key.read_bytes())
 
   def test_actual_remote_helper_create_readback_remove_and_command_argv(self):
     with patch.dict(os.environ, self.env, clear=True):
@@ -877,11 +1213,11 @@ else:
     self.assertEqual("set -eu", script.splitlines()[0])
     self.assertIn("exec /opt/keycloak/bin/kc.sh bootstrap-admin service", script)
 
-  def test_public_cli_deploy_runs_the_production_adapter_through_fake_remote_tools(self):
+  def test_public_cli_rejects_v5_deploy_before_production_adapter_or_remote_tools(self):
     import contextlib
     import io
     from hashlib import sha256
-    from scripts import issue74_attempt_journal, keycloakctl_cli
+    from scripts import keycloakctl_cli
     from scripts.test_issue74_deploy_plan import CONFIG as DEPLOY_CONFIG
     from scripts.test_issue74_target_lifecycle import make_intent
 
@@ -892,13 +1228,15 @@ else:
         "target_dns_name": TARGET["dns_name"],
         "target_user": TARGET["os_account"]}}
     state = {"run_id": RUN, "profile": "readiness"}
-    plan = {"run_id": RUN, "intent_sha256": sha256(intent_raw).hexdigest()}
+    plan = {"schema_version": 1, "run_id": RUN,
+            "intent_sha256": sha256(intent_raw).hexdigest()}
     run_dir = self.root / "target/keycloakctl/runs" / RUN
     run_dir.mkdir(parents=True, mode=0o700)
     run_dir.chmod(0o700)
     (run_dir / "manifest.json").write_bytes(b"{}")
     (run_dir / "manifest.json").chmod(0o600)
     output = io.StringIO()
+    errors = io.StringIO()
 
     def checked_run(args):
       args.config_raw = DEPLOY_CONFIG
@@ -915,25 +1253,83 @@ else:
                        return_value=(intent, "runner@host.example", "a" * 64)),
           patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=plan),
           patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY", None),
-          contextlib.redirect_stdout(output)):
+          contextlib.redirect_stdout(output),
+          contextlib.redirect_stderr(errors)):
       result = keycloakctl_cli.main(["deploy", "--run-id", RUN,
                                      "--config", "unused.json", "--allow-live"])
-      journal_adapter = remote.TailscalePodmanAdapter(
-          target=TARGET, run_id=RUN, provider_image_id=PROVIDER,
-          rp_fixture_image_id=RP)
-      journal = journal_adapter.read_attempt_journal(RUN)
 
-    self.assertEqual(0, result)
-    self.assertIn("deploy operation completed; journal state: deploying", output.getvalue())
-    self.assertEqual({"ctr-keycloak", "ctr-rp"}, set(self._state().get("started", [])))
-    self.assertEqual({"ctr-keycloak", "ctr-rp"}, set(self._state()["containers"]))
-    self.assertEqual({"net-1"}, set(self._state()["networks"]))
-    self.assertTrue(issue74_attempt_journal.validate_journal(journal, RUN, intent_raw))
-    self.assertEqual({"network", "keycloak-data-volume", "keycloak-container",
-                      "rp-container", "podman-secret", "temporary-admin-account"},
-                     {item["kind"] for item in journal["resources"]})
-    self.assertFalse(any(event[:2] == ["podman", "pull"]
-                         for event in self._events()))
+    self.assertEqual(2, result)
+    self.assertIn("deploy requires a schema-v6 run-intent", errors.getvalue())
+    self.assertEqual("", output.getvalue())
+    self.assertFalse(self.events.exists())
+    self.assertEqual({"containers": {}, "networks": {}, "run_id": RUN,
+                      "secrets": {}, "volumes": {}}, self._state())
+
+  def test_v6_caddy_artifacts_stage_by_exact_hash_and_read_back_private_bytes(self):
+    from hashlib import sha256
+    caddyfile = b"https://example.ts.net:443 {\n  respond 404\n}\n"
+    assetlinks = b'{"relation":["delegate_permission/common.handle_all_urls"]}'
+    caddy_hash = sha256(caddyfile).hexdigest()
+    assetlinks_hash = sha256(assetlinks).hexdigest()
+    caddy_image = "sha256:" + "3" * 64
+    unbound = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP, timeout=5)
+    with self.assertRaises(remote.RemoteOperationRejected):
+      unbound.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+    with self.assertRaises(remote.RemoteOperationRejected):
+      remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+        provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+        caddy_image_id=caddy_image, caddyfile_sha256=caddy_hash,
+        assetlinks_sha256=assetlinks_hash, timeout=5)
+    intent_hash = "5" * 64
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256=intent_hash,
+      caddy_image_id=caddy_image, caddyfile_sha256=caddy_hash,
+      assetlinks_sha256=assetlinks_hash, caddy_tls=TLS, timeout=5)
+    home = self.root / "remote-home-v6"
+    home.mkdir(mode=0o700)
+    with patch.dict(os.environ, {**self.env, "HOME": str(home)}, clear=True):
+      self.assertTrue(adapter.image_present(caddy_image))
+      before_unbound = len([event for event in self._events()
+                            if event[:2] == ["tailscale", "ssh"]])
+      with self.assertRaises(remote.RemoteOperationRejected):
+        adapter.image_present("sha256:" + "4" * 64)
+      self.assertEqual(before_unbound, len([event for event in self._events()
+                                           if event[:2] == ["tailscale", "ssh"]]))
+      caddy_path = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+      links_path = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
+      self.assertEqual({"bytes": caddyfile, "mode": 0o600, "directory_mode": 0o700},
+                       adapter.read_staged_config(caddy_path["path"]))
+      self.assertEqual({"bytes": assetlinks, "mode": 0o600, "directory_mode": 0o700},
+                       adapter.read_staged_config(links_path["path"]))
+      with self.assertRaises(remote.RemoteOperationRejected):
+        adapter.stage_config("caddyfile", assetlinks, 0o600, 0o700)
+    self.assertEqual(caddyfile, (home / ".local/state/keycloakctl/runs" / RUN / "Caddyfile").read_bytes())
+    self.assertEqual(assetlinks, (home / ".local/state/keycloakctl/runs" / RUN / "assetlinks.json").read_bytes())
+    events = [event for event in self._events() if event[:2] == ["tailscale", "ssh"]]
+    self.assertEqual(5, len(events))
+    self.assertTrue(all(caddyfile.decode() not in json.dumps(event) for event in events))
+    self.assertTrue(all(assetlinks.decode() not in json.dumps(event) for event in events))
+    self.assertTrue(any(caddy_image in json.dumps(event) for event in events))
+
+  def test_image_present_requires_exact_inspected_immutable_id(self):
+    caddy_image = "sha256:" + "3" * 64
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64, caddy_tls=TLS, timeout=5)
+    with patch.dict(os.environ, self.env, clear=True):
+      self.assertTrue(adapter.image_present(caddy_image))
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    self.assertTrue(any(command[:2] == ["image", "inspect"] for command in commands))
+
+    before = len(self._events())
+    with patch.dict(os.environ, {**self.env, "FAKE_IMAGE_ID_MISMATCH": "1"}, clear=True):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        adapter.image_present(caddy_image)
+    after = self._events()[before:]
+    self.assertTrue(any(event[:3] == ["podman", "image", "inspect"] for event in after))
 
   def test_actual_remote_helper_stages_and_reads_private_config_through_stdin(self):
     data = b'{"realm":"issue74-' + RUN.encode("ascii") + b'","enabled":true}'

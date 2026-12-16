@@ -21,7 +21,17 @@ LABEL = "io.decent.lifecycle.run-id"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_OUTPUT_LIMIT = 65536
 MAX_REMOTE_CONFIG_BYTES = 16384
-CONFIG_KINDS = {"realm-marker-config", "client-marker-config"}
+CONFIG_NAMES = {
+  "realm-marker-config": "realm-marker-config.json",
+  "client-marker-config": "client-marker-config.json",
+  "caddyfile": "Caddyfile",
+  "assetlinks": "assetlinks.json",
+}
+CONFIG_KINDS = set(CONFIG_NAMES)
+CADDY_TLS_DESTINATIONS = {
+  "certificate_ref": "/run/keycloakctl/tls/certificate.pem",
+  "private_key_ref": "/run/keycloakctl/tls/private-key.pem",
+}
 
 
 class RemoteOperationRejected(RuntimeError):
@@ -122,6 +132,33 @@ def validate_volume(name):
       or (v.get("Labels") or {}).get(label)!=runid): raise RuntimeError()
   return v
 
+def verify_tls_source(reference, directory_mode, file_mode=None):
+  if (type(reference) is not str or not reference or reference.startswith("/")
+      or any(part in ("", ".", "..") for part in reference.split("/"))
+      or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/" for ch in reference)):
+    raise RuntimeError()
+  home=os.environ.get("HOME")
+  if type(home) is not str or not os.path.isabs(home): raise RuntimeError()
+  fd=os.open(home,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+  try:
+    if os.fstat(fd).st_uid!=os.geteuid(): raise RuntimeError()
+    parts=reference.split("/")
+    for part in parts[:-1]:
+      child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+      if os.fstat(child).st_uid!=os.geteuid():
+        os.close(child); raise RuntimeError()
+      os.close(fd); fd=child
+    directory=os.fstat(fd)
+    if stat.S_IMODE(directory.st_mode)!=int(directory_mode,8): raise RuntimeError()
+    file_fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+    try:
+      info=os.fstat(file_fd)
+      if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+          or (file_mode is not None and stat.S_IMODE(info.st_mode)!=int(file_mode,8))):
+        raise RuntimeError()
+    finally: os.close(file_fd)
+  finally: os.close(fd)
+
 def validate_container(cid,role):
   values=json.loads(run(["podman","inspect",cid])); v=values[0]; cfg=v.get("Config") or {}; hc=v.get("HostConfig") or {}
   labels=cfg.get("Labels") or {}; ports=hc.get("PortBindings") or {}
@@ -133,8 +170,29 @@ def validate_container(cid,role):
         or mounts[0].get("Destination")!="/opt/keycloak/data"
         or mounts[0].get("RW") is not True): raise RuntimeError()
     validate_volume(expected_volume)
+  elif role=="caddy":
+    tls=p.get("caddy_tls") or {}
+    expected_mounts=[
+      ("Caddyfile", "/etc/caddy/Caddyfile"),
+      ("assetlinks.json", "/run/keycloakctl/assetlinks/assetlinks.json"),
+      (tls.get("certificate_ref"), "/run/keycloakctl/tls/certificate.pem"),
+      (tls.get("private_key_ref"), "/run/keycloakctl/tls/private-key.pem")]
+    if len(mounts)!=4: raise RuntimeError()
+    for mount,(source_ref,destination) in zip(mounts,expected_mounts):
+      if (type(source_ref) is not str or mount.get("Type")!="bind"
+          or mount.get("Destination")!=destination
+          or mount.get("RW") is not False):
+        raise RuntimeError()
+      if destination in ("/etc/caddy/Caddyfile", "/run/keycloakctl/assetlinks/assetlinks.json"):
+        source_name="Caddyfile" if destination=="/etc/caddy/Caddyfile" else "assetlinks.json"
+        expected_source=os.path.join(os.environ["HOME"],".local","state",
+          "keycloakctl","runs",runid,source_name)
+        kind="caddyfile" if source_name=="Caddyfile" else "assetlinks"
+        if mount.get("Source")!=expected_source or read_config(kind).get("sha256")!=p["config_hashes"].get(kind):
+          raise RuntimeError()
+      elif mount.get("Source")!=os.path.join(os.environ["HOME"],*source_ref.split("/")):
+        raise RuntimeError()
   elif mounts: raise RuntimeError()
-  host,inner=(18080,8080) if role=="keycloak" else (18081,8081)
   if (v.get("Id")!=cid or labels.get(label)!=runid
       or labels.get("io.decent.lifecycle.role")!=role
       or labels.get("io.decent.lifecycle.name")!="issue74-"+role+"-"+runid
@@ -142,7 +200,12 @@ def validate_container(cid,role):
   found=[]
   for cp, binds in ports.items():
     for b in binds or []: found.append((int(cp.split("/")[0]),int(b.get("HostPort")),b.get("HostIp")))
-  if found != [(inner,host,t["ip_address"])]: raise RuntimeError()
+  if role=="caddy":
+    expected_bindings=[(443,443,t["ip_address"]),(8443,8443,t["ip_address"])]
+  else:
+    host,inner=(18080,8080) if role=="keycloak" else (18081,8081)
+    expected_bindings=[] if p.get("private_backends") is True else [(inner,host,t["ip_address"])]
+  if found != expected_bindings: raise RuntimeError()
   networks=(v.get("NetworkSettings") or {}).get("Networks") or {}
   if len(networks)!=1: raise RuntimeError()
   network=next(iter(networks.values()))
@@ -163,8 +226,30 @@ def inspect(kind,rid):
   bindings=hc.get("PortBindings") or {}; hp=cp=ha=None
   for key, binds in bindings.items():
     if binds: cp=int(key.split("/")[0]); hp=int(binds[0].get("HostPort")); ha=binds[0].get("HostIp")
-  labels=cfg.get("Labels") or {}; state=(v.get("State") or {}).get("Running")
+  labels=cfg.get("Labels") or {}; role=labels.get("io.decent.lifecycle.role")
+  state=(v.get("State") or {}).get("Running")
   if type(state) is not bool: raise RuntimeError()
+  if role=="caddy":
+    published_ports=[]
+    for key,binds in bindings.items():
+      for bind in binds or []:
+        published_ports.append({"host_port":int(bind.get("HostPort")),
+          "container_port":int(key.split("/")[0])})
+    return {"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),
+      "labels":{label:labels.get(label)},"image_id":v.get("Image"),
+      "network_id":netid,"aliases":aliases,"private_network":bool(netid),
+      "host_address":t["ip_address"],"published_ports":published_ports,
+      "mounts":[{"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
+        "destination":"/etc/caddy/Caddyfile","read_only":True},
+        {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
+        "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
+        {"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
+        "destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
+        {"source":"$HOME/"+p["caddy_tls"]["private_key_ref"],
+        "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}],
+      "role":"caddy","running":state}
+  if p.get("private_backends") is True:
+    cp=8080 if labels.get("io.decent.lifecycle.role")=="keycloak" else 8081
   return {"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),"labels":{label:labels.get(label)},
     "image_id":v.get("Image"),"network_id":netid,"aliases":aliases,"private_network":bool(netid),
     "host_address":ha,"host_port":hp,"container_port":cp,"admin_host_port":None,
@@ -226,8 +311,11 @@ def existing_private_directory():
     raise
 
 def config_name(kind):
-  if kind not in ("realm-marker-config","client-marker-config"): raise RuntimeError()
-  return kind+".json"
+  names={"realm-marker-config":"realm-marker-config.json",
+    "client-marker-config":"client-marker-config.json",
+    "caddyfile":"Caddyfile","assetlinks":"assetlinks.json"}
+  if kind not in names: raise RuntimeError()
+  return names[kind]
 
 def read_config(kind):
   name=config_name(kind); directory=private_run_dir(False)
@@ -333,7 +421,16 @@ elif op=="remove_private_directory":
       os.close(parent)
 elif op=="engine_identity": emit({"identity":"podman-rootless"})
 elif op=="image_present":
-  r=subprocess.run(["podman","image","exists",a["image_id"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False); emit({"present":r.returncode==0})
+  image_id=a["image_id"]
+  exists=subprocess.run(["podman","image","exists",image_id],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
+  if exists.returncode==1: emit({"present":False})
+  elif exists.returncode!=0: raise RuntimeError()
+  else:
+    inspected=json.loads(run(["podman","image","inspect",image_id]))
+    if (type(inspected) is not list or len(inspected)!=1
+        or (inspected[0].get("Id") or inspected[0].get("ID"))!=image_id):
+      raise RuntimeError()
+    emit({"present":True})
 elif op=="create_volume":
   s=a["spec"]
   if s!={"name":"issue74-keycloak-data-"+runid,"labels":{label:runid},"private":True}: raise RuntimeError()
@@ -367,11 +464,49 @@ elif op=="create_container":
   expected_volume="issue74-keycloak-data-"+runid if role=="keycloak" else None
   if s.get("data_volume")!=expected_volume: raise RuntimeError()
   if expected_volume is not None: validate_volume(expected_volume)
-  hostarg=("["+s["host_address"]+"]" if ":" in s["host_address"] else s["host_address"])
   cmd=["podman","create","--pull=never","--name",name,"--network",s["network_id"],
     "--network-alias",s["aliases"][0],"--label",label+"="+runid,
-    "--label","io.decent.lifecycle.role="+role,"--label","io.decent.lifecycle.name="+name,
-    "-p",hostarg+":"+str(s["host_port"])+":"+str(s["container_port"]),s["image_id"]]
+    "--label","io.decent.lifecycle.role="+role,"--label","io.decent.lifecycle.name="+name]
+  if role=="caddy":
+    tls=p.get("caddy_tls") or {}
+    if (p.get("private_backends") is not True or s.get("host_address")!=t["ip_address"]
+        or s.get("published_ports")!=[{"host_port":443,"container_port":443},
+          {"host_port":8443,"container_port":8443}] or s.get("mounts")!=[
+          {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
+           "destination":"/etc/caddy/Caddyfile","read_only":True},
+          {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
+           "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
+          {"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
+           "destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
+          {"source":"$HOME/"+p["caddy_tls"]["private_key_ref"],
+           "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]): raise RuntimeError()
+    for kind,filename in (("caddyfile","Caddyfile"),("assetlinks","assetlinks.json")):
+      if read_config(kind).get("sha256")!=p["config_hashes"].get(kind): raise RuntimeError()
+    if (set(tls)!={"source","certificate_ref","private_key_ref","directory_mode",
+        "private_key_mode","mount_mode"} or tls.get("source")!="tailscale-issued-https"
+        or tls.get("mount_mode")!="read-only" or tls.get("directory_mode")!="0700"
+        or tls.get("private_key_mode")!="0600"
+        or tls.get("certificate_ref")==tls.get("private_key_ref")):
+      raise RuntimeError()
+    verify_tls_source(tls["certificate_ref"],tls["directory_mode"])
+    verify_tls_source(tls["private_key_ref"],tls["directory_mode"],tls["private_key_mode"])
+    for port in (443,8443): cmd.extend(["-p",s["host_address"]+":"+str(port)+":"+str(port)])
+    for mount in s["mounts"]:
+      if mount["destination"]=="/etc/caddy/Caddyfile":
+        source=os.path.join(os.environ["HOME"],".local","state","keycloakctl","runs",runid,"Caddyfile")
+      elif mount["destination"]=="/run/keycloakctl/assetlinks/assetlinks.json":
+        source=os.path.join(os.environ["HOME"],".local","state","keycloakctl","runs",runid,"assetlinks.json")
+      else:
+        suffix="certificate_ref" if mount["destination"]=="/run/keycloakctl/tls/certificate.pem" else "private_key_ref"
+        source=os.path.join(os.environ["HOME"],*p["caddy_tls"][suffix].split("/"))
+      cmd.extend(["--volume",source+":"+mount["destination"]+":ro"])
+  elif s.get("host_port") is not None:
+    if type(s.get("host_address")) is not str or not s["host_address"]: raise RuntimeError()
+    hostarg=("["+s["host_address"]+"]" if ":" in s["host_address"] else s["host_address"])
+    cmd.extend(["-p",hostarg+":"+str(s["host_port"])+":"+str(s["container_port"])])
+  elif p.get("private_backends") is not True or s.get("host_address") is not None:
+    raise RuntimeError()
+  cmd.append(s["image_id"])
   if expected_volume is not None:
     cmd[-1:-1]=["--volume",expected_volume+":/opt/keycloak/data:Z,U"]
   verify_target(); out=run(cmd).decode().strip()
@@ -472,7 +607,8 @@ elif op=="read_resource_by_locator":
   expected={"network":"issue74-"+runid,
     "keycloak-data-volume":"issue74-keycloak-data-"+runid,
     "keycloak-container":"issue74-keycloak-"+runid,
-    "rp-container":"issue74-rp-"+runid}
+    "rp-container":"issue74-rp-"+runid,
+    "caddy-container":"issue74-caddy-"+runid}
   if kind not in expected or locator!=expected[kind]: raise RuntimeError()
   if kind=="network": check=["podman","network","exists",locator]
   elif kind=="keycloak-data-volume": check=["podman","volume","exists",locator]
@@ -491,17 +627,20 @@ elif op=="read_resource_by_locator":
       "owner_run_id":(v.get("Labels") or {}).get(label),"private":True})
   else:
     v=json.loads(run(["podman","inspect",locator]))[0]
-    role="keycloak" if kind=="keycloak-container" else "rp"
+    role={"keycloak-container":"keycloak","rp-container":"rp",
+      "caddy-container":"caddy"}[kind]
     validate_container(v.get("Id"),role); emit(inspect("container",v.get("Id")))
 elif op=="read_exact_resource":
   kind=a["kind"]; rid=a["id"]
   if kind=="network": check=["podman","network","exists",rid]
   elif kind=="keycloak-data-volume": check=["podman","volume","exists",rid]
-  elif kind in ("keycloak-container","rp-container"): check=["podman","container","exists",rid]
+  elif kind in ("keycloak-container","rp-container","caddy-container"): check=["podman","container","exists",rid]
   else: raise RuntimeError()
   exists=subprocess.run(check,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False).returncode
   if exists==1: emit(None)
-  elif exists==0: emit(inspect("network" if kind=="network" else "volume" if kind=="keycloak-data-volume" else kind,rid))
+  elif exists==0:
+    inspect_kind="network" if kind=="network" else "volume" if kind=="keycloak-data-volume" else "container"
+    emit(inspect(inspect_kind,rid))
   else: raise RuntimeError()
 elif op=="remove_exact_resource":
   kind=a["kind"]; rid=a["id"]
@@ -511,9 +650,12 @@ elif op=="remove_exact_resource":
     validate_volume(rid); verify_target(); run(["podman","volume","rm",rid])
     exists=subprocess.run(["podman","volume","exists",rid],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
     if exists.returncode!=1: raise RuntimeError()
-  elif kind in ("keycloak-container","rp-container"):
-    role="keycloak" if kind=="keycloak-container" else "rp"
-    validate_container(rid,role); verify_target(); run(["podman","rm","--force",rid])
+  elif kind in ("keycloak-container","rp-container","caddy-container"):
+    role={"keycloak-container":"keycloak","rp-container":"rp",
+      "caddy-container":"caddy"}[kind]
+    validate_container(rid,role); verify_target(); run(["podman","rm","--force",rid]); verify_target()
+    exists=subprocess.run(["podman","container","exists",rid],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
+    if exists.returncode!=1: raise RuntimeError()
   else: raise RuntimeError()
   emit({"removed":True})
 else: raise RuntimeError()
@@ -594,7 +736,9 @@ class TailscalePodmanAdapter:
   def __init__(self, *, target, run_id, provider_image_id, rp_fixture_image_id,
                  timeout=DEFAULT_TIMEOUT, output_limit=DEFAULT_OUTPUT_LIMIT,
                  tailscale_binary="tailscale", bound_intent_sha256=None,
-                 baseline_raw=None):
+                 baseline_raw=None, caddy_image_id=None,
+                 caddyfile_sha256=None, assetlinks_sha256=None,
+                 caddy_tls=None, caddyfile_bytes=None, assetlinks_bytes=None):
     try:
       self.target = _identity(target)
       if type(run_id) is not str or RUN_RE.fullmatch(run_id) is None:
@@ -610,8 +754,47 @@ class TailscalePodmanAdapter:
           and (type(bound_intent_sha256) is not str
                or re.fullmatch(r"[0-9a-f]{64}", bound_intent_sha256) is None)):
         raise ValueError
+      caddy_bindings = (caddy_image_id, caddyfile_sha256, assetlinks_sha256)
+      if (any(value is None for value in caddy_bindings) and not all(
+          value is None for value in caddy_bindings)):
+        raise ValueError
+      if caddy_image_id is not None and bound_intent_sha256 is None:
+        raise ValueError
+      if caddy_image_id is not None and (
+          type(caddy_image_id) is not str or IMAGE_RE.fullmatch(caddy_image_id) is None):
+        raise ValueError
+      for digest in (caddyfile_sha256, assetlinks_sha256):
+        if digest is not None and (type(digest) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+          raise ValueError
+      if caddy_image_id is None:
+        if caddy_tls is not None:
+          raise ValueError
+      elif (type(caddy_tls) is not dict
+            or set(caddy_tls) != {"source", "certificate_ref", "private_key_ref",
+                                  "directory_mode", "private_key_mode", "mount_mode"}
+            or caddy_tls.get("source") != "tailscale-issued-https"
+            or caddy_tls.get("directory_mode") != "0700"
+            or caddy_tls.get("private_key_mode") != "0600"
+            or caddy_tls.get("mount_mode") != "read-only"
+            or any(type(caddy_tls.get(field)) is not str
+                   or re.fullmatch(r"(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+",
+                                   caddy_tls[field]) is None
+                   or any(part in ("", ".", "..")
+                          for part in caddy_tls[field].split("/"))
+                   for field in ("certificate_ref", "private_key_ref"))
+            or caddy_tls["certificate_ref"] == caddy_tls["private_key_ref"]):
+        raise ValueError
       self.run_id = run_id
       self.bound_intent_sha256 = bound_intent_sha256
+      self._config_hashes = {"caddyfile": caddyfile_sha256,
+                             "assetlinks": assetlinks_sha256}
+      self._caddy_artifacts = {
+          "caddyfile": caddyfile_bytes,
+          "assetlinks": assetlinks_bytes,
+      }
+      self.caddy_image_id = caddy_image_id
+      self._caddy_tls = dict(caddy_tls) if caddy_tls is not None else None
       if baseline_raw is not None:
         if type(baseline_raw) is not bytes or len(baseline_raw) > 65536:
           raise ValueError
@@ -632,6 +815,8 @@ class TailscalePodmanAdapter:
       self._baseline_raw = baseline_raw
       self._owner_configs = None
       self.images = {"keycloak": provider_image_id, "rp": rp_fixture_image_id}
+      if caddy_image_id is not None:
+        self.images["caddy"] = caddy_image_id
       self.timeout = float(timeout)
       self.output_limit = output_limit
       if type(tailscale_binary) is not str or tailscale_binary != "tailscale":
@@ -796,7 +981,10 @@ class TailscalePodmanAdapter:
           type(stdin_payload) is not bytes or len(stdin_payload) > MAX_REMOTE_CONFIG_BYTES):
         raise ValueError
       payload = json.dumps({"op": operation, "run_id": self.run_id,
-        "target": self.target, "images": self.images, "args": args}, sort_keys=True,
+        "target": self.target, "images": self.images,
+        "private_backends": self.caddy_image_id is not None,
+        "config_hashes": self._config_hashes, "caddy_tls": self._caddy_tls,
+        "args": args}, sort_keys=True,
         separators=(",", ":"), ensure_ascii=True)
       remote_command = "python3 -c " + shlex.quote(_REMOTE_HELPER) + " " + shlex.quote(payload)
       argv = [self.tailscale_binary, "ssh",
@@ -840,7 +1028,11 @@ class TailscalePodmanAdapter:
           or directory_mode != 0o700):
         self._reject()
       digest = hashlib.sha256(data).hexdigest()
-      name = kind + ".json"
+      expected_digest = self._config_hashes.get(kind)
+      if kind in self._config_hashes and (
+          expected_digest is None or digest != expected_digest):
+        self._reject()
+      name = CONFIG_NAMES[kind]
       expected = {"path": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/{name}",
           "sha256": digest, "file_mode": 0o600, "directory_mode": 0o700}
       result = self._request("stage_config", {"kind": kind, "sha256": digest},
@@ -859,9 +1051,12 @@ class TailscalePodmanAdapter:
       if type(path) is not str or not path.startswith(prefix):
         self._reject()
       name = path[len(prefix):]
-      if name not in {kind + ".json" for kind in CONFIG_KINDS}:
+      if name not in CONFIG_NAMES.values():
         self._reject()
-      kind = name.removesuffix(".json")
+      kind = next(kind for kind, config_path in CONFIG_NAMES.items()
+                  if config_path == name)
+      if kind in self._config_hashes and self._config_hashes[kind] is None:
+        self._reject()
       result = self._request("read_staged_config", {"kind": kind})
       if result is None:
         return None
@@ -875,6 +1070,9 @@ class TailscalePodmanAdapter:
       data = base64.b64decode(result["bytes_b64"], validate=True)
       if (len(data) > MAX_REMOTE_CONFIG_BYTES
           or hashlib.sha256(data).hexdigest() != result["sha256"]):
+        self._reject()
+      expected_digest = self._config_hashes.get(kind)
+      if expected_digest is not None and result["sha256"] != expected_digest:
         self._reject()
       return {"bytes": data, "mode": 0o600, "directory_mode": 0o700}
     except RemoteOperationRejected:
@@ -918,9 +1116,13 @@ class TailscalePodmanAdapter:
     if type(path) is not str or not path.startswith(prefix):
       self._reject()
     name = path[len(prefix):]
-    if name not in {kind + ".json" for kind in CONFIG_KINDS}:
+    if name not in CONFIG_NAMES.values():
       self._reject()
-    return name.removesuffix(".json")
+    kind = next(kind for kind, config_path in CONFIG_NAMES.items()
+                if config_path == name)
+    if kind in self._config_hashes and self._config_hashes[kind] is None:
+      self._reject()
+    return kind
 
   def remove_derived_config(self, path, expected_sha256):
     try:
@@ -966,8 +1168,28 @@ class TailscalePodmanAdapter:
       self._reject()
     return None
 
+  def caddy_artifact_bytes(self, name, root, run_id):
+    """Return exact caller-supplied Caddy bytes only when intent-bound by digest."""
+    try:
+      if (run_id != self.run_id or name not in ("caddyfile", "assetlinks")
+          or self.caddy_image_id is None):
+        self._reject()
+      data = self._caddy_artifacts.get(name)
+      expected = self._config_hashes.get(name)
+      if (type(data) is not bytes or len(data) > MAX_REMOTE_CONFIG_BYTES
+          or type(expected) is not str
+          or re.fullmatch(r"[0-9a-f]{64}", expected) is None
+          or hashlib.sha256(data).hexdigest() != expected):
+        self._reject()
+      return data
+    except RemoteOperationRejected:
+      raise
+    except Exception:
+      self._reject()
+
   def image_present(self, image_id):
-    if type(image_id) is not str or IMAGE_RE.fullmatch(image_id) is None:
+    if (type(image_id) is not str or IMAGE_RE.fullmatch(image_id) is None
+        or image_id not in self.images.values()):
       self._reject()
     result = self._request("image_present", {"image_id": image_id})
     if type(result) is not dict or type(result.get("present")) is not bool:
@@ -1191,7 +1413,7 @@ class TailscalePodmanAdapter:
     return result
 
   def read_exact_resource(self, kind, resource_id):
-    if kind not in ("network", "keycloak-data-volume", "keycloak-container", "rp-container"):
+    if kind not in ("network", "keycloak-data-volume", "keycloak-container", "rp-container", "caddy-container"):
       self._reject()
     if type(resource_id) is not str or not resource_id:
       self._reject()
@@ -1217,7 +1439,7 @@ class TailscalePodmanAdapter:
     return result
 
   def remove_exact_resource(self, kind, resource_id):
-    if kind in ("network", "keycloak-data-volume", "keycloak-container", "rp-container"):
+    if kind in ("network", "keycloak-data-volume", "keycloak-container", "rp-container", "caddy-container"):
       if type(resource_id) is not str or not resource_id:
         self._reject()
     else:
@@ -1225,20 +1447,44 @@ class TailscalePodmanAdapter:
     result = self._request("remove_exact_resource", {"kind": kind, "id": resource_id})
     if result != {"removed": True}:
       self._reject()
+    if kind == "caddy-container" and self.read_exact_resource(kind, resource_id) is not None:
+      self._reject()
     return None
 
   def _validate_container_spec(self, spec):
-    if type(spec) is not dict or spec.get("role") not in ("keycloak", "rp"):
+    if type(spec) is not dict or spec.get("role") not in ("keycloak", "rp", "caddy"):
       self._reject()
     role = spec["role"]
+    if role == "caddy":
+      expected = {"role": "caddy", "name": f"issue74-caddy-{self.run_id}",
+        "labels": {LABEL: self.run_id}, "image_id": self.caddy_image_id,
+        "aliases": ["caddy"], "private_network": True,
+        "host_address": self.target["ip_address"],
+        "published_ports": [{"host_port": 443, "container_port": 443},
+          {"host_port": 8443, "container_port": 8443}], "mounts": [
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
+           "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/assetlinks.json",
+           "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}]}
+      if (self.caddy_image_id is None or any(spec.get(key) != value
+          for key, value in expected.items()) or type(spec.get("network_id")) is not str
+          or not spec["network_id"] or (self.network_id is not None
+          and spec["network_id"] != self.network_id)):
+        self._reject()
+      return
     if role == "keycloak" and self.data_volume_id is None:
       self._reject()
     port, inner = (18080, 8080) if role == "keycloak" else (18081, 8081)
     expected = {"role": role, "name": f"issue74-{role}-{self.run_id}",
       "labels": {LABEL: self.run_id}, "image_id": self.images[role],
       "aliases": [role], "private_network": True,
-      "host_address": self.target["ip_address"],
-      "host_port": port, "container_port": inner, "admin_host_port": None,
+      "host_address": None if self.caddy_image_id is not None else self.target["ip_address"],
+      "host_port": None if self.caddy_image_id is not None else port,
+      "container_port": inner, "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}
     if type(spec.get("network_id")) is not str or not spec["network_id"]:
       self._reject()
@@ -1248,14 +1494,36 @@ class TailscalePodmanAdapter:
       self._reject()
 
   def _validate_observed_container(self, observed):
-    if type(observed) is not dict or observed.get("role") not in ("keycloak", "rp"):
+    if type(observed) is not dict or observed.get("role") not in ("keycloak", "rp", "caddy"):
       self._reject()
     role = observed["role"]
+    if role == "caddy":
+      expected = {"name": f"issue74-caddy-{self.run_id}",
+        "labels": {LABEL: self.run_id}, "image_id": self.caddy_image_id,
+        "aliases": ["caddy"], "private_network": True,
+        "host_address": self.target["ip_address"],
+        "published_ports": [{"host_port": 443, "container_port": 443},
+          {"host_port": 8443, "container_port": 8443}], "mounts": [
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
+           "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/assetlinks.json",
+           "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}]}
+      network_id = observed.get("network_id")
+      if (self.caddy_image_id is None or type(observed.get("running")) is not bool
+          or type(network_id) is not str or not network_id
+          or (self.network_id is not None and network_id != self.network_id)
+          or any(observed.get(key) != value for key, value in expected.items())):
+        self._reject()
+      return
     spec = {"role": role, "name": f"issue74-{role}-{self.run_id}",
       "labels": {LABEL: self.run_id}, "image_id": self.images[role],
       "aliases": [role], "private_network": True,
-      "host_address": self.target["ip_address"],
-      "host_port": 18080 if role == "keycloak" else 18081,
+      "host_address": None if self.caddy_image_id is not None else self.target["ip_address"],
+      "host_port": None if self.caddy_image_id is not None else (18080 if role == "keycloak" else 18081),
       "container_port": 8080 if role == "keycloak" else 8081,
       "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}

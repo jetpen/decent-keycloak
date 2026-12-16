@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:decent-keycloak:issue-74:adopted-design-artifacts:v2",
+  "$id": "urn:decent-keycloak:issue-74:adopted-design-artifacts:v3",
   "title": "Issue 74 offline environment-baseline and #66 case projection",
   "description": "Owner-selected canonical field-level schema for offline #73 baseline/projection validation by #74. It defines input structure only; it does not establish approval of actual artifacts, access restriction, readiness, run intent, authorization, or execution.",
   "oneOf": [
@@ -175,6 +175,51 @@
         }
       }
     },
+    "caddyPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "image_reference",
+        "image_digest",
+        "template_ref",
+        "template_sha256",
+        "network_scope",
+        "host_binding",
+        "published_ports",
+        "backend_host_ports",
+        "tls"
+      ],
+      "properties": {
+        "image_reference": {"$ref": "#/$defs/nonEmpty"},
+        "image_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "template_ref": {"$ref": "#/$defs/reference"},
+        "template_sha256": {"$ref": "#/$defs/sha256"},
+        "network_scope": {"const": "run-scoped-private-podman-network"},
+        "host_binding": {"const": "target-tailscale-ip"},
+        "published_ports": {
+          "type": "array",
+          "prefixItems": [{"const": 443}, {"const": 8443}],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "backend_host_ports": {"const": false},
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "certificate_ref", "private_key_ref", "directory_mode", "private_key_mode", "mount_mode"],
+          "properties": {
+            "source": {"const": "tailscale-issued-https"},
+            "certificate_ref": {"$ref": "#/$defs/reference"},
+            "private_key_ref": {"$ref": "#/$defs/reference"},
+            "directory_mode": {"const": "0700"},
+            "private_key_mode": {"const": "0600"},
+            "mount_mode": {"const": "read-only"}
+          }
+        }
+      }
+    },
     "environmentBaseline": {
       "type": "object",
       "additionalProperties": false,
@@ -190,6 +235,7 @@
         "target",
         "access_policy",
         "route",
+        "caddy_policy",
         "software_constraints",
         "profiles",
         "secret_roles",
@@ -203,7 +249,7 @@
           "const": "environment-baseline"
         },
         "schema_version": {
-          "const": 2
+          "const": 3
         },
         "baseline_id": {
           "$ref": "#/$defs/nonEmpty"
@@ -314,6 +360,9 @@
             "configuration_sha256",
             "public_origin",
             "rp_public_origin",
+            "assetlinks_origin",
+            "assetlinks_path",
+            "service_path_allowlist",
             "forwarded_header_contract_sha256",
             "owner_attestation_ref"
           ],
@@ -338,6 +387,17 @@
               "format": "uri",
               "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])"
             },
+            "assetlinks_origin": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?![\\s\\S])"
+            },
+            "assetlinks_path": {
+              "const": "/.well-known/assetlinks.json"
+            },
+            "service_path_allowlist": {
+              "const": ["/realms/", "/rp/callback"]
+            },
             "forwarded_header_contract_sha256": {
               "$ref": "#/$defs/sha256"
             },
@@ -355,6 +415,9 @@
               "$ref": "#/$defs/reference"
             }
           }
+        },
+        "caddy_policy": {
+          "$ref": "#/$defs/caddyPolicy"
         },
         "software_constraints": {
           "type": "object",

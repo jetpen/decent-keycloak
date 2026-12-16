@@ -65,14 +65,15 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
       if identifier in identifiers:
         raise ValueError
       identifiers.add(identifier)
-    if record["schema_version"] == 2:
+    if record["schema_version"] in (2, 3):
       intent = json.loads(intent_raw.decode("utf-8"))
       if type(intent) is not dict:
         raise ValueError
       from scripts import keycloakctl_cli
       keycloakctl_cli.validate_run_intent_document(intent)
+      expected_intent_version = 5 if record["schema_version"] == 2 else 6
       if (type(intent.get("schema_version")) is not int
-          or intent["schema_version"] != 5
+          or intent["schema_version"] != expected_intent_version
           or intent.get("helper_jar_sha256") != record["helper_jar_sha256"]):
         raise ValueError
       sources = {entry["name"]: entry["sha256"] for entry in record["config_sources"]}
@@ -112,8 +113,15 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
           "keycloak-container": 1, "rp-container": 1,
           "realm": 1, "client": 1, "temporary-admin-account": 1,
           "verifier-principal": 1, "published-endpoint": 2, "podman-secret": 1})
+      if record["schema_version"] == 3:
+        expected_roles.update({"caddy-container": 1, "caddy-config": 2,
+                               "tls-material-mount": 2})
       target = intent.get("target")
-      if (type(target) is not dict or type(target.get("ip_address")) is not str
+      expected_endpoints = {"public-keycloak": 18080, "public-rp": 18081}
+      if record["schema_version"] == 3:
+        expected_endpoints = {"assetlinks-endpoint": 443, "service-endpoint": 8443}
+      common_invalid = (
+          type(target) is not dict or type(target.get("ip_address")) is not str
           or Counter(item["kind"] for item in resources) != expected_roles
           or len(networks) != 1
           or len(volumes) != 1
@@ -134,13 +142,56 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
           or not admin_accounts[0]["resource_id"]
           or type(verifiers[0].get("verifier_user_id")) is not str
           or not verifiers[0]["verifier_user_id"]
-          or {item["resource_id"]: item.get("port") for item in endpoints}
-             != {"public-keycloak": 18080, "public-rp": 18081}
+          or {item["resource_id"]: item.get("port") for item in endpoints} != expected_endpoints
           or any(item.get("address") != target["ip_address"] for item in endpoints)
           or len(podman_secrets) != 1
           or podman_secrets[0].get("secret_name") != "issue74-bootstrap-admin"
-          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin"):
+          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin")
+      if common_invalid:
         raise ValueError
+      if record["schema_version"] == 3:
+        topology = intent["run_topology"]
+        caddy_containers = [item for item in resources if item["kind"] == "caddy-container"]
+        caddy_configs = [item for item in resources if item["kind"] == "caddy-config"]
+        tls_mounts = [item for item in resources if item["kind"] == "tls-material-mount"]
+        base_path = f"$HOME/.local/state/keycloakctl/runs/{run_id}"
+        expected_mounts = {
+            "caddy-tls-cert": base_path + "/tls-cert.pem",
+            "caddy-tls-key": base_path + "/tls-key.pem",
+        }
+        expected_configs = {
+            "caddyfile": (base_path + "/Caddyfile", intent.get("caddyfile_sha256")),
+            "assetlinks": (base_path + "/assetlinks.json", intent.get("assetlinks_sha256")),
+        }
+        actual_configs = {item.get("resource_id"): item for item in caddy_configs}
+        expected_tls_sources = {
+            "caddy-tls-cert": intent["caddy_tls"]["certificate_ref"],
+            "caddy-tls-key": intent["caddy_tls"]["private_key_ref"],
+        }
+        if (record.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
+            or record.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+            or record.get("caddy_tls") != intent.get("caddy_tls")
+            or record.get("run_topology") != topology
+            or topology.get("caddy", {}).get("host_ip") != target["ip_address"]
+            or len(caddy_containers) != 1
+            or caddy_containers[0].get("resource_id") != caddy_containers[0].get("container_id")
+            or caddy_containers[0].get("network_id") != networks[0]["resource_id"]
+            or caddy_containers[0].get("image_id") != intent.get("caddy_image_id")
+            or any(item.get("container_id") != caddy_containers[0].get("container_id")
+                   for item in endpoints)
+            or set(actual_configs) != set(expected_configs)
+            or any(actual_configs[name].get("path") != path
+                   or actual_configs[name].get("sha256") != digest
+                   or actual_configs[name].get("file_mode") != 0o600
+                   or actual_configs[name].get("directory_mode") != 0o700
+                   for name, (path, digest) in expected_configs.items())
+            or {item.get("resource_id"): item.get("path") for item in tls_mounts} != expected_mounts
+            or {item.get("resource_id"): item.get("source_ref") for item in tls_mounts}
+               != expected_tls_sources
+            or any(item.get("read_only") is not True
+                   or item.get("file_mode") != 0o600
+                   or item.get("directory_mode") != 0o700 for item in tls_mounts)):
+          raise ValueError
     return True
   except Exception:
     raise RecordRejected("deployment resource record rejected") from None

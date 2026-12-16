@@ -1,0 +1,31 @@
+https://{{HOSTNAME}}:443 {
+  tls /run/keycloakctl/tls/certificate.pem /run/keycloakctl/tls/private-key.pem
+  @assetlinks path /.well-known/assetlinks.json
+  handle @assetlinks {
+    rewrite * /assetlinks.json
+    root * /run/keycloakctl/assetlinks
+    file_server
+  }
+  handle {
+    respond 404
+  }
+}
+
+https://{{HOSTNAME}}:8443 {
+  tls /run/keycloakctl/tls/certificate.pem /run/keycloakctl/tls/private-key.pem
+  @private path /admin* /realms/master /realms/master/* /health* /metrics*
+  handle @private {
+    respond 404
+  }
+  @keycloak path /realms/*
+  handle @keycloak {
+    reverse_proxy keycloak:8080
+  }
+  @rp path /rp/callback
+  handle @rp {
+    reverse_proxy rp:8081
+  }
+  handle {
+    respond 404
+  }
+}

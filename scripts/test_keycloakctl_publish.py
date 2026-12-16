@@ -55,9 +55,11 @@ class PublishDispatchTest(unittest.TestCase):
         "test_integration_test_missing_allow_live_refuses_before_intent_state_or_adapter_access",
     ) else "readiness")
     origin = "https://keycloak.example.net:8443"
-    self.config = {"version": 1, "profile": profile, "engine": "podman", "remote": {
+    self.config = {"version": 3, "profile": profile, "engine": "podman", "remote": {
         "public_origin": origin, "rp_public_origin": origin,
-        "target_host": "ben-x260", "target_dns_name": "keycloak.example.net", "target_user": "operator"}}
+        "assetlinks_origin": "https://keycloak.example.net", "assetlinks_sha256": "d" * 64,
+        "target_host": "ben-x260", "target_dns_name": "keycloak.example.net",
+        "target_user": "operator", "proxy_topology": "same-host"}}
     _, self.config_raw, self.baseline, self.projection = self.helper._full_artifact_fixture(
         self.root, config_raw=cli.canonical_json(self.config), profile=profile)
     if self._testMethodName != "test_v1_local_only_intent_cannot_authorize_publish":
@@ -177,7 +179,7 @@ class PublishDispatchTest(unittest.TestCase):
       result = cli.main(["deploy", "--run-id", self.run_id, "--config", str(self.config_path),
           "--allow-live"])
     self.assertEqual(2, result, self.stderr.getvalue())
-    self.assertIn("deploy requires a schema-v5 run-intent", self.stderr.getvalue())
+    self.assertIn("deploy requires a schema-v6 run-intent", self.stderr.getvalue())
     self.assertNotIn("audit-only", self.stderr.getvalue())
     self.assertEqual(before, self._state_files())
     self.assertFalse((self.root / "target/keycloakctl/runs" / self.run_id /
@@ -213,7 +215,7 @@ class PublishDispatchTest(unittest.TestCase):
       result = self._deploy("--allow-live", "--approval-ref", "audit-only",
           "--approval-sha256", "a" * 64)
     self.assertEqual(2, result)
-    self.assertIn("deploy requires a schema-v5 run-intent", self.stderr.getvalue())
+    self.assertIn("deploy requires a schema-v6 run-intent", self.stderr.getvalue())
     self.assertEqual(before, self._state_files())
     self.assertFalse((self.root / "target/keycloakctl/runs" / self.run_id /
                       (issue74_deploy_plan.FILENAME or "deploy-plan.json")).exists())
@@ -357,17 +359,14 @@ class PublishDispatchTest(unittest.TestCase):
     adapters = []
     with (patch.object(cli, "transfer_publish_image", side_effect=lambda *a, **k: adapters.append("transfer")),
           patch.object(cli, "perform_preflight", side_effect=lambda *a, **k: adapters.append("preflight")),
-          patch.object(cli, "TARGET_ADAPTER_FACTORY", return_value=None) as factory,
+          patch.object(cli, "TARGET_ADAPTER_FACTORY", side_effect=AssertionError("v5 reached adapter")) as factory,
           redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
       result = self._deploy("--allow-live")
-    self.assertEqual(3, result, self.stderr.getvalue())
-    factory.assert_called_once()
-    self.assertIn("target adapter is not implemented", self.stderr.getvalue())
+    self.assertEqual(2, result, self.stderr.getvalue())
+    factory.assert_not_called()
+    self.assertIn("requires a schema-v6 run-intent", self.stderr.getvalue())
     self.assertEqual([], adapters)
-    record = json.loads((run_dir / "deploy-plan.json").read_bytes())
-    self.assertEqual("local-intent-only", record["status"])
-    self.assertEqual(sha256(intent_raw).hexdigest(), record["intent_sha256"])
-    self.assertEqual("d" * 64, json.loads(intent_raw)["helper_jar_sha256"])
+    self.assertFalse((run_dir / "deploy-plan.json").exists())
 
   def test_configure_and_teardown_reject_v4_before_any_external_adapter(self):
     plan_path = self.root / "target/keycloakctl-local-run-plan.json"
@@ -400,7 +399,7 @@ class PublishDispatchTest(unittest.TestCase):
           args.extend(("--baseline", "baseline.json", "--projection", "projection.json"))
         result = cli.main(args)
       self.assertEqual(2, result, self.stderr.getvalue())
-      self.assertIn(f"{command} requires a schema-v5 run-intent", self.stderr.getvalue())
+      self.assertIn(f"{command} requires a schema-v6 run-intent", self.stderr.getvalue())
 
   def test_v1_local_only_intent_cannot_authorize_publish(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id
@@ -761,11 +760,11 @@ class PublishDispatchTest(unittest.TestCase):
 
   def _run_remote_manifest_helper(self, root, *, race_writer=None, use_xdg=True,
                                   observed_node_id="node-17", observed_dns="target.example.",
-                                  observed_ip="192.0.2.17", identity_returncode=0):
+                                  observed_ip="192.0.2.17", identity_returncode=0,
+                                  component="provider"):
     import types
     image_id = "sha256:" + "1" * 64
     run_id = "a" * 32
-    component = "provider"
     ref = f"decent-keycloak:publish-{run_id}-{component}"
     commands = []
     def fake_run(command, **_kwargs):
@@ -806,6 +805,15 @@ class PublishDispatchTest(unittest.TestCase):
         code = exited.code
     base = root / "xdg" if use_xdg else root / "home/.local/share"
     return code, json.loads(output.getvalue()), base / "decent-keycloak/publish-manifests" / f"{run_id}-{component}.json", commands
+
+  def test_remote_manifest_accepts_intent_bound_caddy_image(self):
+    with tempfile.TemporaryDirectory(prefix="publish-caddy-") as tmp:
+      code, result, path, _commands = self._run_remote_manifest_helper(
+          Path(tmp), component="caddy")
+      self.assertEqual(0, code)
+      self.assertEqual("caddy", json.loads(path.read_bytes())["component"])
+      self.assertEqual("caddy", result["manifest_record"]["component"])
+      self.assertEqual("a" * 32 + "-caddy.json", result["manifest"])
 
   def test_remote_manifest_binds_exact_validated_intent_and_target_scope(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-binding-") as tmp:
@@ -1014,6 +1022,43 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual(
         "previously transferred; recorded target manifest readbacks match this run; no transfer or fresh target check performed\n",
         resumed_output.getvalue())
+
+  def test_public_v6_publish_transfers_the_intent_pinned_caddy_image(self):
+    assert self.run_id is not None
+    state = cli.read_run(self.run_id)
+    intent, target, intent_sha256 = cli.publish_target_and_intent(state, self.config)
+    intent.update(schema_version=6, caddy_image_id="sha256:" + "3" * 64)
+    calls = []
+
+    def fake_transfer(actual_target, image_id, target_ref, **bindings):
+      calls.append((actual_target, image_id, target_ref, bindings))
+      component = next(name for name in ("provider", "rp-fixture", "caddy")
+                       if target_ref.endswith("-" + name))
+      record = {"component": component,
+          "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
+          "intent_sha256": intent_sha256, "run_id": self.run_id,
+          "scope": "local-only", "target": {field: intent["target"][field]
+              for field in ("tailscale_node_id", "dns_name", "ip_address", "os_account")},
+          "target_ref": target_ref, "version": 1}
+      return {"ok": True, "image_id": image_id,
+          "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
+
+    with (patch.object(cli, "publish_target_and_intent",
+                       return_value=(intent, target, intent_sha256)),
+          patch.object(cli, "validate_persisted_full_intent"),
+          patch.object(cli, "transfer_publish_image", side_effect=fake_transfer),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(0, result, self.stderr.getvalue())
+    self.assertEqual(["provider", "rp-fixture", "caddy"],
+        [next(name for name in ("provider", "rp-fixture", "caddy")
+              if call[2].endswith("-" + name)) for call in calls])
+    self.assertEqual(intent["caddy_image_id"], calls[-1][1])
+    self.assertEqual(f"decent-keycloak:publish-{self.run_id}-caddy", calls[-1][2])
+    attempt = json.loads((self.root / "target/keycloakctl/runs" / self.run_id /
+        "publish-attempt.json").read_bytes())
+    self.assertEqual("verified", attempt["images"]["caddy"]["status"])
+    self.assertEqual(intent["caddy_image_id"], attempt["images"]["caddy"]["readback"]["image_id"])
 
   def test_public_publish_rejects_manifest_for_wrong_target_node(self):
     assert self.run_id is not None

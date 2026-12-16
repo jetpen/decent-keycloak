@@ -1263,8 +1263,8 @@ class PublicQualificationReceiptTests(unittest.TestCase):
         self.assertIn("does not execute cases", evidence_help.stdout)
         self.assertIn("integration-test", help_result.stdout)
         from scripts import keycloakctl_local_gates
-        self.assertEqual(33, len(keycloakctl_local_gates.PYTHON_TESTS))
-        self.assertEqual(33, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
+        self.assertEqual(34, len(keycloakctl_local_gates.PYTHON_TESTS))
+        self.assertEqual(34, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
         self.assertIn("scripts.test_keycloakctl_evidence", keycloakctl_local_gates.PYTHON_TESTS)
         self.assertIn("scripts.test_keycloakctl_wallet80_artifact", keycloakctl_local_gates.PYTHON_TESTS)
         self.assertIn("scripts.test_keycloakctl_qualification_policy", keycloakctl_local_gates.PYTHON_TESTS)

@@ -20,7 +20,8 @@
       "const": "keycloakctl-local-deploy-plan"
     },
     "schema_version": {
-      "const": 1
+      "type": "integer",
+      "enum": [1, 2]
     },
     "run_id": {
       "type": "string",
@@ -38,21 +39,40 @@
     "resources": {
       "type": "array",
       "minItems": 2,
-      "maxItems": 2,
+      "maxItems": 3,
       "prefixItems": [
-        {
-          "$ref": "#/$defs/providerResource"
-        },
-        {
-          "$ref": "#/$defs/rpResource"
-        }
+        {"$ref": "#/$defs/providerResource"},
+        {"$ref": "#/$defs/rpResource"},
+        {"$ref": "#/$defs/caddyResource"}
       ],
       "items": false
     },
+    "run_topology": {"$ref": "#/$defs/runTopology"},
+    "caddyfile_sha256": {"$ref": "#/$defs/sha256"},
+    "assetlinks_sha256": {"$ref": "#/$defs/sha256"},
+    "caddy_tls": {"$ref": "#/$defs/caddyTls"},
     "status": {
       "const": "local-intent-only"
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"const": 1}}, "required": ["schema_version"]},
+      "then": {
+        "not": {"anyOf": [{"required": ["run_topology"]},
+          {"required": ["caddyfile_sha256"]}, {"required": ["assetlinks_sha256"]},
+          {"required": ["caddy_tls"]}]},
+        "properties": {"resources": {"maxItems": 2}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
+      "then": {
+        "required": ["run_topology", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls"],
+        "properties": {"resources": {"minItems": 3, "maxItems": 3}}
+      }
+    }
+  ],
   "$defs": {
     "sha256": {
       "type": "string",
@@ -61,6 +81,18 @@
     "imageId": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "caddyTls": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "certificate_ref", "private_key_ref", "directory_mode", "private_key_mode", "mount_mode"],
+      "properties": {
+        "source": {"const": "tailscale-issued-https"},
+        "certificate_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+        "private_key_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+        "directory_mode": {"const": "0700"},
+        "private_key_mode": {"const": "0600"},
+        "mount_mode": {"const": "read-only"}
+      }
     },
     "target": {
       "type": "object",
@@ -159,6 +191,39 @@
         },
         "state": {
           "const": "not_started"
+        }
+      }
+    },
+    "caddyResource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "resource_id", "owner_run_id", "image_id", "state"],
+      "properties": {
+        "role": {"const": "caddy"},
+        "resource_id": {"type": "string", "pattern": "^issue74-caddy-[0-9a-f]{32}$"},
+        "owner_run_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "image_id": {"$ref": "#/$defs/imageId"},
+        "state": {"const": "not_started"}
+      }
+    },
+    "runTopology": {
+      "type": "object", "additionalProperties": false,
+      "required": ["network_scope", "caddy", "backends"],
+      "properties": {
+        "network_scope": {"const": "run-scoped-private-podman-network"},
+        "caddy": {
+          "type": "object", "additionalProperties": false,
+          "required": ["host_ip", "host_binding", "published_ports"],
+          "properties": {
+            "host_ip": {"type": "string", "format": "ip-address"},
+            "host_binding": {"const": "target-tailscale-ip"},
+            "published_ports": {"const": [443, 8443]}
+          }
+        },
+        "backends": {
+          "type": "object", "additionalProperties": false,
+          "required": ["host_published_ports"],
+          "properties": {"host_published_ports": {"const": []}}
         }
       }
     }
