@@ -3183,6 +3183,11 @@ with patch.object(cli, 'ROOT', root), \
                       "remote-host transfer/deploy/Serve/tunnel/teardown execution"):
       self.assertIn(remaining, criterion_two)
 
+    self.assertIn("#73 criterion 2 accepted", migration_map)
+    self.assertIn("open Wallet/RP/device readiness prerequisites are explicitly documented as blocked", migration_map)
+    self.assertIn("owner-reviewed baseline v3 revision 3", migration_map)
+    self.assertIn("This does not establish runtime readiness, authorization, provisioning, or #66 qualification", migration_map)
+    self.assertNotIn("no owner-approved baseline supplied", migration_map)
     self.assertIn("`keycloakctl verify readiness` for the exact OIDC discovery and synthetic RP login assertion", criterion_two)
     self.assertIn("Readiness helper and dispatch are offline-tested; no live readiness was performed", criterion_two)
     self.assertIn("profiles/plans/run/promote compatibility", criterion_two)
@@ -3315,7 +3320,7 @@ with patch.object(cli, 'ROOT', root), \
     self.assertNotIn("The preceding candidate's canonical offline receipt `target/keycloakctl/acceptance/70e3893d22114f97a7884dc1a4b57860.json`", migration_map)
     self.assertIn("| 10. Ownership boundary and strict artifact validation | Strict baseline/projection validation is v3-only for new environment baselines", migration_map)
     self.assertIn("separate explicit offline consumer checks exact bytes, hashes, private-store/file ownership and modes, no-follow bounded reads", migration_map)
-    self.assertIn("This does not provide actual owner-held artifacts/readback or evidence for live transfer/configure/readiness/operational execution or remote verification", migration_map)
+    self.assertIn("This implementation does not itself provide owner review or live readiness", migration_map)
     self.assertNotIn("runtime/isolated-test lock remains blocked", migration_map)
     self.assertNotIn("isolated canonical test path do not have it", migration_map)
 
@@ -6712,10 +6717,14 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     storage_path = ROOT / "docs/acceptance/keycloakctl-operator-config-storage.md"
     issue73 = issue73_path.read_text(encoding="utf-8")
     issue74 = issue74_path.read_text(encoding="utf-8")
+    issue74_contract = " ".join(issue74.split())
     self.assertTrue(status_path.is_file(), "field-contract status note is missing")
     self.assertTrue(storage_path.is_file(), "durable operator config design is missing")
     storage = storage_path.read_text(encoding="utf-8")
     status = status_path.read_text(encoding="utf-8")
+    checkpoint_path = ROOT / "docs/acceptance/issue-73-criterion-2-checkpoint.md"
+    self.assertTrue(checkpoint_path.is_file(), "Criterion 2 checkpoint is missing")
+    checkpoint = checkpoint_path.read_text(encoding="utf-8")
 
     canonical = "config/keycloakctl/issue74-artifact.schema.json"
     for document in (issue73, issue74, status):
@@ -6734,7 +6743,7 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertNotIn("field-level schema review remains pending", issue73.lower())
     self.assertNotIn("field-level schema review remains pending", issue74.lower())
     self.assertIn("remains the canonical shared validator schema", status.lower())
-    self.assertIn("#73 is open; criteria 1 and 4 are evidenced", status.lower())
+    self.assertIn("#73 is open; criteria 1, 2, and 4 are evidenced, while criterion 3 remains gated", status.lower())
     self.assertNotIn("#73 is closed", status.lower())
     for unresolved in ("restricted baseline", "source-bound projection", "readback", "readiness", "authorization"):
       with self.subTest(unresolved=unresolved):
@@ -6745,12 +6754,22 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertIn("adopted the `ben-x260` split-origin design as a non-operational candidate", status.lower())
     self.assertIn("| 2 |", status)
     self.assertIn("exact ten-case source-bound projection is checked in", status.lower())
-    self.assertIn("owner-reviewed restricted baseline", status.lower())
-    self.assertIn("criterion 2 is partially evidenced", status.lower())
+    self.assertIn("criterion 2 is accepted", status.lower())
+    self.assertIn("owner-reviewed environment-baseline v3 revision 3", status.lower())
+    self.assertIn("exact ten-case source-bound projection is checked in", status.lower())
+    self.assertIn("the unavailable host-matched wallet #80 source-bound artifact/component receipt", status.lower())
+    self.assertIn("pre-reconciliation status snapshot", checkpoint.lower())
+    self.assertIn("criterion2-acceptance-reconciliation.v1.json", checkpoint.lower())
+    self.assertIn("supersedes only that criterion-status conclusion", status.lower())
+    self.assertIn("status: criterion 2 accepted", checkpoint.lower())
+    self.assertIn("open prerequisites gate live readiness under criterion 3", checkpoint.lower())
+    self.assertIn("zero fixture requests, zero taps", checkpoint.lower())
+    self.assertIn("rp live callback/readiness", checkpoint.lower())
+    self.assertIn("have not been performed", checkpoint.lower())
+    self.assertIn("lowercase exact-byte sha-256 filename", status.lower())
     self.assertIn("selected environment baseline through the restricted xdg baseline store", status.lower())
     self.assertIn("does not open the separate realm/client artifact store", status.lower())
-    self.assertIn("structural/schema/hash validation does not establish owner review", status.lower())
-    self.assertIn("does not establish owner identity, review, baseline truth", status.lower())
+    self.assertIn("validator implementation alone does not establish owner identity, review, baseline truth", status.lower())
     self.assertIn("| 3 |", status)
     self.assertIn("not run; gated", status.lower())
     self.assertIn("one-off operation window has expired", status.lower())
@@ -6763,7 +6782,8 @@ class Issue73CanonicalFieldContractStatusTest(unittest.TestCase):
     self.assertIn("owner review of a baseline", storage)
     self.assertIn("case execution, readiness, authorization, or full #73 acceptance", storage)
     self.assertIn("does not discover profiles automatically", issue74)
-    self.assertIn("not #74's live readiness or #66 qualification gates", issue74)
+    self.assertIn("does not satisfy #73 live readiness or #66 qualification gates", issue74)
+    self.assertIn("custody/readback are recorded separately in the [#73 Criterion 2 checkpoint](issue-73-criterion-2-checkpoint.md)", issue74_contract)
 
 
 class WalletLoginQualificationPublicCommandTest(unittest.TestCase):
