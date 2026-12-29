@@ -42,27 +42,34 @@ def canonical_journal(journal: dict) -> bytes:
 
 def _intent_binding(intent_raw: bytes, run_id: str):
   intent = _parse(intent_raw)
-  if (type(intent) is not dict or intent.get("schema_version") not in (5, 6)
+  if (type(intent) is not dict or intent.get("schema_version") not in (5, 6, 7, 8)
       or type(intent.get("schema_version")) is not int or intent.get("run_id") != run_id
       or intent.get("status") != "verified" or intent.get("scope") != "local-only"
       or type(intent.get("remote_operations")) is not list
       or intent.get("cleanup_operations") != ["teardown"]
-      or type(intent.get("helper_jar_sha256")) is not str
-      or HASH_RE.fullmatch(intent["helper_jar_sha256"]) is None):
+      or (intent.get("schema_version") in (5, 6)
+          and (type(intent.get("helper_jar_sha256")) is not str
+               or HASH_RE.fullmatch(intent["helper_jar_sha256"]) is None))
+      or (intent.get("schema_version") == 7
+          and (intent.get("profile") != "readiness" or "helper_jar_sha256" in intent))):
     raise ValueError
-  if intent["schema_version"] == 6:
+  if intent["schema_version"] in (6, 7, 8):
     topology = intent.get("run_topology")
     caddy = topology.get("caddy") if type(topology) is dict else None
     backends = topology.get("backends") if type(topology) is dict else None
+    expected_ports = [8443] if intent["schema_version"] == 8 else [443, 8443]
     if (type(intent.get("caddy_image_id")) is not str
         or re.fullmatch(r"sha256:[0-9a-f]{64}", intent["caddy_image_id"]) is None
         or type(intent.get("caddyfile_sha256")) is not str
         or HASH_RE.fullmatch(intent["caddyfile_sha256"]) is None
-        or type(intent.get("assetlinks_sha256")) is not str
-        or HASH_RE.fullmatch(intent["assetlinks_sha256"]) is None
+        or (intent["schema_version"] != 8 and (type(intent.get("assetlinks_sha256")) is not str
+             or HASH_RE.fullmatch(intent["assetlinks_sha256"]) is None))
+        or (intent["schema_version"] == 8 and intent.get("assetlinks_dependency") != {
+            "owner": "host-tailscale-serve", "mode": "persistent-read-only",
+            "run_owned_caddy": "forbidden"})
         or type(caddy) is not dict
         or caddy.get("host_ip") != intent.get("target", {}).get("ip_address")
-        or caddy.get("published_ports") != [443, 8443]
+        or caddy.get("published_ports") != expected_ports
         or caddy.get("host_binding") != "target-tailscale-ip"
         or type(topology) is not dict
         or topology.get("network_scope") != "run-scoped-private-podman-network"
@@ -97,7 +104,7 @@ def _validate_resources(resources: list, run_id: str, intent: dict) -> None:
         or entry.get("directory_mode") != 0o700 or type(entry.get("path")) is not str):
       raise ValueError
     if kind == "caddy-container":
-      if (intent.get("schema_version") != 6
+      if (intent.get("schema_version") not in (6, 7, 8)
           or entry.get("image_id") != intent.get("caddy_image_id")
           or entry.get("config_sha256") != intent.get("caddyfile_sha256")
           or type(entry.get("network_id")) is not str):
@@ -110,7 +117,8 @@ def _validate_resources(resources: list, run_id: str, intent: dict) -> None:
       binding = config_bindings.get(locator)
       expected_path = (f"$HOME/.local/state/keycloakctl/runs/{run_id}/{locator}"
                        if type(locator) is str else None)
-      if (intent.get("schema_version") != 6 or binding is None
+      if (intent.get("schema_version") not in (6, 7, 8) or binding is None
+          or (intent.get("schema_version") == 8 and locator != "Caddyfile")
           or entry.get("resource_id") != binding[0]
           or entry.get("path") != expected_path
           or entry.get("config_sha256") != intent.get(binding[1])
@@ -125,7 +133,7 @@ def _validate_resources(resources: list, run_id: str, intent: dict) -> None:
       }
       destination = entry.get("mount_destination")
       binding = expected_mounts.get(destination)
-      if (intent.get("schema_version") != 6 or type(tls) is not dict
+      if (intent.get("schema_version") not in (6, 7, 8) or type(tls) is not dict
           or binding is None
           or entry.get("locator") != binding[1]
           or entry.get("resource_id") != binding[1]
@@ -146,7 +154,7 @@ def validate_journal(journal: Any, run_id: str, intent_raw: bytes) -> bool:
     if list(jsonschema.Draft202012Validator(schema).iter_errors(journal)):
       raise ValueError
     intent_sha256, intent = _intent_binding(intent_raw, run_id)
-    expected_journal_version = 2 if intent["schema_version"] == 6 else 1
+    expected_journal_version = 2 if intent["schema_version"] in (6, 7, 8) else 1
     if (type(journal) is not dict or journal["schema_version"] != expected_journal_version
         or journal["run_id"] != run_id
         or journal["intent_sha256"] != intent_sha256):
@@ -166,9 +174,13 @@ def validate_journal(journal: Any, run_id: str, intent_raw: bytes) -> bool:
     raise JournalRejected("attempt journal rejected") from None
 
 
-def new_journal(intent: dict, plan: dict, run_id: str, operation: str) -> dict:
+def new_journal(intent: dict, plan: dict, run_id: str, operation: str,
+                intent_raw: bytes | None = None) -> dict:
   try:
-    intent_raw = canonical_journal(intent)
+    if intent_raw is None:
+      intent_raw = canonical_journal(intent)
+    elif type(intent_raw) is not bytes or _parse(intent_raw) != intent:
+      raise ValueError
     intent_sha256, bound_intent = _intent_binding(intent_raw, run_id)
     if operation not in ("deploy", "configure", "teardown"):
       raise ValueError
@@ -183,20 +195,24 @@ def new_journal(intent: dict, plan: dict, run_id: str, operation: str) -> dict:
     if (type(plan) is not dict or plan.get("run_id") != run_id
         or plan.get("intent_sha256") != intent_sha256):
       raise ValueError
-    if bound_intent["schema_version"] == 6:
+    if bound_intent["schema_version"] in (6, 7, 8):
       resources = plan.get("resources")
       caddy_resources = [item for item in resources if type(item) is dict
                          and item.get("role") == "caddy"] if type(resources) is list else []
-      if (plan.get("schema_version") != 2 or len(caddy_resources) != 1
+      expected_plan_version = 3 if bound_intent["schema_version"] == 8 else 2
+      if (plan.get("schema_version") != expected_plan_version or len(caddy_resources) != 1
           or caddy_resources[0].get("owner_run_id") != run_id
           or caddy_resources[0].get("image_id") != bound_intent["caddy_image_id"]
           or plan.get("caddyfile_sha256") != bound_intent["caddyfile_sha256"]
-          or plan.get("assetlinks_sha256") != bound_intent["assetlinks_sha256"]
+          or (bound_intent["schema_version"] != 8 and
+              plan.get("assetlinks_sha256") != bound_intent["assetlinks_sha256"])
+          or (bound_intent["schema_version"] == 8 and
+              plan.get("assetlinks_dependency") != bound_intent["assetlinks_dependency"])
           or plan.get("caddy_tls") != bound_intent["caddy_tls"]
           or plan.get("run_topology") != bound_intent["run_topology"]):
         raise ValueError
     journal = {"document_type": "keycloakctl-local-attempt-journal",
-               "schema_version": 2 if bound_intent["schema_version"] == 6 else 1,
+               "schema_version": 2 if bound_intent["schema_version"] in (6, 7, 8) else 1,
                "run_id": run_id, "operation": operation,
                "intent_sha256": intent_sha256,
                "plan_sha256": hashlib.sha256(canonical_journal(plan)).hexdigest(),

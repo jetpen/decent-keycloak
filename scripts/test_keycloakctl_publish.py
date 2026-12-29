@@ -29,6 +29,7 @@ class PublishDispatchTest(unittest.TestCase):
         "test_interrupted_manifest_write_leaves_no_partial_final_or_temp_file",
         "test_final_manifest_is_complete_canonical_and_mode_0600_after_install",
         "test_transport_streams_only_the_requested_id_to_tailscale_and_checks_response",
+        "test_transport_projects_remote_helper_failure_without_raw_output",
         "test_target_identity_mismatch_prevents_image_stream_start",
         "test_publish_target_identity_accepts_bound_ipv6_literal",
         "test_transfer_by_id_cannot_overwrite_an_existing_target_tag",
@@ -153,6 +154,18 @@ class PublishDispatchTest(unittest.TestCase):
   def _deploy(self, *extra):
     return cli.main(["deploy", "--run-id", self.run_id, "--config", str(self.config_path),
         *extra])
+
+  def test_teardown_retains_effective_config_bytes_for_sealed_run(self):
+    self.config_path.write_text(json.dumps(self.config, indent=2) + "\n")
+    import argparse
+    args = argparse.Namespace(command="teardown", run_id=self.run_id, profile=None,
+                              config=str(self.config_path))
+
+    state, config = cli.checked_run(args)
+
+    self.assertEqual(self.run_id, state["run_id"])
+    self.assertEqual(self.config, config)
+    self.assertEqual(cli.canonical_json(config), args.config_raw)
 
   def test_deploy_requires_per_invocation_authorization_before_state_or_helpers(self):
     from scripts import issue74_deploy_plan
@@ -550,13 +563,16 @@ class PublishDispatchTest(unittest.TestCase):
         with patch.object(cli, "local_command", return_value=json.dumps(status)):
           with patch.object(cli.subprocess, "Popen",
               side_effect=AssertionError("archive or SSH process started before identity check")) as popen:
-            with self.assertRaises(cli.Rejected):
+            with self.assertRaises(cli.PublishTransferFailure) as caught:
               cli.transfer_publish_image("operator@keycloak.example.net",
                   "sha256:" + "1" * 64,
                   "decent-keycloak:publish-" + "a" * 32 + "-provider",
                   intent_sha256="d" * 64, target_dns="keycloak.example.net",
                   target_user="operator", target_node_id="node-17",
                   target_ip="192.0.2.17", scope="local-only")
+            self.assertEqual({"stage": "target-identity", "category": "verification-failed"},
+                             caught.exception.diagnostic)
+            self.assertNotIn("invalid", str(caught.exception))
             popen.assert_not_called()
 
   def test_publish_target_identity_accepts_bound_ipv6_literal(self):
@@ -577,38 +593,41 @@ class PublishDispatchTest(unittest.TestCase):
     ref = f"decent-keycloak:publish-{run_id}-provider"
     calls = []
     events = []
-    class FakeProcess:
+    class FakeSaveProcess:
       def __init__(self, command, **kwargs):
         self.command = command
-        self.stdin = kwargs.get("stdin")
-        self.stdout = io.BytesIO(b"local archive") if command[0] == "podman" else None
+        self.stdout = io.BytesIO(b"local archive")
         self.returncode = 0
-        events.append(command[0])
+        events.append("podman")
         calls.append((command, kwargs, self))
-      def communicate(self, timeout=None):
-        component = ref.rsplit("-", 1)[1]
-        record = {"component": component, "document_type": "decent-keycloak-publish-reference",
-            "image_id": image_id, "intent_sha256": "d" * 64, "run_id": run_id,
-            "scope": "local-only", "target": {"tailscale_node_id": "node-17",
-                "dns_name": "keycloak.example.net", "ip_address": "192.0.2.17",
-                "os_account": "operator"},
-            "target_ref": ref, "version": 1}
-        return (json.dumps({"ok": True, "image_id": image_id,
-            "manifest": f"{run_id}-{component}.json", "manifest_record": record}).encode(), b"")
       def wait(self, timeout=None): return 0
       def poll(self): return self.returncode
       def kill(self): self.returncode = -9
+    def fake_bounded(arguments, **kwargs):
+      events.append("tailscale")
+      calls.append((arguments, kwargs, None))
+      component = ref.rsplit("-", 1)[1]
+      record = {"component": component, "document_type": "decent-keycloak-publish-reference",
+          "image_id": image_id, "intent_sha256": "d" * 64, "run_id": run_id,
+          "scope": "local-only", "target": {"tailscale_node_id": "node-17",
+              "dns_name": "keycloak.example.net", "ip_address": "192.0.2.17",
+              "os_account": "operator"},
+          "target_ref": ref, "version": 1}
+      output = json.dumps({"ok": True, "image_id": image_id,
+          "manifest": f"{run_id}-{component}.json", "manifest_record": record}).encode()
+      return cli.subprocess.CompletedProcess(arguments, 0, output, b"")
     status = {"Peer": {"nodekey:fixture": {"ID": "node-17",
         "DNSName": "keycloak.example.net.", "TailscaleIPs": ["192.0.2.17"],
         "Online": True}}}
     def fake_status(*_args, **_kwargs):
       events.append("identity")
       return json.dumps(status)
-    with patch.object(cli, "local_command", side_effect=fake_status) as identity_probe:
-      with patch.object(cli.subprocess, "Popen", side_effect=FakeProcess):
-        response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
-            target_dns="keycloak.example.net", target_user="operator",
-            target_node_id="node-17", target_ip="192.0.2.17", scope="local-only")
+    with (patch.object(cli, "local_command", side_effect=fake_status) as identity_probe,
+          patch.object(cli.subprocess, "Popen", side_effect=FakeSaveProcess),
+          patch.object(cli, "run_bounded_subprocess", side_effect=fake_bounded)):
+      response = cli.transfer_publish_image(target, image_id, ref, intent_sha256="d" * 64,
+          target_dns="keycloak.example.net", target_user="operator",
+          target_node_id="node-17", target_ip="192.0.2.17", scope="local-only")
     self.assertEqual(["identity", "podman", "tailscale"], events)
     identity_probe.assert_called_once_with("tailscale", ["status", "--json"],
         max_output_bytes=1024 * 1024, timeout=15)
@@ -625,6 +644,102 @@ class PublishDispatchTest(unittest.TestCase):
         "operator", "local-only", "node-17", "192.0.2.17"], remote_args[-10:])
     self.assertFalse(any(command[:2] == ["podman", "tag"] for command, _kwargs, _proc in calls))
     self.assertIs(calls[0][2].stdout, calls[1][1]["stdin"])
+
+  def test_transport_projects_only_explicit_tailscale_expiry_status(self):
+    image_id = "sha256:" + "1" * 64
+    ref = f"decent-keycloak:publish-{'a' * 32}-provider"
+    target = {"ID": "node-17", "DNSName": "keycloak.example.net.",
+        "TailscaleIPs": ["192.0.2.17"], "Online": True}
+    statuses = (
+        {"Self": {"ID": "local", "Expired": True}, "Peer": {"target": target}},
+        {"Self": {"ID": "local", "Expired": False},
+         "Peer": {"target": {**target, "Expired": True}}},
+    )
+    for status in statuses:
+      with self.subTest(expired_node="Self" if status["Self"]["Expired"] else "Peer"):
+        with (patch.object(cli, "local_command", return_value=json.dumps(status)),
+              patch.object(cli.subprocess, "Popen",
+                  side_effect=AssertionError("expired identity reached archive transfer")) as spawn):
+          with self.assertRaises(cli.PublishTransferFailure) as caught:
+            cli.transfer_publish_image("operator@keycloak.example.net", image_id, ref,
+                intent_sha256="d" * 64, target_dns="keycloak.example.net",
+                target_user="operator", target_node_id="node-17", target_ip="192.0.2.17",
+                scope="local-only")
+        self.assertEqual({"stage": "ssh-transfer", "category": "authentication-expired"},
+                         caught.exception.diagnostic)
+        spawn.assert_not_called()
+
+  def test_transport_timeout_and_remote_failure_remain_distinct_from_auth_expiry(self):
+    image_id = "sha256:" + "1" * 64
+    run_id = "a" * 32
+    ref = f"decent-keycloak:publish-{run_id}-provider"
+    status = {"Self": {"ID": "local", "Expired": False},
+        "Peer": {"nodekey:fixture": {"ID": "node-17",
+            "DNSName": "keycloak.example.net.", "TailscaleIPs": ["192.0.2.17"],
+            "Online": True, "Expired": False}}}
+    outcomes = (
+        (b"tailscale ssh: authentication expired", "exit", 255, "remote-exit"),
+        (b"network request timed out", "timeout", 1, "timeout"),
+        (b"remote command failed", "exit", 17, "remote-exit"),
+    )
+    for stderr, mode, returncode, expected_category in outcomes:
+      with self.subTest(category=expected_category, stderr=stderr):
+        class FakeSaveProcess:
+          def __init__(self, command, **_kwargs):
+            self.command = command
+            self.returncode = 0
+            self.stdout = io.BytesIO(b"archive")
+          def wait(self, timeout=None): return self.returncode
+          def poll(self): return self.returncode
+          def kill(self): self.returncode = -9
+        def fake_bounded(arguments, **_kwargs):
+          if mode == "timeout":
+            raise cli.subprocess.TimeoutExpired(arguments, 1, stderr=stderr)
+          return cli.subprocess.CompletedProcess(arguments, returncode, b"", stderr)
+        with (patch.object(cli, "local_command", return_value=json.dumps(status)),
+              patch.object(cli.subprocess, "Popen", side_effect=FakeSaveProcess),
+              patch.object(cli, "run_bounded_subprocess", side_effect=fake_bounded)):
+          with self.assertRaises(cli.PublishTransferFailure) as caught:
+            cli.transfer_publish_image("operator@keycloak.example.net", image_id, ref,
+                intent_sha256="d" * 64, target_dns="keycloak.example.net",
+                target_user="operator", target_node_id="node-17", target_ip="192.0.2.17",
+                scope="local-only")
+        expected = {"stage": "ssh-transfer", "category": expected_category}
+        if mode == "exit":
+          expected["exit_code"] = returncode
+        self.assertEqual(expected, caught.exception.diagnostic)
+
+  def test_transport_projects_remote_helper_failure_without_raw_output(self):
+    image_id = "sha256:" + "1" * 64
+    run_id = "a" * 32
+    ref = f"decent-keycloak:publish-{run_id}-caddy"
+    failure = {"ok": False, "diagnostic": {"stage": "target-manifest",
+        "category": "write-failed", "exit_code": 7}}
+    processes = []
+    class FakeSaveProcess:
+      def __init__(self, command, **_kwargs):
+        self.command = command
+        self.returncode = 0
+        self.stdout = io.BytesIO(b"archive")
+      def wait(self, timeout=None): return self.returncode
+      def poll(self): return self.returncode
+      def kill(self): self.returncode = -9
+    def fake_bounded(arguments, **_kwargs):
+      return cli.subprocess.CompletedProcess(arguments, 2, json.dumps(failure).encode(), b"")
+    status = {"Peer": {"nodekey:fixture": {"ID": "node-17",
+        "DNSName": "keycloak.example.net.", "TailscaleIPs": ["192.0.2.17"],
+        "Online": True}}}
+    with (patch.object(cli, "local_command", return_value=json.dumps(status)),
+          patch.object(cli.subprocess, "Popen", side_effect=FakeSaveProcess),
+          patch.object(cli, "run_bounded_subprocess", side_effect=fake_bounded)):
+      with self.assertRaises(cli.PublishTransferFailure) as caught:
+        cli.transfer_publish_image("operator@keycloak.example.net", image_id, ref,
+            intent_sha256="d" * 64, target_dns="keycloak.example.net",
+            target_user="operator", target_node_id="node-17", target_ip="192.0.2.17",
+            scope="local-only")
+    self.assertEqual({"stage": "target-manifest", "category": "write-failed",
+        "exit_code": 7}, caught.exception.diagnostic)
+    self.assertNotIn("archive", str(caught.exception))
 
   def test_transfer_by_id_cannot_overwrite_an_existing_target_tag(self):
     import os
@@ -761,7 +876,7 @@ class PublishDispatchTest(unittest.TestCase):
   def _run_remote_manifest_helper(self, root, *, race_writer=None, use_xdg=True,
                                   observed_node_id="node-17", observed_dns="target.example.",
                                   observed_ip="192.0.2.17", identity_returncode=0,
-                                  component="provider"):
+                                  load_returncode=0, component="provider"):
     import types
     image_id = "sha256:" + "1" * 64
     run_id = "a" * 32
@@ -775,7 +890,7 @@ class PublishDispatchTest(unittest.TestCase):
         return types.SimpleNamespace(returncode=identity_returncode,
             stdout=json.dumps(identity).encode())
       if command == ["podman", "load"]:
-        return types.SimpleNamespace(returncode=0, stdout=b"")
+        return types.SimpleNamespace(returncode=load_returncode, stdout=b"SECRET_LOAD_OUTPUT")
       if command == ["podman", "image", "inspect", "--format", "{{.Id}}", image_id]:
         return types.SimpleNamespace(returncode=0, stdout=image_id.encode())
       raise AssertionError(command)
@@ -850,9 +965,23 @@ class PublishDispatchTest(unittest.TestCase):
             observed_node_id=node_id, observed_dns=dns_name, observed_ip=ip_address,
             identity_returncode=identity_status)
         self.assertEqual(2, code)
-        self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+        expected_diagnostic = {"stage": "target-identity", "category": "verification-failed"}
+        if identity_status:
+          expected_diagnostic["exit_code"] = identity_status
+        self.assertEqual({"ok": False, "diagnostic": expected_diagnostic}, result)
         self.assertEqual([["tailscale", "status", "--json"]], commands)
         self.assertFalse(path.exists())
+
+  def test_remote_manifest_projects_bounded_target_image_load_failure(self):
+    with tempfile.TemporaryDirectory(prefix="publish-manifest-load-failure-") as tmp:
+      code, result, path, commands = self._run_remote_manifest_helper(
+          Path(tmp), load_returncode=23)
+      self.assertEqual(2, code)
+      self.assertEqual({"ok": False, "diagnostic": {
+          "stage": "target-image-load", "category": "command-failed", "exit_code": 23}}, result)
+      self.assertEqual([["tailscale", "status", "--json"], ["podman", "load"]], commands)
+      self.assertFalse(path.exists())
+      self.assertNotIn("SECRET_LOAD_OUTPUT", json.dumps(result))
 
   def test_remote_manifest_uses_home_fallback_when_xdg_data_home_is_unset(self):
     with tempfile.TemporaryDirectory(prefix="publish-manifest-home-") as tmp:
@@ -889,7 +1018,8 @@ class PublishDispatchTest(unittest.TestCase):
       def writer(path): path.write_bytes(conflict)
       code, result, path, commands = self._run_remote_manifest_helper(root, race_writer=writer)
       self.assertEqual(2, code)
-      self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+      self.assertEqual({"ok": False, "diagnostic":
+          {"stage": "target-manifest", "category": "readback-failed"}}, result)
       self.assertEqual(conflict, path.read_bytes())
       self.assertEqual([], list(path.parent.glob("*.tmp-*")))
       self.assertFalse(any(command[:2] == ["podman", "tag"] for command in commands))
@@ -909,7 +1039,8 @@ class PublishDispatchTest(unittest.TestCase):
       with patch("os.write", side_effect=partial_then_fail):
         code, result, path, _commands = self._run_remote_manifest_helper(root)
       self.assertEqual(2, code)
-      self.assertEqual({"ok": False, "category": "image_transfer_failed"}, result)
+      self.assertEqual({"ok": False, "diagnostic":
+          {"stage": "target-manifest", "category": "write-failed"}}, result)
       self.assertFalse(path.exists())
       self.assertEqual([], list(path.parent.glob("*.tmp-*")))
 
@@ -962,8 +1093,12 @@ class PublishDispatchTest(unittest.TestCase):
         "only after confirming no consumer references it. Active consumers require a named, time-bounded exception; "
         "this remote policy is not a registry-enforced TTL and is outside the Issue #74 local-only candidate.",
         readme)
-    self.assertIn("`publish` has a candidate-only transfer adapter and synthetic-boundary tests, but no live transfer/readback has been exercised", contributing)
-    self.assertIn("No live/remote operation was performed.", contributing)
+    self.assertIn("Wallet evidence is synthetic-adapter-only and no live wallet qualification has passed.", contributing)
+    self.assertIn(
+        "The later live lifecycle attempt, recorded in `docs/acceptance/issue-74-offline-migration-map.md`, "
+        "executed publish with target image-manifest readback, then deploy and configure; readiness failed at RP issuer discovery "
+        "and teardown was verified absent. This does not establish wallet qualification or Issue #73 Criterion 3 acceptance.",
+        contributing)
     self.assertIn("--allow-live` is the operator's explicit per-invocation authorization", contributing)
     self.assertIn("not another approval gate", contributing)
     self.assertIn("and Registry promotion remain gated", contributing)
@@ -1060,6 +1195,43 @@ class PublishDispatchTest(unittest.TestCase):
     self.assertEqual("verified", attempt["images"]["caddy"]["status"])
     self.assertEqual(intent["caddy_image_id"], attempt["images"]["caddy"]["readback"]["image_id"])
 
+  def test_public_v7_publish_transfers_intent_pinned_caddy_image_without_helper_digest(self):
+    assert self.run_id is not None
+    state = cli.read_run(self.run_id)
+    intent, target, intent_sha256 = cli.publish_target_and_intent(state, self.config)
+    intent.update(schema_version=7, caddy_image_id="sha256:" + "3" * 64)
+    intent.pop("helper_jar_sha256", None)
+    calls = []
+
+    def fake_transfer(actual_target, image_id, target_ref, **bindings):
+      calls.append((actual_target, image_id, target_ref, bindings))
+      component = next(name for name in ("provider", "rp-fixture", "caddy")
+                       if target_ref.endswith("-" + name))
+      record = {"component": component,
+          "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
+          "intent_sha256": intent_sha256, "run_id": self.run_id,
+          "scope": "local-only", "target": {field: intent["target"][field]
+              for field in ("tailscale_node_id", "dns_name", "ip_address", "os_account")},
+          "target_ref": target_ref, "version": 1}
+      return {"ok": True, "image_id": image_id,
+          "manifest": f"{self.run_id}-{component}.json", "manifest_record": record}
+
+    with (patch.object(cli, "publish_target_and_intent",
+                       return_value=(intent, target, intent_sha256)),
+          patch.object(cli, "validate_persisted_full_intent"),
+          patch.object(cli, "transfer_publish_image", side_effect=fake_transfer),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(0, result, self.stderr.getvalue())
+    self.assertEqual(["provider", "rp-fixture", "caddy"],
+        [next(name for name in ("provider", "rp-fixture", "caddy")
+              if call[2].endswith("-" + name)) for call in calls])
+    self.assertEqual(intent["caddy_image_id"], calls[-1][1])
+    attempt = json.loads((self.root / "target/keycloakctl/runs" / self.run_id /
+        "publish-attempt.json").read_bytes())
+    self.assertEqual("verified", attempt["images"]["caddy"]["status"])
+    self.assertEqual(intent["caddy_image_id"], attempt["images"]["caddy"]["readback"]["image_id"])
+
   def test_public_publish_rejects_manifest_for_wrong_target_node(self):
     assert self.run_id is not None
     intent, _target, intent_sha256 = cli.publish_target_and_intent(
@@ -1085,6 +1257,52 @@ class PublishDispatchTest(unittest.TestCase):
     attempt = json.loads((self.root / "target/keycloakctl/runs" / self.run_id /
         "publish-attempt.json").read_bytes())
     self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+
+  def test_public_publish_persists_transport_auth_expiry_without_raw_diagnostic(self):
+    assert self.run_id is not None
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    intent, _target, _intent_sha256 = cli.publish_target_and_intent(
+        cli.read_run(self.run_id), self.config)
+    status = {"Self": {"Expired": False}, "Peer": {"fixture": {
+        "ID": intent["target"]["tailscale_node_id"],
+        "DNSName": intent["target"]["dns_name"] + ".",
+        "TailscaleIPs": [intent["target"]["ip_address"]],
+        "Online": True, "Expired": True}}}
+    with (patch.object(cli, "validate_persisted_full_intent"),
+          patch.object(cli, "local_command", return_value=json.dumps(status)),
+          patch.object(cli.subprocess, "Popen",
+              side_effect=AssertionError("expired target reached archive transfer")) as spawn,
+          redirect_stdout(self.stdout), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(2, result)
+    self.assertIn("stage=ssh-transfer category=authentication-expired",
+                  self.stderr.getvalue())
+    spawn.assert_not_called()
+    attempt_raw = (run_dir / "publish-attempt.json").read_bytes()
+    attempt = json.loads(attempt_raw)
+    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+    self.assertEqual({"stage": "ssh-transfer", "category": "authentication-expired"},
+        attempt["images"]["provider"]["diagnostic"])
+    self.assertNotIn(b"Expired", attempt_raw)
+    self.assertNotIn("Expired", self.stderr.getvalue())
+    self.assertNotIn("tailscale ssh", self.stderr.getvalue())
+
+  def test_failed_transfer_persists_only_bounded_publish_diagnostic(self):
+    run_dir = self.root / "target/keycloakctl/runs" / self.run_id
+    def fail(*_args, **_kwargs):
+      raise cli.PublishTransferFailure("ssh-transfer", "authentication-expired") from RuntimeError(
+          "SECRET_RAW_TRANSFER_DETAIL")
+    with (patch.object(cli, "transfer_publish_image", side_effect=fail),
+          redirect_stdout(io.StringIO()), redirect_stderr(self.stderr)):
+      result = self._publish("--allow-live")
+    self.assertEqual(2, result)
+    attempt_raw = (run_dir / "publish-attempt.json").read_bytes()
+    attempt = json.loads(attempt_raw)
+    self.assertEqual("attempted", attempt["images"]["provider"]["status"])
+    self.assertEqual({"stage": "ssh-transfer", "category": "authentication-expired"},
+                     attempt["images"]["provider"]["diagnostic"])
+    self.assertNotIn(b"SECRET_RAW_TRANSFER_DETAIL", attempt_raw)
+    self.assertNotIn("SECRET_RAW_TRANSFER_DETAIL", self.stderr.getvalue())
 
   def test_failed_transfer_is_durable_before_call_and_restart_blocks_replay(self):
     run_dir = self.root / "target/keycloakctl/runs" / self.run_id

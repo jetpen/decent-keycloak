@@ -102,10 +102,10 @@ class DeployPlanTest(unittest.TestCase):
   def test_v6_plan_binds_caddy_and_preserves_private_backend_topology(self):
     document = intent_document()
     document["schema_version"] = 6
+    document["helper_jar_sha256"] = "4" * 64
     document.pop("planned_remote_operations")
     document["remote_operations"] = ["preflight", "publish", "deploy", "configure", "verify-readiness"]
     document["cleanup_operations"] = ["teardown"]
-    document["helper_jar_sha256"] = "4" * 64
     document["target"]["ip_address"] = "100.64.0.2"
     config = json.dumps({"version": 3, "profile": "readiness", "engine": "podman",
       "remote": {"target_host": "ssh-alias", "target_dns_name": "host.example",
@@ -152,6 +152,76 @@ class DeployPlanTest(unittest.TestCase):
       candidate_raw = json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode("ascii")
       with self.subTest(field=field, mutation=mutate), self.assertRaises(deploy_plan.DeployPlanRejected):
         deploy_plan.build_plan(RUN, candidate_raw, config)
+
+  def test_v8_plan_is_v3_with_only_8443_and_no_assetlinks_caddy_artifact(self):
+    document = intent_document()
+    document.update(schema_version=8,
+        remote_operations=["preflight", "publish", "deploy", "configure", "verify-readiness"],
+        cleanup_operations=["teardown"], caddy_image_id="sha256:" + "4" * 64,
+        caddyfile_sha256="5" * 64, assetlinks_sha256="6" * 64,
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem", "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600", "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+            "published_ports": [8443]},
+          "backends": {"host_published_ports": []}},
+        assetlinks_dependency={"owner": "host-tailscale-serve",
+          "mode": "persistent-read-only", "run_owned_caddy": "forbidden"})
+    document.pop("planned_remote_operations", None)
+    document.pop("helper_jar_sha256", None)
+    document["target"]["ip_address"] = "100.64.0.2"
+    config = json.loads(CONFIG)
+    config.update(version=4)
+    config["remote"].update(target_ip="100.64.0.2", proxy_ip="100.64.0.2",
+        proxy_topology="same-host", public_origin="https://host.example:8443",
+        rp_public_origin="https://host.example:8443", assetlinks_origin="https://host.example",
+        assetlinks_sha256="6" * 64, assetlinks_dependency={"owner": "host-tailscale-serve",
+          "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}, route_attested=False)
+    config_raw = json.dumps(config, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    document["config_sha256"] = sha256(config_raw).hexdigest()
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    plan = deploy_plan.build_plan(RUN, raw, config_raw)
+    self.assertEqual(3, plan["schema_version"])
+    self.assertEqual(["provider", "rp-fixture", "caddy"],
+                     [item["role"] for item in plan["resources"]])
+    self.assertEqual([8443], plan["run_topology"]["caddy"]["published_ports"])
+    self.assertEqual(document["assetlinks_dependency"], plan["assetlinks_dependency"])
+    self.assertNotIn("assetlinks_sha256", plan)
+
+  def test_v7_plan_binds_caddy_without_helper_digest(self):
+    document = intent_document()
+    document.update(schema_version=7,
+        remote_operations=["preflight", "publish", "deploy", "configure", "verify-readiness"],
+        cleanup_operations=["teardown"], caddy_image_id="sha256:" + "4" * 64,
+        caddyfile_sha256="5" * 64, assetlinks_sha256="6" * 64,
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem", "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600", "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+            "published_ports": [443, 8443]},
+          "backends": {"host_published_ports": []}})
+    document.pop("planned_remote_operations")
+    document.pop("helper_jar_sha256", None)
+    document["target"]["ip_address"] = "100.64.0.2"
+    config = json.dumps({"version": 3, "profile": "readiness", "engine": "podman",
+      "remote": {"target_host": "ssh-alias", "target_dns_name": "host.example",
+        "target_user": "runner", "target_ip": "100.64.0.2", "proxy_ip": "100.64.0.2",
+        "proxy_topology": "same-host", "public_origin": "https://host.example:8443",
+        "rp_public_origin": "https://host.example:8443", "assetlinks_origin": "https://host.example",
+        "assetlinks_sha256": "6" * 64, "route_attested": False}},
+      sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+    document["config_sha256"] = sha256(config).hexdigest()
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    plan = deploy_plan.build_plan(RUN, raw, config)
+
+    self.assertEqual(2, plan["schema_version"])
+    self.assertEqual(["provider", "rp-fixture", "caddy"],
+                     [resource["role"] for resource in plan["resources"]])
+    self.assertNotIn("helper_jar_sha256", plan)
+    self.assertEqual(document["run_topology"], plan["run_topology"])
 
   def test_v5_run_intent_requires_helper_jar_hash_and_keeps_v1_to_v4_readers(self):
     versions = []
@@ -210,6 +280,33 @@ class DeployPlanTest(unittest.TestCase):
       candidate["helper_jar_sha256"] = bad
       with self.subTest(helper_jar_sha256=bad), self.assertRaises(ValueError):
         keycloakctl_cli.validate_run_intent_document(candidate)
+
+  def test_v7_readiness_local_plan_omits_helper_digest_and_v6_contract_is_unchanged(self):
+    import jsonschema
+    plan_schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
+    validator = jsonschema.Draft202012Validator(plan_schema)
+    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 7,
+        "profile": "readiness", "scope": "local-only",
+        "operations": ["local-preflight", "local-build", "local-test"],
+        "remote_operations": [], "cleanup_operations": ["teardown"], "case_ids": [],
+        "assigned_operators": {"principals": ["operator"], "scope_ref": "scope"},
+        "caddy_image_id": "sha256:" + "a" * 64}
+    self.assertFalse(list(validator.iter_errors(plan)))
+    plan["helper_jar_sha256"] = "4" * 64
+    self.assertTrue(list(validator.iter_errors(plan)))
+
+    v6 = copy.deepcopy(plan)
+    v6["schema_version"] = 6
+    self.assertFalse(list(validator.iter_errors(v6)))
+    v6.pop("helper_jar_sha256")
+    self.assertTrue(list(validator.iter_errors(v6)))
+
+    qualification = copy.deepcopy(plan)
+    qualification.pop("helper_jar_sha256")
+    qualification.update(profile="qualification", case_ids=[
+        "LOGIN-01", "TLS-01", "TLS-02", "NEG-01", "NEG-02", "NEG-03",
+        "NEG-04", "NEG-05", "NEG-06", "NEG-07"])
+    self.assertTrue(list(validator.iter_errors(qualification)))
 
   def test_v4_deploy_plan_persists_and_reads_back_cleanup_only_intent_scope(self):
     document = intent_document()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import html
 import http.client
 import jsonschema
 import ipaddress
@@ -46,6 +47,8 @@ class PublicOriginMux:
     self.callback_cookie = None
     self.login_username = USERNAME
     self.login_password = PASSWORD
+    self.require_client_data = False
+    self.include_keycloak_callback_metadata = False
     self.public_origin = ""
     self.issuer_path = "/keycloak/realms/readiness"
     outer = self
@@ -72,6 +75,13 @@ class PublicOriginMux:
           outer.auth_cookie = self.headers.get("Cookie", "")
           issuer_url = outer.public_origin + outer.issuer_path
           values = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+          if (outer.require_client_data
+              and values.get("client_data") != [json.dumps(
+                  {"redirect_uris": [outer.public_origin + "/rp/callback"],
+                   "client_id": outer.issuer.client_id},
+                  separators=(",", ":"), sort_keys=True)]):
+            self.send_error(400)
+            return
           if (values.get("client_id") != [outer.issuer.client_id]
               or values.get("response_type") != ["code"]
               or values.get("code_challenge_method") != ["S256"]):
@@ -82,10 +92,53 @@ class PublicOriginMux:
           outer.issuer.challenge_by_code[code] = values["code_challenge"][0]
           outer.issuer.nonce_by_code[code] = values["nonce"][0]
           outer.issuer.redirect_uri = values["redirect_uri"][0]
-          body = (f'<form method="post" action="{issuer_url}/login-actions/authenticate">'
-              '<input type="hidden" name="session_code" value="session-only">'
-              '<input type="hidden" name="execution" value="execution-only">'
-              f'<input type="hidden" name="state" value="{values["state"][0]}">'
+          if outer.require_client_data:
+            client_data = json.dumps(
+                {"redirect_uris": [outer.public_origin + "/rp/callback"],
+                 "client_id": outer.issuer.client_id},
+                separators=(",", ":"), sort_keys=True)
+            query = urlencode({"response_type": "code", "client_id": outer.issuer.client_id,
+                "redirect_uri": outer.public_origin + "/rp/callback", "scope": "openid",
+                "state": "state-only", "nonce": "nonce-only", "code_challenge": "challenge-only",
+                "code_challenge_method": "S256", "client_data": client_data})
+            action = issuer_url + "/login-actions/authenticate?" + urlencode({
+                "session_code": "session-only", "execution": "execution-only",
+                "client_id": outer.issuer.client_id, "tab_id": "tab-only",
+                "client_data": "data-only"})
+            body = ('<form method="post" action="' + action + '">'
+                '<input type="hidden" name="session_code" value="session-only">'
+                '<input type="hidden" name="execution" value="execution-only">'
+                '<input type="hidden" name="client_id" value="' + outer.issuer.client_id + '">'
+                '<input type="hidden" name="tab_id" value="tab-only">'
+                '<input type="hidden" name="client_data" value="data-only">'
+                f'<input type="hidden" name="state" value="{values["state"][0]}">'
+                '<input type="text" name="username">'
+                '<input type="password" name="password"></form>').encode()
+          else:
+            body = (f'<form method="post" action="{issuer_url}/login-actions/authenticate?session_code=session-only&execution=execution-only&client_id={outer.issuer.client_id}&tab_id=tab-only&client_data=data-only">'
+                '<input type="hidden" name="session_code" value="session-only">'
+                '<input type="hidden" name="execution" value="execution-only">'
+                f'<input type="hidden" name="client_id" value="{outer.issuer.client_id}">'
+                '<input type="hidden" name="tab_id" value="tab-only">'
+                '<input type="hidden" name="client_data" value="data-only">'
+                f'<input type="hidden" name="state" value="{values["state"][0]}">'
+                '<input type="text" name="username">'
+                '<input type="password" name="password"></form>').encode()
+          self._send(200, body, [("Content-Type", "text/html; charset=utf-8"),
+              ("Set-Cookie", "KC_AUTH=opaque-session; HttpOnly; Path=" + outer.issuer_path)])
+        elif parsed.path.startswith(outer.issuer_path + "/login-actions/"):
+          parts = urlsplit(self.path)
+          action_values = parse_qs(parts.query, keep_blank_values=True)
+          if (parts.path.endswith("/authenticate")
+              and action_values.get("client_id") == [outer.issuer.client_id]
+              and action_values.get("session_code") == ["session-only"]):
+            self.send_error(400)
+            return
+          if not parts.path.endswith("/authenticate"):
+            self.send_error(404)
+            return
+          issuer_url = outer.public_origin + outer.issuer_path
+          body = (f'<form method="post" action="{issuer_url}/login-actions/authenticate?session_code=session-only&execution=execution-only&client_id={outer.issuer.client_id}&tab_id=tab-only&client_data={quote(json.dumps({"redirect_uris": [outer.public_origin + "/rp/callback"], "client_id": outer.issuer.client_id}, separators=(",", ":"), sort_keys=True), safe="")}">'
               '<input type="text" name="username">'
               '<input type="password" name="password"></form>').encode()
           self._send(200, body, [("Content-Type", "text/html; charset=utf-8"),
@@ -100,7 +153,7 @@ class PublicOriginMux:
         outer.calls.append(("POST", parsed.path))
         if parsed.path.startswith("/rp/"):
           self._forward("POST", self.path, outer.rp_port)
-        elif parsed.path == outer.issuer_path + "/login-actions/authenticate":
+        elif parsed.path.startswith(outer.issuer_path + "/login-actions/"):
           outer.form_cookie = self.headers.get("Cookie", "")
           body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
           values = parse_qs(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True)
@@ -111,7 +164,11 @@ class PublicOriginMux:
               or values.get("state") is None):
             self.send_error(401)
             return
-          query = urlencode({"code": next(iter(outer.issuer.codes)), "state": values["state"][0]})
+          callback_values = {"code": next(iter(outer.issuer.codes)), "state": values["state"][0]}
+          if outer.include_keycloak_callback_metadata:
+            callback_values.update({"iss": outer.issuer.issuer,
+                                    "session_state": "session-state-only-for-test"})
+          query = urlencode(callback_values)
           self.send_response(302)
           self.send_header("Location", outer.issuer.redirect_uri + "?" + query)
           self.send_header("Content-Length", "0")
@@ -187,6 +244,7 @@ class PublicOriginMux:
 class ReadinessDriverTest(unittest.TestCase):
   def setUp(self):
     self.issuer = FakeIssuer()
+    self.issuer.require_client_data = False
     self.issuer.client_id = "readiness-client"
     self.mux = PublicOriginMux(self.issuer)
     self.issuer.issuer = self.mux.public_origin + "/keycloak/realms/readiness"
@@ -208,6 +266,8 @@ class ReadinessDriverTest(unittest.TestCase):
     self.issuer.close()
 
   def test_synthetic_browser_login_uses_real_rp_callback_and_pkce(self):
+    self.mux.require_client_data = False
+    self.issuer.require_client_data = False
     output = io.StringIO()
     with patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context), \
          contextlib.nullcontext(), \
@@ -242,28 +302,218 @@ class ReadinessDriverTest(unittest.TestCase):
     ]
     self.assertEqual(expected, self.mux.calls)
 
-  def test_synthetic_browser_login_uses_v3_run_realm_without_master(self):
-    run_realm = "r-" + "a" * 32
-    issuer_path = "/realms/" + run_realm
-    self.mux.issuer_path = issuer_path
-    self.issuer.issuer = self.mux.public_origin + issuer_path
-    self.rp.config = FixtureConfig(self.issuer.issuer, self.issuer.client_id,
-        redirect_path="/callback", public_origin=self.mux.public_origin,
-        route_prefix="/rp")
+  def test_rp_login_response_failure_reports_only_bounded_facts(self):
+    from scripts import issue74_readiness
+    original_request = issue74_readiness._request
+    sentinel = b"PRIVATE-RESPONSE-BODY"
 
-    with patch("ssl._create_default_https_context",
-               side_effect=self._unverified_tls_context):
-      result = run_login(self.mux.public_origin, self.issuer.issuer,
+    def rejected_login(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2] == "/rp/login":
+        return 401, headers, sentinel
+      return status, headers, body
+
+    with (patch.object(issue74_readiness, "_request", side_effect=rejected_login),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
           self.issuer.client_id, USERNAME, PASSWORD)
 
+    error = caught.exception
+    self.assertEqual("rp-login-status-check", error.step)
+    self.assertEqual("http-status", error.category)
+    self.assertEqual(401, error.status)
+    self.assertEqual({"body_bytes": len(sentinel), "set_cookie_count": 1,
+        "location_count": 1}, error.facts)
+    self.assertNotIn(sentinel.decode(), str(error))
+    self.assertNotIn(USERNAME, str(error))
+    self.assertNotIn(PASSWORD, str(error))
+
+  def test_rp_login_body_and_location_checks_report_response_counts(self):
+    from scripts import issue74_readiness
+    original_request = issue74_readiness._request
+
+    def with_body(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2] == "/rp/login":
+        return status, headers, b"BODY-SENTINEL"
+      return status, headers, body
+
+    with (patch.object(issue74_readiness, "_request", side_effect=with_body),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+    self.assertEqual("rp-login-body-check", caught.exception.step)
+    self.assertEqual("unexpected-response", caught.exception.category)
+    self.assertEqual({"body_bytes": len(b"BODY-SENTINEL"), "set_cookie_count": 1,
+        "location_count": 1}, caught.exception.facts)
+    self.assertNotIn("BODY-SENTINEL", str(caught.exception))
+
+    def without_location(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2] == "/rp/login":
+        headers = [(name, value) for name, value in headers if name.lower() != "location"]
+      return status, headers, body
+
+    with (patch.object(issue74_readiness, "_request", side_effect=without_location),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+    self.assertEqual("rp-login-location-count", caught.exception.step)
+    self.assertEqual(0, caught.exception.facts["location_count"])
+
+  def test_rp_login_cookie_policy_failure_reports_only_boolean_facts(self):
+    from scripts import issue74_readiness
+    original_request = issue74_readiness._request
+
+    def wrong_cookie_path(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2] == "/rp/login":
+        headers = [(name, value.replace("Path=/rp", "Path=/wrong")
+            if name.lower() == "set-cookie" else value) for name, value in headers]
+      return status, headers, body
+
+    with (patch.object(issue74_readiness, "_request", side_effect=wrong_cookie_path),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+    self.assertEqual("rp-login-cookie-policy", caught.exception.step)
+    self.assertEqual("cookie-policy-mismatch", caught.exception.category)
+    self.assertEqual({"rp_cookie_present": True, "rp_cookie_path_match": False},
+        caught.exception.facts)
+    self.assertNotIn("opaque-session", str(caught.exception))
+
+  def test_rp_login_redirect_validation_reports_host_and_path_matches(self):
+    from scripts import issue74_readiness
+    original_request = issue74_readiness._request
+
+    def wrong_redirect(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2] == "/rp/login":
+        headers = [(name, "https://wrong.example/not-auth" if name.lower() == "location" else value)
+            for name, value in headers]
+      return status, headers, body
+
+    with (patch.object(issue74_readiness, "_request", side_effect=wrong_redirect),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+    self.assertEqual("authorization-request-validation", caught.exception.step)
+    self.assertEqual({"redirect_origin_match": False, "redirect_path_match": False},
+        caught.exception.facts)
+    self.assertNotIn("wrong.example", str(caught.exception))
+
+  def test_callback_validation_failure_carries_only_fixed_substep(self):
+    from scripts import issue74_readiness
+    original_request = issue74_readiness._request
+    def malformed_callback(url, **kwargs):
+      status, headers, body = original_request(url, **kwargs)
+      if url[2].endswith("/login-actions/authenticate"):
+        headers = [(name, value + "&iss=https%3A%2F%2Fwrong.example"
+            if name.lower() == "location" else value) for name, value in headers]
+      return status, headers, body
+    with (patch.object(issue74_readiness, "_request", side_effect=malformed_callback),
+          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
+          self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+      run_login(self.mux.public_origin, self.issuer.issuer,
+          self.issuer.client_id, USERNAME, PASSWORD)
+    self.assertEqual("callback-validation", getattr(caught.exception, "step", None))
+    self.assertEqual({"callback_state_match": True, "callback_issuer_match": False},
+        caught.exception.facts)
+    self.assertNotIn("wrong.example", str(caught.exception))
+    self.assertNotIn(USERNAME, str(caught.exception))
+    self.assertNotIn(PASSWORD, str(caught.exception))
+
+  def test_rp_login_rejection_header_maps_only_exact_single_labels(self):
+    from scripts import issue74_readiness
+    header = "X-Issue74-RP-Diagnostic"
+    cases = (
+        (("route-not-found",), "rp-route-not-found"),
+        (("issuer-metadata-rejected",), "issuer-metadata-rejected"),
+        (("issuer-discovery-fetch-failed",), "issuer-discovery-fetch-failed"),
+        (("issuer-discovery-invalid-json",), "issuer-discovery-invalid-json"),
+        (("issuer-identity-mismatch",), "issuer-identity-mismatch"),
+        (("issuer-required-field-invalid",), "issuer-required-field-invalid"),
+        (("issuer-endpoint-origin-mismatch",), "issuer-endpoint-origin-mismatch"),
+        (("issuer-endpoint-query-fragment-rejected",),
+            "issuer-endpoint-query-fragment-rejected"),
+        (("untrusted-value",), "http-status"),
+        (("route-not-found", "issuer-endpoint-origin-mismatch"), "http-status"),
+    )
+    for labels, expected_category in cases:
+      with self.subTest(labels=labels):
+        headers = [(header, label) for label in labels]
+        with (patch.object(issue74_readiness, "_request",
+                return_value=(400, headers, b"request rejected")),
+              self.assertRaises(issue74_readiness.ReadinessFlowError) as caught):
+          run_login(self.mux.public_origin, self.issuer.issuer,
+              self.issuer.client_id, USERNAME, PASSWORD)
+        self.assertEqual("rp-login-status-check", caught.exception.step)
+        self.assertEqual(expected_category, caught.exception.category)
+        self.assertEqual(400, caught.exception.status)
+        self.assertEqual({"body_bytes": 16, "location_count": 0,
+            "set_cookie_count": 0}, caught.exception.facts)
+        self.assertNotIn(labels[0], str(caught.exception))
+
+  def test_run_realm_starts_rp_transaction_privately_but_uses_ingress_for_callback(self):
+    from scripts import issue74_readiness
+    issuer_path = "/realms/r-" + "a" * 32
+    original_origin = self.mux.public_origin
+    original_path = self.mux.issuer_path
+    self.mux.issuer_path = issuer_path
+    self.mux.include_keycloak_callback_metadata = True
+    self.issuer.issuer = original_origin + issuer_path
+    self.rp.config = FixtureConfig(self.issuer.issuer, self.issuer.client_id,
+        public_origin=original_origin, route_prefix="/rp")
+    request = issue74_readiness._request
+    original_store = issue74_readiness._store_cookies
+    private_calls = []
+    requested_state = []
+    def route_request(url, **kwargs):
+      if url[2].endswith("/protocol/openid-connect/auth"):
+        requested_state.append(parse_qs(url[3])["state"][0])
+      if url[2] == "/rp/login":
+        private_calls.append(url)
+        status, headers, body = request(("http", f"127.0.0.1:{self.server.server_port}", url[2], ""))
+        self.assertEqual(302, status)
+        return status, headers, body
+      status, headers, body = request(url, **kwargs)
+      if url[2].endswith("/login-actions/authenticate"):
+        location = next(value for key, value in headers if key.lower() == "location")
+        callback_values = parse_qs(urlsplit(location).query)
+        self.assertEqual({"code", "state", "iss", "session_state"}, set(callback_values))
+        self.assertEqual([self.issuer.issuer], callback_values["iss"])
+        self.assertEqual(requested_state, callback_values["state"])
+        self.assertTrue(callback_values["code"][0])
+        self.assertTrue(callback_values["session_state"][0])
+        self.assertTrue(all(len(values) == 1 for values in callback_values.values()))
+      return status, headers, body
+
+    def route_store(jar, headers, expected_origin, **kwargs):
+      if kwargs.get("cookie_host") == "rp":
+        kwargs["cookie_host"] = "127.0.0.1"
+      return original_store(jar, headers, expected_origin, **kwargs)
+
+    try:
+      self.mux.public_origin = original_origin
+      with (patch.object(issue74_readiness, "_request", side_effect=route_request),
+            patch.object(issue74_readiness, "_store_cookies", side_effect=route_store),
+            patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context)):
+        result = run_login(original_origin, self.issuer.issuer,
+            self.issuer.client_id, USERNAME, PASSWORD)
+    finally:
+      self.mux.public_origin = original_origin
+      self.mux.issuer_path = original_path
     self.assertEqual({"status": "authenticated"}, result)
+    self.assertEqual(1, len(private_calls))
+    self.assertNotIn(("GET", "/rp/login"), self.mux.calls)
+    self.assertIn(("GET", "/rp/callback"), self.mux.calls)
     self.assertEqual(1, self.rp.session_count)
     self.assertEqual(1, len(self.issuer.token_requests))
-    self.assertIn(("GET", issuer_path + "/.well-known/openid-configuration"),
-                  self.mux.calls)
-    self.assertIn(("GET", "/rp/callback"), self.mux.calls)
-    self.assertNotIn(("GET", "/realms/master/.well-known/openid-configuration"),
-                     self.mux.calls)
 
   def test_refuses_cross_origin_issuer_without_disclosing_configuration(self):
     other = "https://other.example.invalid/keycloak/realms/readiness"
@@ -303,9 +553,135 @@ class ReadinessDriverTest(unittest.TestCase):
 
 
 class AdminRestRPIntegrationTest(ReadinessDriverTest):
+  def test_admin_helper_projects_bootstrap_token_failure_to_allowlisted_json(self):
+    import builtins
+    import urllib.error
+    run_id = "c" * 32
+    config = json.dumps({"action": "readiness-login",
+        "public_origin": "https://readiness.example", "issuer":
+        "https://readiness.example/realms/r-" + run_id,
+        "client_id": "c-" + run_id}, separators=(",", ":")).encode()
+    output = io.StringIO()
+    real_open = builtins.open
+
+    class ErrorResponse:
+      code = 401
+      def read(self, _limit): return b'{"detail":"PRIVATE_DETAIL"}'
+      def close(self): pass
+
+    def denied_urlopen(_request, timeout):
+      raise urllib.error.HTTPError("http://keycloak.invalid/private", 401,
+          "PRIVATE_DETAIL", {}, ErrorResponse())
+
+    def secret_open(path, *args, **kwargs):
+      if path == "/run/secrets/decent-keycloak-bootstrap-" + run_id:
+        return io.BytesIO(b"bootstrap-secret-only-in-test")
+      return real_open(path, *args, **kwargs)
+
+    with (patch("urllib.request.urlopen", side_effect=denied_urlopen),
+          patch("builtins.open", side_effect=secret_open),
+          patch("time.sleep"),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", run_id]),
+          contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+            "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"readiness_login_failure": {"stage": "readiness-login",
+        "step": "bootstrap-token", "category": "credential-unavailable",
+        "status": 401}}, json.loads(output.getvalue()))
+    self.assertNotIn("PRIVATE_DETAIL", output.getvalue())
+
+  def test_admin_helper_forwards_fine_grained_flow_failure_facts(self):
+    import builtins
+    import types
+    import urllib.parse
+    from scripts import issue74_readiness
+
+    run_id = "e" * 32
+    realm_name = "r-" + run_id
+    config = json.dumps({"action": "readiness-login",
+        "public_origin": "https://readiness.example", "issuer":
+        "https://readiness.example/realms/" + realm_name,
+        "client_id": "c-" + run_id}, separators=(",", ":")).encode()
+    calls = []
+    output = io.StringIO()
+    real_open = builtins.open
+
+    class Response:
+      def __init__(self, status, value=None, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.raw = b"" if value is None else json.dumps(value).encode()
+      def __enter__(self): return self
+      def __exit__(self, *_args): return False
+      def read(self, _limit): return self.raw
+
+    def secret_open(path, *args, **kwargs):
+      if path == "/run/secrets/decent-keycloak-bootstrap-" + run_id:
+        return io.BytesIO(b"offline-bootstrap-secret")
+      return real_open(path, *args, **kwargs)
+
+    def fake_urlopen(request, timeout):
+      path = urllib.parse.urlsplit(request.full_url).path
+      method = request.get_method()
+      calls.append((method, path))
+      if path == "/realms/master/protocol/openid-connect/token":
+        return Response(200, {"access_token": "offline-token"})
+      if path == "/admin/realms/" + realm_name:
+        return Response(200, {"realm": realm_name,
+            "attributes": {"io.decent.lifecycle.run-id": run_id}})
+      if path == "/admin/realms/" + realm_name + "/users":
+        return Response(201, headers={"Location": "/admin/realms/" + realm_name +
+            "/users/offline-user-id"})
+      if path.endswith("/users/offline-user-id/reset-password"):
+        return Response(204)
+      if path.endswith("/users/offline-user-id"):
+        return Response(200, {"id": "offline-user-id", "requiredActions": []})
+      self.fail("unexpected Admin REST request")
+
+    diagnostic = {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}
+    failure = issue74_readiness.ReadinessFlowError("private error text",
+        step="rp-login-status-check", category="issuer-endpoint-origin-mismatch",
+        status=400, facts=diagnostic)
+    helper_module = types.ModuleType("issue74_readiness")
+    helper_module.ReadinessFlowError = issue74_readiness.ReadinessFlowError
+    helper_module.run_login = lambda *_args: (_ for _ in ()).throw(failure)
+    with (patch.dict("sys.modules", {"issue74_readiness": helper_module}),
+          patch("urllib.request.urlopen", side_effect=fake_urlopen),
+          patch("builtins.open", side_effect=secret_open),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", run_id]),
+          contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+            "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"readiness_login_failure": {"stage": "readiness-login",
+        "step": "rp-login-status-check", "category": "issuer-endpoint-origin-mismatch",
+        "status": 400, "facts": diagnostic}}, json.loads(output.getvalue()))
+    self.assertNotIn("private error text", output.getvalue())
+    self.assertEqual([("POST", "/realms/master/protocol/openid-connect/token"),
+        ("POST", "/realms/master/protocol/openid-connect/token"),
+        ("GET", "/admin/realms/" + realm_name),
+        ("POST", "/admin/realms/" + realm_name + "/users"),
+        ("PUT", "/admin/realms/" + realm_name + "/users/offline-user-id/reset-password"),
+        ("GET", "/admin/realms/" + realm_name + "/users/offline-user-id")], calls)
+
   def test_one_shot_admin_helper_uses_real_rp_callback_token_and_jwks_flow(self):
+    self.mux.require_client_data = True
+    self.issuer.require_client_data = True
+    original_path = self.mux.issuer_path
+    self.mux.issuer_path = "/realms/r-" + "a" * 32
+    self.issuer.issuer = self.mux.public_origin + self.mux.issuer_path
+    self.rp.config = FixtureConfig(self.issuer.issuer, self.issuer.client_id,
+        public_origin=self.mux.public_origin, route_prefix="/rp")
     import builtins
     import urllib.parse
+    output = io.StringIO()
 
     run_id = "a" * 32
     realm_name = "r-" + run_id
@@ -316,6 +692,8 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
         "client_id": client_id}, separators=(",", ":")).encode("utf-8")
     admin_calls = []
     credentials = {}
+    user_actions_cleared = False
+    created_user_id = "synthetic-user-id"
     real_open = builtins.open
     real_urlopen = __import__("urllib.request", fromlist=["urlopen"]).urlopen
 
@@ -328,7 +706,15 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
       def __exit__(self, *_args): return False
       def read(self, _limit): return self.raw
 
+    def secret_open(path, *args, **kwargs):
+      if path == "/run/secrets/decent-keycloak-bootstrap-" + run_id:
+        return io.BytesIO(b"bootstrap-secret-only-in-test")
+      return real_open(path, *args, **kwargs)
+
     def fake_admin_urlopen(request, timeout):
+      nonlocal user_actions_cleared
+      if request.full_url.startswith("https://127.0.0.1:"):
+        return real_urlopen(request, timeout=timeout)
       if not request.full_url.startswith("http://keycloak:8080/"):
         return real_urlopen(request, timeout=timeout)
       path = urllib.parse.urlsplit(request.full_url).path
@@ -340,9 +726,21 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
       if path == "/admin/realms/" + realm_name and method == "GET":
         return Response(200, {"realm": realm_name,
             "attributes": {"io.decent.lifecycle.run-id": run_id}})
+      if path == f"/admin/realms/{realm_name}/users/{created_user_id}" and method == "GET":
+        return Response(200, {"id": created_user_id,
+            "requiredActions": [] if user_actions_cleared else ["UPDATE_PASSWORD"]})
+      if path == f"/admin/realms/{realm_name}/users/{created_user_id}" and method == "PUT":
+        if type(body) is not dict or body.get("requiredActions") != []:
+          self.fail("readiness user required-actions update is invalid")
+        user_actions_cleared = True
+        return Response(204)
       if path == "/admin/realms/" + realm_name + "/users" and method == "POST":
         if type(body) is not dict:
           self.fail("unexpected fake user creation body")
+        self.assertEqual("Readiness", body.get("firstName"))
+        self.assertEqual("Probe", body.get("lastName"))
+        self.assertEqual(body.get("username") + "@readiness.invalid", body.get("email"))
+        self.assertIs(body.get("emailVerified"), True)
         credentials["username"] = body["username"]
         return Response(201, headers={"Location": "/admin/realms/" + realm_name + "/users/synthetic-user-id"})
       if path == "/admin/realms/" + realm_name + "/users/synthetic-user-id/reset-password" and method == "PUT":
@@ -355,26 +753,38 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
       self.fail("unexpected fake Admin REST endpoint")
 
     def secret_open(path, *args, **kwargs):
-      if path == "/run/secrets/issue74-bootstrap-admin":
+      if path == "/run/secrets/decent-keycloak-bootstrap-" + run_id:
         return io.BytesIO(b"bootstrap-secret-only-in-test")
       return real_open(path, *args, **kwargs)
 
     output = io.StringIO()
     helper_argv = ["issue74_admin_rest.py", run_id]
-    with (patch("urllib.request.urlopen", side_effect=fake_admin_urlopen),
-          patch("builtins.open", side_effect=secret_open),
-          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
-          patch("sys.argv", helper_argv),
-          patch.dict("sys.modules", {"issue74_readiness": sys.modules["scripts.issue74_readiness"]}),
-          patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context),
-          contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+    readiness_module = sys.modules["scripts.issue74_readiness"]
+    original_request = readiness_module._request
+    def route_request(url, **kwargs):
+      if url[2] == "/rp/login":
+        return original_request(("http", f"127.0.0.1:{self.server.server_port}", url[2], ""))
+      return original_request(url, **kwargs)
+    original_login = readiness_module.run_login
+    def trace_login(*args, **kwargs):
+      with patch.object(readiness_module, "_request", side_effect=route_request), \
+           patch.object(BaseHTTPRequestHandler, "log_message", lambda *_args: None):
+        return original_login(*args, **kwargs)
+    original = sys.modules["scripts.issue74_readiness"]
+    with patch.dict("sys.modules", {"issue74_readiness": original}), \
+        patch("urllib.request.urlopen", side_effect=fake_admin_urlopen), \
+        patch("builtins.open", side_effect=secret_open), \
+        patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")), \
+        patch("sys.argv", helper_argv), \
+        patch.object(readiness_module, "run_login", side_effect=trace_login), \
+        patch("ssl._create_default_https_context", side_effect=self._unverified_tls_context), \
+        contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
       with self.assertRaises(SystemExit) as exit_code:
-        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
-                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
-      self.assertEqual(0, exit_code.exception.code,
-          f"admin_paths={[path for _method, path in admin_calls]!r}; rp_calls={self.mux.calls!r}; user_created={'username' in credentials}")
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER, "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+      self.assertEqual(0, exit_code.exception.code)
 
     self.assertEqual('{"status":"authenticated"}' + chr(10), output.getvalue())
+    self.mux.issuer_path = original_path
     self.assertTrue(credentials["username"].startswith("issue74-"))
     self.assertGreaterEqual(len(credentials["password"]), 60)
     self.assertNotIn(credentials["username"], output.getvalue())
@@ -388,14 +798,13 @@ class AdminRestRPIntegrationTest(ReadinessDriverTest):
     self.assertIn(("POST", "/admin/realms/" + realm_name + "/users"), admin_calls)
     self.assertIn(("PUT", "/admin/realms/" + realm_name + "/users/synthetic-user-id/reset-password"), admin_calls)
     self.assertEqual([
-        ("GET", "/rp/login"),
-        ("GET", "/keycloak/realms/readiness/.well-known/openid-configuration"),
-        ("GET", "/keycloak/realms/readiness/protocol/openid-connect/auth"),
-        ("POST", "/keycloak/realms/readiness/login-actions/authenticate"),
+        ("GET", "/realms/r-" + "a" * 32 + "/.well-known/openid-configuration"),
+        ("GET", "/realms/r-" + "a" * 32 + "/protocol/openid-connect/auth"),
+        ("POST", "/realms/r-" + "a" * 32 + "/login-actions/authenticate"),
         ("GET", "/rp/callback"),
-        ("GET", "/keycloak/realms/readiness/.well-known/openid-configuration"),
-        ("POST", "/keycloak/realms/readiness/protocol/openid-connect/token"),
-        ("GET", "/keycloak/realms/readiness/protocol/openid-connect/certs")], self.mux.calls)
+        ("GET", "/realms/r-" + "a" * 32 + "/.well-known/openid-configuration"),
+        ("POST", "/realms/r-" + "a" * 32 + "/protocol/openid-connect/token"),
+        ("GET", "/realms/r-" + "a" * 32 + "/protocol/openid-connect/certs")], self.mux.calls)
 
 
 class ReadinessDispatchTest(unittest.TestCase):
@@ -404,6 +813,75 @@ class ReadinessDispatchTest(unittest.TestCase):
 
   def test_public_verify_command_supports_schema_v6(self):
     self._assert_public_verify_command_persists_readiness_only_record(6)
+
+  def test_public_verify_persists_sanitized_rp_login_failure_boundary(self):
+    run_id = "b" * 32
+    origin = "https://readiness.example:8443"
+    state = {"run_id": run_id, "profile": "readiness", "completed": []}
+    config = {"version": 4, "profile": "readiness", "engine": "podman",
+        "remote": {"public_origin": origin, "rp_public_origin": origin,
+            "target_dns_name": "readiness.example", "target_user": "readiness-user",
+            "proxy_ip": "100.64.0.2", "assetlinks_origin": "https://readiness.example",
+            "assetlinks_sha256": "0" * 64,
+            "assetlinks_dependency": {"owner": "host-tailscale-serve",
+                "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}}}
+    intent = {"schema_version": 8, "run_id": run_id,
+        "target": {"dns_name": "readiness.example", "os_account": "readiness-user"},
+        "remote_operations": ["preflight", "publish", "deploy", "configure", "verify-readiness"]}
+    intent_raw = keycloakctl_cli.canonical_json(intent)
+
+    class FakeAdapter:
+      last_diagnostic = {"stage": "readiness-login", "step": "rp-login-status-check",
+          "category": "issuer-endpoint-origin-mismatch", "status": 400,
+          "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}}
+      def read_ownership_record(self, _run): return {"run_id": run_id, "resources": []}
+      def read_resource_by_locator(self, _kind, _locator): return {"id": "net-readiness"}
+      def run_readiness_login(self, **_kwargs): raise RuntimeError("secret-bearing detail")
+
+    with tempfile.TemporaryDirectory(prefix="keycloakctl-readiness-failure-") as temporary:
+      root = Path(temporary)
+      run_dir = root / "target/keycloakctl/runs" / run_id
+      run_dir.mkdir(mode=0o700, parents=True)
+      (run_dir / "run-intent.json").write_bytes(intent_raw)
+      (run_dir / "run-intent.json").chmod(0o600)
+      schema_dir = root / "config/keycloakctl"
+      schema_dir.mkdir(mode=0o700, parents=True)
+      (schema_dir / "config.schema.json").symlink_to(
+          keycloakctl_cli.ROOT / "config/keycloakctl/config.schema.json")
+      config_path = root / "runtime.json"
+      config_path.write_text("{}", encoding="utf-8")
+      output = io.StringIO()
+      errors = io.StringIO()
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "checked_run", return_value=(state, config)),
+            patch.object(keycloakctl_cli, "publish_target_and_intent",
+                return_value=(intent, "readiness-user@readiness.example", "d" * 64)),
+            patch.object(keycloakctl_cli, "issue74_target_adapter", return_value=FakeAdapter()),
+            patch("scripts.issue74_deployment_record.validate_record"),
+            patch("scripts.issue74_deploy_plan.read_plan", return_value={"plan": "fixture"}),
+            patch("scripts.issue74_target_lifecycle.deployed_from_journal",
+                  return_value={"network_id": "net-readiness"}),
+            patch.object(keycloakctl_cli, "verify_readiness_origins"),
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+        result = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
+            "--config", str(config_path), "--allow-live"])
+      receipt_path = run_dir / "readiness-failure.json"
+      self.assertEqual(2, result)
+      self.assertTrue(receipt_path.is_file(), errors.getvalue())
+      self.assertEqual(0o600, receipt_path.stat().st_mode & 0o777)
+      receipt = json.loads(receipt_path.read_bytes())
+      self.assertEqual({"document_type": "keycloakctl-readiness-failure",
+          "schema_version": 2, "run_id": run_id,
+          "intent_sha256": keycloakctl_cli.sha256(intent_raw).hexdigest(),
+          "step": "rp-login", "category": "operation-failed",
+          "diagnostic": {"stage": "readiness-login", "step": "rp-login-status-check",
+              "category": "issuer-endpoint-origin-mismatch", "http_status": 400,
+              "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}}}, receipt)
+      self.assertNotIn("secret-bearing detail", receipt_path.read_text())
+      self.assertIn("readiness remains inconclusive", errors.getvalue())
+
+  def test_public_verify_command_supports_schema_v7_without_helper_digest(self):
+    self._assert_public_verify_command_persists_readiness_only_record(7)
 
   def _assert_public_verify_command_persists_readiness_only_record(self, schema_version):
     run_id = "a" * 32
@@ -473,7 +951,7 @@ class ReadinessDispatchTest(unittest.TestCase):
           repeated = keycloakctl_cli.main(["verify", "readiness", "--run-id", run_id,
               "--config", str(config_path), "--allow-live"])
 
-      self.assertEqual(0 if schema_version == 6 else 2, result)
+      self.assertEqual(0 if schema_version in (6, 7) else 2, result)
       self.assertEqual(2, repeated)
       self.assertEqual("", repeat_output.getvalue())
       if schema_version == 5:
@@ -876,6 +1354,49 @@ class SplitOriginPreflightTest(unittest.TestCase):
     self.assertEqual(1, adapter.calls.count(self.SERVICE_ORIGIN
         + "/realms/master/.well-known/openid-configuration"))
 
+  def test_v4_readiness_requires_host_serve_dependency_and_keeps_run_realm(self):
+    from hashlib import sha256
+
+    run_realm = "r-" + "a" * 32
+    dependency = {"owner": "host-tailscale-serve",
+                  "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        if url == (SplitOriginPreflightTest.SERVICE_ORIGIN + "/realms/"
+                   + run_realm + "/.well-known/openid-configuration"):
+          return 200, keycloakctl_cli.canonical_json({"issuer":
+              SplitOriginPreflightTest.SERVICE_ORIGIN + "/realms/" + run_realm})
+        if url == (SplitOriginPreflightTest.ASSOCIATION_ORIGIN
+                   + "/.well-known/assetlinks.json"):
+          return 200, SplitOriginPreflightTest.ASSETLINKS
+        return 404, b""
+
+    remote = {"public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN,
+        "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "assetlinks_dependency": dependency, "proxy_ip": "100.64.0.10"}
+    adapter = Adapter()
+    keycloakctl_cli.verify_readiness_origins(
+        remote, 4, adapter, args=SimpleNamespace(allow_live=True), realm=run_realm)
+    self.assertIn(self.SERVICE_ORIGIN + "/realms/" + run_realm
+                  + "/.well-known/openid-configuration", adapter.calls)
+    self.assertIn(self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json", adapter.calls)
+
+    missing_dependency = {key: value for key, value in remote.items()
+                          if key != "assetlinks_dependency"}
+    refused = Adapter()
+    with self.assertRaisesRegex(keycloakctl_cli.Rejected, "pinned host Serve dependency"):
+      keycloakctl_cli.verify_readiness_origins(
+          missing_dependency, 4, refused, args=SimpleNamespace(allow_live=True),
+          realm=run_realm)
+    self.assertEqual([], refused.calls)
+
   def test_v3_readiness_rejects_master_realm_before_any_probe(self):
     class Adapter:
       def __init__(self):
@@ -891,6 +1412,143 @@ class SplitOriginPreflightTest(unittest.TestCase):
           self.SERVICE_ORIGIN, adapter, runtime_version=3, realm="master",
           args=SimpleNamespace(allow_live=True))
     self.assertEqual([], adapter.calls)
+
+  def test_v4_serve_status_accepts_omitted_funnel_map_but_rejects_enabled_foreground(self):
+    endpoint = "ben-x260.tailca8b51.ts.net:443"
+    route = {"Web": {endpoint: {"Handlers": {
+        "/.well-known/assetlinks.json": {"Proxy": "http://127.0.0.1:8080"}}}}}
+
+    keycloakctl_cli.validate_tailscale_serve_status(
+        keycloakctl_cli.canonical_json(route), "ben-x260.tailca8b51.ts.net")
+    keycloakctl_cli.validate_tailscale_serve_status(
+        keycloakctl_cli.canonical_json({**route, "AllowFunnel": {endpoint: False}}),
+        "ben-x260.tailca8b51.ts.net")
+    keycloakctl_cli.validate_tailscale_serve_status(
+        keycloakctl_cli.canonical_json({
+            **route, "Foreground": {"session": {"AllowFunnel": {endpoint: False}}}}),
+        "ben-x260.tailca8b51.ts.net")
+
+    for enabled in (
+        {**route, "AllowFunnel": {endpoint: True}},
+        {**route, "Foreground": {"session": {"AllowFunnel": {endpoint: True}}}},
+        {**route, "AllowFunnel": {"other.example.ts.net:443": True}},
+        {**route, "AllowFunnel": []},
+        {**route, "AllowFunnel": {endpoint: 1}},
+        {**route, "Foreground": {"session": []}},
+    ):
+      with self.subTest(enabled=enabled):
+        with self.assertRaisesRegex(keycloakctl_cli.Rejected, "Serve Funnel policy mismatch"):
+          keycloakctl_cli.validate_tailscale_serve_status(
+              keycloakctl_cli.canonical_json(enabled), "ben-x260.tailca8b51.ts.net")
+
+  def test_v4_preflight_checks_exact_host_serve_route_and_assetlinks(self):
+    from hashlib import sha256
+
+    class Adapter:
+      def __init__(self):
+        self.calls = []
+
+      def fetch(self, url):
+        self.calls.append(url)
+        if url.endswith("/.well-known/assetlinks.json"):
+          return 200, SplitOriginPreflightTest.ASSETLINKS
+        if url.startswith(SplitOriginPreflightTest.SERVICE_ORIGIN):
+          raise OSError("run-owned Caddy is not deployed during preflight")
+        return 404, b"not found"
+
+    adapter = Adapter()
+    remote = {"target_host": "ben-x260", "target_dns_name": "ben-x260.tailca8b51.ts.net",
+        "target_user": "ben", "target_ip": "100.64.0.10", "proxy_ip": "100.64.0.10",
+        "proxy_topology": "same-host", "public_origin": self.SERVICE_ORIGIN,
+        "rp_public_origin": self.SERVICE_ORIGIN, "assetlinks_origin": self.ASSOCIATION_ORIGIN,
+        "assetlinks_sha256": sha256(self.ASSETLINKS).hexdigest(),
+        "assetlinks_dependency": {"owner": "host-tailscale-serve",
+            "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}}
+    config = {"version": 4, "profile": "readiness", "remote": remote}
+    baseline = keycloakctl_cli.canonical_json({
+        "target": {"tailscale_node_id": "node-1", "dns_name": remote["target_dns_name"],
+                   "ip_address": remote["target_ip"]},
+        "caddy_policy": {"tls": {"source": "tailscale-issued-https",
+            "certificate_ref": "tls/cert.pem", "private_key_ref": "tls/key.pem",
+            "directory_mode": "0700", "private_key_mode": "0600", "mount_mode": "read-only"}}})
+    serve_status = {"Web": {"ben-x260.tailca8b51.ts.net:443": {
+        "Handlers": {"/.well-known/assetlinks.json": {
+            "Proxy": "http://127.0.0.1:8080"}}}}}
+    commands = []
+    fail_probe = None
+    engine_latency = 15
+    timeouts = {}
+
+    def fake_run(arguments, **_kwargs):
+      command = arguments[-1]
+      commands.append(command)
+      timeouts[command] = _kwargs["timeout"]
+      if command == "podman info --format json" and engine_latency >= _kwargs["timeout"]:
+        raise subprocess.TimeoutExpired(arguments, _kwargs["timeout"], stderr=b"sensitive")
+      probe = {
+          "tailscale status --json": "identity",
+          "tailscale serve status --json": "serve-status",
+          "ss -H -ltn": "listeners",
+          "podman info --format json": "podman-info",
+      }.get(command)
+      if command.startswith("python3 -c "):
+        probe = "tls-source"
+      if fail_probe is not None and probe == fail_probe:
+        return subprocess.CompletedProcess(arguments, 1, stdout=b"", stderr=b"sensitive")
+      if command == "tailscale status --json":
+        output = keycloakctl_cli.canonical_json({"Self": {"ID": "node-1",
+            "DNSName": "ben-x260.tailca8b51.ts.net.", "TailscaleIPs": ["100.64.0.10"]}})
+      elif command == "tailscale serve status --json":
+        output = keycloakctl_cli.canonical_json(serve_status)
+      elif command == "ss -H -ltn":
+        output = b""
+      elif command == "podman info --format json":
+        output = keycloakctl_cli.canonical_json({"host": {"security": {"rootless": True}}})
+      elif command.startswith("python3 -c "):
+        output = keycloakctl_cli.canonical_json({"verified": True})
+      else:
+        output = b"tool version\\n"
+      return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr=b"")
+
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+          patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run)):
+      keycloakctl_cli.perform_preflight(
+          config, baseline, origin_adapter=adapter,
+          args=SimpleNamespace(allow_live=True))
+
+    self.assertIn("tailscale serve status --json", commands)
+    self.assertEqual(30, timeouts["podman info --format json"])
+    for command in ("tailscale status --json", "tailscale serve status --json", "ss -H -ltn"):
+      self.assertEqual(10, timeouts[command])
+    self.assertEqual([
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json",
+        self.ASSOCIATION_ORIGIN + "/admin/",
+        self.ASSOCIATION_ORIGIN + "/.well-known/assetlinks.json/extra",
+        self.ASSOCIATION_ORIGIN + "/health",
+        self.ASSOCIATION_ORIGIN + "/metrics"], adapter.calls)
+
+    engine_latency = 31
+    commands.clear()
+    with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+          patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run),
+          self.assertRaisesRegex(keycloakctl_cli.Rejected, r"podman-info \(timeout\)$") as failure):
+      keycloakctl_cli.perform_preflight(config, baseline, origin_adapter=Adapter(),
+                                       args=SimpleNamespace(allow_live=True))
+    self.assertNotIn("sensitive", str(failure.exception))
+    self.assertEqual(1, commands.count("podman info --format json"))
+    self.assertFalse(any(command.startswith("python3 -c ") for command in commands))
+
+    engine_latency = 0
+    for probe in ("identity", "serve-status", "listeners", "podman-info", "tls-source"):
+      with self.subTest(probe=probe):
+        fail_probe = probe
+        with (patch.object(keycloakctl_cli.shutil, "which", side_effect=lambda name: "/fake/" + name),
+              patch.object(keycloakctl_cli, "run_bounded_subprocess", side_effect=fake_run)):
+          with self.assertRaisesRegex(
+              keycloakctl_cli.Rejected, f"preflight SSH probe failed: {probe}"):
+            keycloakctl_cli.perform_preflight(
+                config, baseline, origin_adapter=Adapter(),
+                args=SimpleNamespace(allow_live=True))
 
   def test_v3_preflight_does_not_probe_service_tls_before_deployment(self):
     from hashlib import sha256

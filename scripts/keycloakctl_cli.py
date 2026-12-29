@@ -47,6 +47,7 @@ FULL_PROFILES = (*LOCAL_PROFILES, *LIVE_PROFILES)
 PROFILES = FULL_PROFILES
 MAX_JSON_BYTES = 8192
 MAX_REMOTE_OUTPUT_BYTES = 65536
+PYTHON_TEST_STAGE_TIMEOUT_SECONDS = 1800
 READINESS_DISCOVERY_ATTEMPTS = 40
 READINESS_DISCOVERY_INTERVAL_SECONDS = 3.0
 RESERVATIONS = (".keycloakctl", "run-ids")
@@ -96,7 +97,7 @@ PHASE_HELP = {
   "build": "package the provider, fetch and verify locked resolver inputs, then build the provider and test RP images",
   "test": "run acceptance checks and image smokes; Python checks fetch pinned prerequisites",
   "publish": "candidate-only: transfers the two pinned same-run image IDs and records exact target-manifest readback; live qualification remains open",
-  "deploy": "start the run-owned service on the verified target (v6 publishes only Caddy); requires --allow-live on this invocation",
+  "deploy": "start the run-owned service on the verified target (v6/v7 publish Caddy on :443/:8443; v8 publishes only :8443); requires --allow-live on this invocation",
   "configure": "stage the run-scoped realm/client from bound owner artifacts and create the teardown verifier; requires --allow-live on this invocation",
   "integration-test": "deferred/unavailable: qualification cases are not run by this candidate",
   "verify": "run-intent-bound readiness: read public OIDC discovery, then create a one-shot synthetic user in the run-owned realm and drive the real RP callback; policy denial gates remain inconclusive",
@@ -115,12 +116,52 @@ class Unavailable(Rejected):
   """An eligible phase which the foundation does not execute."""
 
 
+PUBLISH_DIAGNOSTICS = {
+    "target-identity": {"verification-failed"},
+    "local-image-save": {"start-failed", "missing-stdout", "command-failed", "timeout"},
+    "ssh-transfer": {"start-failed", "timeout", "authentication-expired", "remote-exit", "transport-failed"},
+    "target-image-load": {"command-failed"},
+    "target-image-readback": {"command-failed", "mismatch"},
+    "target-manifest": {"write-failed", "readback-failed"},
+    "publish-response": {"invalid", "mismatch"},
+    "publish-transfer": {"operation-failed"},
+}
+
+
+class PublishTransferFailure(Exception):
+  """A non-replayable publish failure with only fixed diagnostic fields."""
+
+  def __init__(self, stage: str, category: str, exit_code: int | None = None):
+    allowed = PUBLISH_DIAGNOSTICS.get(stage)
+    if (allowed is None or category not in allowed
+        or (exit_code is not None and
+            (type(exit_code) is not int or not 1 <= exit_code <= 255))):
+      stage, category, exit_code = "publish-transfer", "operation-failed", None
+    self.diagnostic: dict[str, str | int] = {"stage": stage, "category": category}
+    if exit_code is not None:
+      self.diagnostic["exit_code"] = exit_code
+    super().__init__("publish transfer failed")
+
+
 class OutputLimitExceeded(Exception):
   """A bounded subprocess emitted more data than the caller may parse."""
 
 
 class BuildPrerequisiteError(Exception):
   """A locked resolver input could not be materialized or verified."""
+
+  def __init__(self, step: str, returncode: int | None = None):
+    super().__init__()
+    self.step = step
+    self.returncode = returncode
+
+  def diagnostics(self) -> dict[str, str | int]:
+    result: dict[str, str | int] = {"step": self.step}
+    if isinstance(self.returncode, int) and 1 <= self.returncode <= 255:
+      result["returncode"] = self.returncode
+    else:
+      result["failure_kind"] = "exec-error"
+    return result
 
 
 class Parser(argparse.ArgumentParser):
@@ -150,6 +191,12 @@ def reject_number(_value):
 def parse_json(raw: bytes):
   return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_members,
                     parse_constant=reject_number, parse_float=reject_number)
+
+
+def parse_podman_info_json(raw: bytes):
+  """Parse Podman's standard info document without weakening artifact JSON."""
+  return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_members,
+                    parse_constant=reject_number, parse_float=Decimal)
 
 
 def read_regular(path: Path | str, *, dir_fd: int | None = None,
@@ -230,7 +277,11 @@ def validate_config(value, profile: str | None) -> None:
     rule = rules[name]
     if "$ref" in rule:
       rule = fields["remote"]["properties"]["target_ip"]
-    if "enum" in rule:
+    if name == "assetlinks_dependency":
+      if entry != {"owner": "host-tailscale-serve",
+                   "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}:
+        raise ValueError
+    elif "enum" in rule:
       if entry not in rule["enum"]:
         raise ValueError
     elif rule.get("type") == "boolean":
@@ -241,14 +292,20 @@ def validate_config(value, profile: str | None) -> None:
       raise ValueError
   version = value["version"]
   if version == 1 and ("proxy_topology" in remote or "assetlinks_origin" in remote
-                       or "assetlinks_sha256" in remote):
+                       or "assetlinks_sha256" in remote or "assetlinks_dependency" in remote):
     raise ValueError
-  if version in (2, 3) and "proxy_topology" not in remote:
+  if version in (2, 3, 4) and "proxy_topology" not in remote:
     raise ValueError
-  if version == 2 and ("assetlinks_origin" in remote or "assetlinks_sha256" in remote):
+  if version == 2 and ("assetlinks_origin" in remote or "assetlinks_sha256" in remote
+                       or "assetlinks_dependency" in remote):
     raise ValueError
-  if version == 3 and not {"proxy_topology", "public_origin", "rp_public_origin",
-                           "assetlinks_origin", "assetlinks_sha256"} <= remote.keys():
+  if version == 3 and (not {"proxy_topology", "public_origin", "rp_public_origin",
+                            "assetlinks_origin", "assetlinks_sha256"} <= remote.keys()
+                       or "assetlinks_dependency" in remote):
+    raise ValueError
+  if version == 4 and not {"proxy_topology", "public_origin", "rp_public_origin",
+                           "assetlinks_origin", "assetlinks_sha256",
+                           "assetlinks_dependency"} <= remote.keys():
     raise ValueError
   if ("proxy_topology" in remote
       and {"target_ip", "proxy_ip"} <= remote.keys()):
@@ -258,7 +315,7 @@ def validate_config(value, profile: str | None) -> None:
   if ("public_origin" in remote and "rp_public_origin" in remote
       and remote["public_origin"] != remote["rp_public_origin"]):
     raise ValueError
-  if version == 3:
+  if version in (3, 4):
     service = urlsplit(remote["public_origin"])
     rp_service = urlsplit(remote["rp_public_origin"])
     association = urlsplit(remote["assetlinks_origin"])
@@ -317,11 +374,15 @@ def validate_artifact_bytes(baseline_raw: bytes, projection_raw: bytes,
       raise ValueError
     remote = config.get("remote", {})
     route = baseline["route"]
-    if config["version"] == 3:
-      # The baseline and run config must bind both distinct HTTPS origins and
-      # the exact path boundary adopted for the private Caddy route. Runtime
-      # config v1/v2 retain their historical validation semantics.
-      if (route["assetlinks_origin"] != remote["assetlinks_origin"]
+    if config["version"] in (3, 4):
+      # The split-origin and Serve-backed configurations bind the same exact
+      # HTTPS route inputs; v4 additionally requires its persistent Serve pin.
+      if ((config["version"] == 4 and baseline.get("schema_version") != 4)
+          or (config["version"] == 3 and baseline.get("schema_version") == 4)
+          or (config["version"] == 4 and remote.get("assetlinks_dependency") != {
+              "owner": "host-tailscale-serve", "mode": "persistent-read-only",
+              "run_owned_caddy": "forbidden"})
+          or route["assetlinks_origin"] != remote["assetlinks_origin"]
           or route["assetlinks_path"] != "/.well-known/assetlinks.json"
           or route["service_path_allowlist"] != ["/realms/", "/rp/callback"]):
         raise ValueError
@@ -425,7 +486,7 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
     if (type(plan) is not dict or type(config) is not dict
         or config.get("profile") != profile or plan["profile"] != profile
         or type(plan["schema_version"]) is not int
-        or plan["schema_version"] not in (1, 2, 3, 4, 5, 6)
+        or plan["schema_version"] not in (1, 2, 3, 4, 5, 6, 7, 8)
         or plan["scope"] != "local-only"
         or plan["operations"] != ["local-preflight", "local-build", "local-test"]
         or (plan["schema_version"] == 1 and ("planned_remote_operations" in plan or "remote_operations" in plan))
@@ -435,7 +496,7 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
         or (plan["schema_version"] == 3 and
             (profile not in LIVE_PROFILES or plan.get("planned_remote_operations") != ["publish", "deploy"]
              or "window" in plan or "remote_operations" in plan))
-        or (plan["schema_version"] in (4, 5, 6) and
+        or (plan["schema_version"] in (4, 5, 6, 7, 8) and
             (profile not in LIVE_PROFILES
              or plan.get("remote_operations") not in ([], list(REMOTE_OPERATIONS_BY_PROFILE[profile]))
              or plan.get("cleanup_operations") != list(CLEANUP_OPERATIONS)
@@ -470,14 +531,15 @@ def validate_run_plan_bytes(plan_raw: bytes, profile: str,
       resolved["window"] = plan["window"]
     if plan["schema_version"] in (2, 3):
       resolved["planned_remote_operations"] = plan["planned_remote_operations"]
-    if plan["schema_version"] in (4, 5, 6):
+    if plan["schema_version"] in (4, 5, 6, 7, 8):
       resolved["remote_operations"] = plan["remote_operations"]
       resolved["cleanup_operations"] = plan["cleanup_operations"]
     if "helper_jar_sha256" in plan:
       resolved["helper_jar_sha256"] = plan["helper_jar_sha256"]
-    if plan["schema_version"] == 6:
+    if plan["schema_version"] in (6, 7, 8):
       resolved["caddy_image_id"] = plan["caddy_image_id"]
-      template = read_bounded_regular(ROOT / "config/keycloakctl/caddyfile.template", 65536)
+      template_name = "caddyfile.v8.template" if plan["schema_version"] == 8 else "caddyfile.template"
+      template = read_bounded_regular(ROOT / "config/keycloakctl" / template_name, 65536)
       resolved.update(resolve_run_intent_v6_bindings(
           baseline, config, plan, template, baseline["caddy_policy"]["template_sha256"]))
     return resolved
@@ -495,13 +557,15 @@ def verify_local_caddy_image_policy(image_id: str, policy: dict) -> None:
     if (type(reference) is not str or type(digest) is not str
         or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None):
       raise ValueError
+    repository = reference.rsplit(":", 1)[0] if ":" in reference.rsplit("/", 1)[-1] else reference
+    expected_repo_digest = f"{repository}@{digest}"
     inspected = json.loads(local_command("podman", ["image", "inspect", image_id],
         max_output_bytes=1024 * 1024, timeout=20))
     if (type(inspected) is not list or len(inspected) != 1
         or type(inspected[0]) is not dict
         or normalize_image_id(inspected[0].get("Id")) != normalize_image_id(image_id)
         or type(inspected[0].get("RepoDigests")) is not list
-        or f"{reference}@{digest}" not in inspected[0]["RepoDigests"]):
+        or expected_repo_digest not in inspected[0]["RepoDigests"]):
       raise ValueError
   except Exception:
     raise Rejected("Caddy image does not match the approved baseline digest") from None
@@ -518,14 +582,22 @@ def resolve_run_intent_v6_bindings(baseline: dict, config: dict, plan: dict,
     route = baseline["route"]
     remote = config["remote"]
     image_id = plan["caddy_image_id"]
-    if (type(plan.get("schema_version")) is not int or plan["schema_version"] != 6
+    version8 = plan.get("schema_version") == 8
+    expected_config_version = 4 if version8 else 3
+    serve_dependency = {"owner": "host-tailscale-serve",
+                        "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}
+    if (type(plan.get("schema_version")) is not int or plan["schema_version"] not in (6, 7, 8)
         or type(image_id) is not str
         or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
         or policy["image_reference"] != "docker.io/library/caddy:2.11.9"
         or re.fullmatch(r"sha256:[0-9a-f]{64}", policy["image_digest"]) is None
         or policy["network_scope"] != "run-scoped-private-podman-network"
         or policy["host_binding"] != "target-tailscale-ip"
-        or policy["published_ports"] != [443, 8443]
+        or policy["published_ports"] != ([8443] if version8 else [443, 8443])
+        or (version8 and (baseline.get("schema_version") != 4
+                          or config.get("version") != expected_config_version
+                          or remote.get("assetlinks_dependency") != serve_dependency))
+        or (not version8 and baseline.get("schema_version") not in (None, 3))
         or policy["backend_host_ports"] is not False
         or type(tls) is not dict
         or set(tls) != {"source", "certificate_ref", "private_key_ref",
@@ -542,7 +614,7 @@ def resolve_run_intent_v6_bindings(baseline: dict, config: dict, plan: dict,
         or type(route.get("public_origin")) is not str
         or type(remote.get("assetlinks_sha256")) is not str
         or re.fullmatch(r"[0-9a-f]{64}", remote["assetlinks_sha256"]) is None
-        or type(config.get("version")) is not int or config["version"] != 3):
+        or type(config.get("version")) is not int or config["version"] != expected_config_version):
       raise ValueError
     verify_local_caddy_image_policy(image_id, policy)
     service_url = urlsplit(route["public_origin"].removesuffix("/"))
@@ -558,8 +630,10 @@ def resolve_run_intent_v6_bindings(baseline: dict, config: dict, plan: dict,
         or association_url.username is not None or association_url.password is not None):
       raise ValueError
     from scripts import issue74_caddyfile
-    rendered = issue74_caddyfile.render_caddyfile(
-        template_bytes, template_sha256, service_url.hostname)
+    rendered = (issue74_caddyfile.render_caddyfile_v8(
+        template_bytes, template_sha256, service_url.hostname) if version8 else
+        issue74_caddyfile.render_caddyfile(
+            template_bytes, template_sha256, service_url.hostname))
     if (template_sha256 != policy["template_sha256"]
         or service_url.hostname != association_url.hostname):
       raise ValueError
@@ -572,9 +646,12 @@ def resolve_run_intent_v6_bindings(baseline: dict, config: dict, plan: dict,
             "network_scope": "run-scoped-private-podman-network",
             "caddy": {"host_ip": target["ip_address"],
                       "host_binding": "target-tailscale-ip",
-                      "published_ports": [443, 8443]},
+                      "published_ports": [8443] if version8 else [443, 8443]},
             "backends": {"host_published_ports": []},
         },
+        **({"assetlinks_dependency": {"owner": "host-tailscale-serve",
+              "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}}
+           if version8 else {}),
     }
   except Exception:
     raise Rejected("invalid v6 run-intent bindings") from None
@@ -590,7 +667,7 @@ def validate_run_intent_document(intent: dict) -> None:
         schema, format_checker=strict_intent_format_checker(jsonschema))
     if list(validator.iter_errors(intent)):
       raise ValueError
-    if (type(intent) is dict and intent.get("schema_version") == 6
+    if (type(intent) is dict and intent.get("schema_version") in (6, 7, 8)
         and intent.get("run_topology", {}).get("caddy", {}).get("host_ip")
         != intent.get("target", {}).get("ip_address")):
       raise ValueError
@@ -644,6 +721,40 @@ def write_exclusive(directory: int, name: str, data: bytes) -> None:
     output.flush()
     os.fsync(output.fileno())
   os.fsync(directory)
+
+
+def persist_teardown_result(state: dict, intent_sha256: str, result: dict) -> dict:
+  """Persist and read back a bounded, sanitized teardown result."""
+  required_resources = {"keycloak-container", "rp-container", "caddy-container",
+                       "network", "keycloak-data-volume", "podman-secret"}
+  if (type(result) is not dict
+      or set(result) != {"status", "method", "resources"}
+      or result.get("status") != "verified-absent"
+      or result.get("method") != "read-only-inventory"
+      or type(result.get("resources")) is not dict
+      or set(result["resources"]) != required_resources
+      or any(value != "absent" for value in result["resources"].values())):
+    raise Rejected("teardown result invalid")
+  receipt = {"version": 1, "run_id": state["run_id"],
+             "intent_sha256": intent_sha256, "status": result["status"],
+             "method": result["method"], "resources": dict(result["resources"])}
+  raw = canonical_json(receipt)
+  try:
+    with open_directory((*RUNS, state["run_id"])) as directory:
+      try:
+        write_exclusive(directory, "teardown-result.json", raw)
+      except FileExistsError:
+        if read_regular("teardown-result.json", dir_fd=directory,
+                        expected_mode=0o600) != raw:
+          raise Rejected("teardown result readback conflict") from None
+      if read_regular("teardown-result.json", dir_fd=directory,
+                      expected_mode=0o600) != raw:
+        raise Rejected("teardown result readback conflict")
+  except Rejected:
+    raise
+  except (OSError, ValueError, RecursionError):
+    raise Rejected("teardown result could not be persisted") from None
+  return receipt
 
 
 def replace_regular_atomic(directory: int, name: str, data: bytes) -> None:
@@ -756,8 +867,13 @@ def checked_run(args) -> tuple[dict, dict | None]:
           and sha256(canonical_json(config)).hexdigest() == state["config_sha256"]):
         config_digest = state["config_sha256"]
     else:
-      config = load_config(args.config, state["profile"])
-      config_digest = sha256(canonical_json(config)).hexdigest()
+      config, config_raw = load_config_source(args.config, state["profile"])
+      config_digest = sha256(config_raw).hexdigest()
+      if (config_digest != state["config_sha256"]
+          and sha256(canonical_json(config)).hexdigest() == state["config_sha256"]):
+        config_raw = canonical_json(config)
+        config_digest = state["config_sha256"]
+      args.config_raw = config_raw
     if config_digest != state["config_sha256"]:
       raise Rejected("run configuration readback conflict")
   return state, config
@@ -778,7 +894,7 @@ def publish_target_and_intent(state: dict, config: dict,
     if type(intent) is not dict or type(source) is not dict:
       raise ValueError
     schema_version = intent.get("schema_version")
-    if schema_version in (4, 5, 6):
+    if schema_version in (4, 5, 6, 7, 8):
       if ("remote_operations" not in intent or "cleanup_operations" not in intent
           or "planned_remote_operations" in intent):
         raise ValueError
@@ -801,10 +917,16 @@ def publish_target_and_intent(state: dict, config: dict,
       bindings["cleanup_operations"] = intent["cleanup_operations"]
     if "helper_jar_sha256" in intent:
       bindings["helper_jar_sha256"] = intent["helper_jar_sha256"]
-    if schema_version == 6:
+    if schema_version in (6, 7):
       for field in ("caddy_image_id", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls", "run_topology"):
         bindings[field] = intent[field]
-    validate_persisted_full_intent(state, bindings)
+    elif schema_version == 8:
+      for field in ("caddy_image_id", "caddyfile_sha256", "caddy_tls", "run_topology", "assetlinks_dependency"):
+        bindings[field] = intent[field]
+    validate_persisted_full_intent(
+        state, bindings,
+        allow_source_drift_for_teardown=(operation == "teardown"
+                                         and state["profile"] == "readiness"))
     marker_expected = canonical_json({"version": 1, "run_id": state["run_id"],
         "intent_sha256": sha256(raw).hexdigest(),
         "source_manifest_sha256": sha256(source_raw).hexdigest()})
@@ -819,13 +941,13 @@ def publish_target_and_intent(state: dict, config: dict,
     if (marker != marker_expected
         or intent["run_id"] != state["run_id"]
         or intent["status"] != "verified" or intent["scope"] != "local-only"
-        or intent.get("schema_version") not in (2, 3, 4, 5, 6)
+        or intent.get("schema_version") not in (2, 3, 4, 5, 6, 7, 8)
         or (intent.get("schema_version") in (2, 3) and operation not in intent.get("planned_remote_operations", []))
-        or (intent.get("schema_version") in (4, 5, 6) and
+        or (intent.get("schema_version") in (4, 5, 6, 7, 8) and
             ((operation == "teardown" and intent.get("cleanup_operations") != list(CLEANUP_OPERATIONS))
              or (operation != "teardown"
                  and operation not in intent.get("remote_operations", []))))
-        or (intent.get("schema_version") in (4, 5, 6) and
+        or (intent.get("schema_version") in (4, 5, 6, 7, 8) and
             (intent.get("remote_operations") not in ([], list(REMOTE_OPERATIONS_BY_PROFILE[intent["profile"]]))
              or intent.get("cleanup_operations") != list(CLEANUP_OPERATIONS)
              ))
@@ -875,7 +997,7 @@ def validate_sealed_preflight_scope(state: dict, config: dict | None) -> None:
     intent = parse_json(intent_raw)
     if type(intent) is not dict:
       raise ValueError
-    if intent.get("schema_version") in (4, 5):
+    if intent.get("schema_version") in (4, 5, 6, 7, 8):
       publish_target_and_intent(state, config or {}, operation="preflight")
     elif intent.get("schema_version") not in (1, 2, 3):
       raise ValueError
@@ -912,7 +1034,7 @@ def issue74_target_adapter(args, operation: str, state: dict | None = None,
       state, config, operation=operation)
   validate_plan_config_binding(intent, config)
   schema_version = intent.get("schema_version")
-  supported = (schema_version == 6 and operation in ("deploy", "configure", "verify-readiness", "teardown")) or (schema_version == 5 and operation == "teardown")
+  supported = (schema_version in (6, 7, 8) and operation in ("deploy", "configure", "verify-readiness", "teardown")) or (schema_version == 5 and operation == "teardown")
   if not supported:
     raise Rejected(f"{operation} requires a schema-v6 run-intent")
   if operation == "teardown":
@@ -923,24 +1045,29 @@ def issue74_target_adapter(args, operation: str, state: dict | None = None,
   if factory is not None:
     return factory(args, operation)
   caddyfile_bytes = assetlinks_bytes = None
-  if schema_version == 6 and operation != "teardown":
+  if schema_version in (6, 7, 8) and operation != "teardown":
     try:
-      assetlinks_path = getattr(args, "assetlinks", None)
-      if not assetlinks_path:
-        raise ValueError
-      assetlinks_bytes = read_bounded_regular(assetlinks_path, 16384)
-      if sha256(assetlinks_bytes).hexdigest() != intent["assetlinks_sha256"]:
-        raise ValueError
-      template_bytes = read_bounded_regular(
-          ROOT / "config/keycloakctl/caddyfile.template", 65536)
+      if schema_version != 8:
+        assetlinks_path = getattr(args, "assetlinks", None)
+        if assetlinks_path:
+          assetlinks_bytes = read_bounded_regular(assetlinks_path, 16384)
+        else:
+          with open_directory((*RUNS, state["run_id"])) as run_directory:
+            assetlinks_bytes = read_regular("assetlinks.json", dir_fd=run_directory,
+                                            expected_mode=0o600)
+        if sha256(assetlinks_bytes).hexdigest() != intent["assetlinks_sha256"]:
+          raise ValueError
+      template_path = (ROOT / "config/keycloakctl/caddyfile.v8.template" if schema_version == 8
+                       else ROOT / "config/keycloakctl/caddyfile.template")
+      template_bytes = read_bounded_regular(template_path, 65536)
       from scripts import issue74_caddyfile
       hostname = urlsplit(config["remote"]["public_origin"]).hostname
-      caddyfile_bytes = issue74_caddyfile.render_caddyfile(
-          template_bytes, sha256(template_bytes).hexdigest(), hostname)
+      render = issue74_caddyfile.render_caddyfile_v8 if schema_version == 8 else issue74_caddyfile.render_caddyfile
+      caddyfile_bytes = render(template_bytes, sha256(template_bytes).hexdigest(), hostname)
       if sha256(caddyfile_bytes).hexdigest() != intent["caddyfile_sha256"]:
         raise ValueError
     except Exception:
-      raise Rejected("v6 Caddy artifacts do not match the sealed run-intent") from None
+      raise Rejected("Caddy artifacts do not match the sealed run-intent") from None
   baseline_raw = None
   if operation == "configure":
     try:
@@ -962,11 +1089,12 @@ def issue74_target_adapter(args, operation: str, state: dict | None = None,
         provider_image_id=intent["provider_image_id"],
         rp_fixture_image_id=intent["rp_fixture_image_id"],
         bound_intent_sha256=intent_digest, baseline_raw=baseline_raw,
-        caddy_image_id=intent.get("caddy_image_id") if schema_version == 6 else None,
-        caddyfile_sha256=intent.get("caddyfile_sha256") if schema_version == 6 else None,
-        assetlinks_sha256=intent.get("assetlinks_sha256") if schema_version == 6 else None,
-        caddy_tls=intent.get("caddy_tls") if schema_version == 6 else None,
-        caddyfile_bytes=caddyfile_bytes, assetlinks_bytes=assetlinks_bytes)
+        caddy_image_id=intent.get("caddy_image_id") if schema_version in (6, 7, 8) else None,
+        caddyfile_sha256=intent.get("caddyfile_sha256") if schema_version in (6, 7, 8) else None,
+        assetlinks_sha256=intent.get("assetlinks_sha256") if schema_version in (6, 7) else None,
+        caddy_tls=intent.get("caddy_tls") if schema_version in (6, 7, 8) else None,
+        caddyfile_bytes=caddyfile_bytes, assetlinks_bytes=assetlinks_bytes,
+        caddy_intent_version=schema_version if schema_version in (6, 7, 8) else 7)
   except issue74_remote_adapter.RemoteOperationRejected:
     raise Rejected(f"{operation} target adapter configuration rejected") from None
 
@@ -983,7 +1111,7 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
   intent, _target, intent_digest = publish_target_and_intent(state, config, operation=operation)
   validate_plan_config_binding(intent, config)
   schema_version = intent.get("schema_version")
-  supported = (schema_version == 6 and operation in ("deploy", "configure", "verify-readiness", "teardown")) or (schema_version == 5 and operation == "teardown")
+  supported = (schema_version in (6, 7, 8) and operation in ("deploy", "configure", "verify-readiness", "teardown")) or (schema_version == 5 and operation == "teardown")
   if not supported:
     raise Rejected(f"{operation} requires a schema-v6 run-intent")
   if operation == "teardown":
@@ -991,14 +1119,13 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
       raise Rejected("teardown is not allowed by the run-intent")
   elif operation not in intent.get("remote_operations", []):
     raise Rejected(f"{operation} is not allowed by the run-intent")
-  intent_raw = b""
   if operation == "deploy":
     plan = execute_deploy_plan(state, config, args)
+    intent_raw = canonical_json(intent)
   else:
     if adapter is None:
       raise Unavailable(f"{operation} unavailable; target adapter is not implemented")
     from scripts import issue74_deploy_plan
-    intent_raw = b""
     with open_directory((*RUNS, state["run_id"])) as directory:
       intent_raw = read_regular("run-intent.json", dir_fd=directory, expected_mode=0o600)
     config_raw = getattr(args, "config_raw", None) or canonical_json(config)
@@ -1009,30 +1136,92 @@ def dispatch_issue74_target_operation(operation: str, state: dict, config: dict,
     raise Rejected("run-intent readback conflict")
   if operation == "deploy":
     try:
-      return issue74_target_lifecycle.deploy(intent, plan, state["run_id"], ROOT, adapter)
+      return issue74_target_lifecycle.deploy(
+          intent, plan, state["run_id"], ROOT, adapter, intent_raw=intent_raw)
     except issue74_target_lifecycle.LifecycleRejected as error:
-      raise Rejected(str(error)) from None
+      receipt = getattr(error, "startup_failure", None)
+      detail = str(error)
+      if receipt is not None:
+        filename = "startup-failure.json"
+        try:
+          if (receipt["run_id"] != state["run_id"] or receipt["intent_sha256"] != intent_digest):
+            raise ValueError
+          raw = canonical_json(receipt)
+          with open_directory((*RUNS, state["run_id"])) as directory:
+            try:
+              write_exclusive(directory, filename, raw)
+            except FileExistsError:
+              pass  # Never replace a prior failure observation.
+            if read_regular(filename, dir_fd=directory, expected_mode=0o600) != raw:
+              raise ValueError
+          detail += "; startup failure evidence saved to startup-failure.json"
+        except (OSError, ValueError, Rejected):
+          detail += "; startup failure evidence could not be verified on disk"
+      raise Rejected(detail) from None
   if operation == "configure":
     try:
       deployed = issue74_target_lifecycle.deployed_from_journal(
           intent, plan, state["run_id"], intent_raw, adapter)
       return issue74_target_lifecycle.configure(
-          intent, plan, state["run_id"], ROOT, adapter, deployed)
+          intent, plan, state["run_id"], ROOT, adapter, deployed,
+          intent_raw=intent_raw)
     except (issue74_target_lifecycle.LifecycleRejected,
             issue74_attempt_journal.JournalRejected) as error:
-      raise Rejected(str(error)) from None
+      receipt = getattr(error, "configure_failure", None)
+      detail = str(error)
+      if (type(receipt) is dict
+          and set(receipt) == {"version", "run_id", "intent_sha256", "step", "category"}
+          and receipt.get("version") == 1
+          and receipt.get("run_id") == state["run_id"]
+          and receipt.get("intent_sha256") == intent_digest
+          and receipt.get("step") in {
+              "input-validation", "deployed-state-readback", "journal-readback",
+              "realm-source-read", "realm-source-digest", "realm-config-stage",
+              "realm-config-readback", "client-source-read", "client-source-digest",
+              "client-config-stage", "client-config-readback",
+              "temporary-admin-account-readback", "admin-helper",
+              "deployment-record-persist"}
+          and receipt.get("category") == "operation-failed"):
+        try:
+          raw = canonical_json(receipt)
+          with open_directory((*RUNS, state["run_id"])) as directory:
+            try:
+              write_exclusive(directory, "configure-failure.json", raw)
+            except FileExistsError:
+              pass
+            if read_regular("configure-failure.json", dir_fd=directory,
+                            expected_mode=0o600) != raw:
+              raise ValueError
+          detail += "; configure failure evidence saved to configure-failure.json"
+        except (OSError, ValueError, Rejected):
+          detail += "; configure failure evidence could not be verified on disk"
+      raise Rejected(detail) from None
   if operation == "verify-readiness":
     return perform_readiness_verification(args, state, config, adapter)
   try:
-    if schema_version == 6:
-      return {"teardown": issue74_target_lifecycle.teardown_from_journal(
-          intent, plan, state["run_id"], ROOT, adapter)}
+    if schema_version in (6, 7, 8):
+      teardown = issue74_target_lifecycle.teardown_from_journal(
+          intent, plan, state["run_id"], ROOT, adapter, intent_raw=intent_raw)
+      if teardown is True:
+        inventory = adapter.read_teardown_absence_inventory(state["run_id"])
+        expected_resources = {"keycloak-container", "rp-container", "caddy-container",
+                              "network", "keycloak-data-volume", "podman-secret"}
+        if (type(inventory) is not dict
+            or inventory.get("run_private_directory_absent") is not True
+            or type(inventory.get("resources")) is not dict
+            or set(inventory["resources"]) != expected_resources
+            or any(value != "absent" for value in inventory["resources"].values())):
+          raise Rejected("teardown absence readback unresolved")
+        teardown = {"status": "verified-absent", "method": "read-only-inventory",
+                    "resources": dict(inventory["resources"])}
+      return {"teardown": teardown}
     record = getattr(adapter, "read_ownership_record", lambda _run_id: None)(state["run_id"])
     if record is None:
       return {"teardown": issue74_target_lifecycle.teardown_from_journal(
-          intent, plan, state["run_id"], ROOT, adapter)}
+          intent, plan, state["run_id"], ROOT, adapter, intent_raw=intent_raw)}
     return {"teardown": issue74_target_lifecycle.teardown(
-        intent, plan, state["run_id"], ROOT, adapter, record)}
+        intent, plan, state["run_id"], ROOT, adapter, record,
+        intent_raw=intent_raw)}
   except (issue74_target_lifecycle.LifecycleRejected,
           issue74_attempt_journal.JournalRejected) as error:
     raise Rejected(str(error)) from None
@@ -1045,8 +1234,8 @@ def execute_deploy_plan(state: dict, config: dict | None, args) -> dict:
   intent, _target, intent_sha256 = publish_target_and_intent(
       state, config, operation="deploy")
   validate_plan_config_binding(intent, config)
-  if intent.get("schema_version") != 6:
-    raise Rejected("deploy requires a schema-v6 run-intent")
+  if intent.get("schema_version") not in (6, 7, 8):
+    raise Rejected("deploy requires a schema-v6/v7/v8 run-intent")
   if "deploy" not in intent.get("remote_operations", []):
     raise Rejected("deploy is not allowed by the sealed run-intent operation allowlist")
   try:
@@ -1129,6 +1318,9 @@ def read_existing(name, expected, directory_fd):
     if raw != expected: raise RuntimeError()
     return raw
   finally: os.close(fd)
+stage = "target-identity"
+diagnostic_category = "verification-failed"
+exit_code = None
 try:
   if (re.fullmatch(r"[0-9a-f]{32}", run_id) is None
       or component not in ("provider", "rp-fixture", "caddy")
@@ -1140,7 +1332,9 @@ try:
       or scope != "local-only"
       or target_ref != "decent-keycloak:publish-" + run_id + "-" + component): raise RuntimeError()
   identity = run(["tailscale", "status", "--json"])
-  if identity.returncode: raise RuntimeError()
+  if identity.returncode:
+    exit_code = identity.returncode
+    raise RuntimeError()
   expected_ip = str(ipaddress.ip_address(target_ip))
   status = json.loads(identity.stdout)
   self_status = status.get("Self") if type(status) is dict else None
@@ -1153,8 +1347,14 @@ try:
   if (observed_node_id != expected_node_id or type(observed_dns) is not str
       or observed_dns.rstrip(".").lower() != target_dns.rstrip(".").lower()
       or expected_ip not in observed_ips): raise RuntimeError()
+  stage = "target-image-load"
+  diagnostic_category = "command-failed"
   loaded = run(["podman", "load"])
-  if loaded.returncode: raise RuntimeError()
+  if loaded.returncode:
+    exit_code = loaded.returncode
+    raise RuntimeError()
+  stage = "target-image-readback"
+  diagnostic_category = "mismatch"
   inspect(image_id)
   record = {"component": component, "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
       "intent_sha256": intent_sha256, "run_id": run_id, "scope": scope,
@@ -1162,6 +1362,8 @@ try:
           "ip_address": target_ip, "os_account": target_user},
       "target_ref": target_ref, "version": 1}
   expected = canonical(record)
+  stage = "target-manifest"
+  diagnostic_category = "write-failed"
   directory_fd = open_secure_directory(manifest_directory())
   name = run_id + "-" + component + ".json"
   temporary = name + ".tmp-" + secrets.token_hex(16)
@@ -1183,9 +1385,11 @@ try:
       try:
         os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
       except FileExistsError:
+        diagnostic_category = "readback-failed"
         read_existing(name, expected, directory_fd)
       else:
         os.fsync(directory_fd)
+      diagnostic_category = "readback-failed"
       if read_existing(name, expected, directory_fd) != expected: raise RuntimeError()
     finally:
       if temporary_created:
@@ -1198,7 +1402,10 @@ try:
   print(json.dumps({"ok": True, "image_id": image_id, "manifest": name,
       "manifest_record": record}, sort_keys=True))
 except Exception:
-  print(json.dumps({"ok": False, "category": "image_transfer_failed"}, sort_keys=True))
+  diagnostic = {"stage": stage, "category": diagnostic_category}
+  if type(exit_code) is int and 1 <= exit_code <= 255:
+    diagnostic["exit_code"] = exit_code
+  print(json.dumps({"ok": False, "diagnostic": diagnostic}, sort_keys=True))
   sys.exit(2)
 """
 
@@ -1213,11 +1420,16 @@ def verify_publish_target_peer(target_node_id: str, target_dns: str,
     peers = status.get("Peer") if type(status) is dict else None
     if type(peers) is not dict:
       raise ValueError
+    self_status = status.get("Self")
+    if type(self_status) is dict and self_status.get("Expired") is True:
+      raise PublishTransferFailure("ssh-transfer", "authentication-expired")
     matches = [peer for peer in peers.values()
                if type(peer) is dict and peer.get("ID") == target_node_id]
     if len(matches) != 1:
       raise ValueError
     peer = matches[0]
+    if peer.get("Expired") is True:
+      raise PublishTransferFailure("ssh-transfer", "authentication-expired")
     peer_dns = peer.get("DNSName")
     peer_ips = peer.get("TailscaleIPs")
     if (peer.get("Online") is not True or type(peer_dns) is not str
@@ -1229,6 +1441,34 @@ def verify_publish_target_peer(target_node_id: str, target_dns: str,
     return str(expected_ip)
   except (Rejected, ValueError, TypeError, AttributeError, RecursionError):
     raise Rejected("publish target identity check failed") from None
+
+
+def _validated_publish_diagnostic(value: object) -> dict | None:
+  if type(value) is not dict or set(value) not in (
+      {"stage", "category"}, {"stage", "category", "exit_code"}):
+    return None
+  stage, category = value.get("stage"), value.get("category")
+  if (type(stage) is not str or type(category) is not str
+      or stage not in PUBLISH_DIAGNOSTICS
+      or category not in PUBLISH_DIAGNOSTICS[stage]):
+    return None
+  if "exit_code" in value and (
+      type(value["exit_code"]) is not int or not 1 <= value["exit_code"] <= 255):
+    return None
+  return dict(value)
+
+
+def _remote_publish_failure(output: bytes) -> PublishTransferFailure | None:
+  try:
+    value = parse_json(output.strip().splitlines()[-1])
+    if type(value) is not dict or set(value) != {"ok", "diagnostic"} or value["ok"] is not False:
+      return None
+    diagnostic = _validated_publish_diagnostic(value["diagnostic"])
+    if diagnostic is None:
+      return None
+    return PublishTransferFailure(**diagnostic)
+  except Exception:
+    return None
 
 
 def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
@@ -1256,37 +1496,62 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
       or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", target_user) is None
       or target != f"{target_user}@{target_dns}"):
     raise Rejected("publish context invalid")
-  ssh_host = verify_publish_target_peer(target_node_id, target_dns, target_ip)
+  try:
+    ssh_host = verify_publish_target_peer(target_node_id, target_dns, target_ip)
+  except PublishTransferFailure:
+    raise
+  except Exception:
+    raise PublishTransferFailure("target-identity", "verification-failed") from None
   ssh_target = f"{target_user}@{ssh_host}"
   remote_command = shlex.join(["python3", "-c", PUBLISH_REMOTE_HELPER, image_id, run_id, component, target_ref,
       intent_sha256, target_dns, target_user, scope, target_node_id, target_ip])
   save = remote = None
+  failure_stage = "local-image-save"
+  failure_category = "start-failed"
   try:
-    # Use the immutable ID, not a named source ref; podman load restores archive names as tags.
     save = subprocess.Popen(["podman", "save", "--format", "oci-archive", image_id],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if save.stdout is None:
-      raise RuntimeError
-    remote = subprocess.Popen(["tailscale", "ssh", ssh_target, remote_command],
-        stdin=save.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+      raise PublishTransferFailure("local-image-save", "missing-stdout")
+    failure_stage = "ssh-transfer"
+    failure_category = "start-failed"
+    failure_category = "timeout"
+    transfer = run_bounded_subprocess(
+        ["tailscale", "ssh", ssh_target, remote_command], timeout=900,
+        stdout_limit=MAX_REMOTE_OUTPUT_BYTES, stderr_limit=4096, stdin=save.stdout)
     save.stdout.close()
-    output, _ = remote.communicate(timeout=900)
-    if remote.returncode != 0:
-      raise RuntimeError
+    output = transfer.stdout
+    if transfer.returncode != 0:
+      remote_failure = _remote_publish_failure(output)
+      if remote_failure is not None:
+        raise remote_failure
+      code = transfer.returncode
+      raise PublishTransferFailure("ssh-transfer", "remote-exit",
+          code if type(code) is int and 1 <= code <= 255 else None)
+    failure_stage = "local-image-save"
+    failure_category = "timeout"
     save_status = save.wait(timeout=30)
     if save_status != 0:
-      raise RuntimeError
-    response = parse_json(output.strip().splitlines()[-1])
+      code = save_status if type(save_status) is int else None
+      raise PublishTransferFailure("local-image-save", "command-failed",
+          code if type(code) is int and 1 <= code <= 255 else None)
+    failure_stage = "publish-response"
+    failure_category = "invalid"
+    try:
+      response = parse_json(output.strip().splitlines()[-1])
+    except Exception:
+      raise PublishTransferFailure("publish-response", "invalid") from None
     expected_record = {"component": component, "document_type": "decent-keycloak-publish-reference",
         "image_id": image_id, "intent_sha256": intent_sha256, "run_id": run_id,
         "scope": scope, "target": {"tailscale_node_id": target_node_id,
             "dns_name": target_dns, "ip_address": target_ip, "os_account": target_user},
         "target_ref": target_ref, "version": 1}
-    if response != {"ok": True, "image_id": image_id, "manifest": manifest_name,
-        "manifest_record": expected_record}:
-      raise RuntimeError
+    failure_category = "mismatch"
+    if response != {"ok": True, "image_id": image_id,
+        "manifest": manifest_name, "manifest_record": expected_record}:
+      raise PublishTransferFailure("publish-response", "mismatch")
     return response
-  except BaseException:
+  except BaseException as error:
     for process in (remote, save):
       if process is not None and process.poll() is None:
         process.kill()
@@ -1294,7 +1559,14 @@ def transfer_publish_image(target: str, image_id: str, target_ref: str, *,
           process.communicate()
         except Exception:
           pass
-    raise
+    if isinstance(error, PublishTransferFailure) or not isinstance(error, Exception):
+      raise
+    if isinstance(error, subprocess.TimeoutExpired):
+      raise PublishTransferFailure(failure_stage, "timeout") from None
+    if isinstance(error, OSError):
+      raise PublishTransferFailure(failure_stage,
+          "transport-failed" if failure_stage == "ssh-transfer" else failure_category) from None
+    raise PublishTransferFailure("publish-transfer", "operation-failed") from None
   finally:
     if save is not None and save.poll() is None:
       save.kill()
@@ -1315,7 +1587,7 @@ def read_publish_attempt(state: dict, intent: dict, intent_sha256: str,
     image_id = bundle["records"][component]["image_id"]
     expected_images[component] = {"image_id": image_id,
         "target_ref": f"decent-keycloak:publish-{run_id}-{component}"}
-  if intent.get("schema_version") == 6:
+  if intent.get("schema_version") in (6, 7, 8):
     expected_images["caddy"] = {"image_id": intent["caddy_image_id"],
         "target_ref": f"decent-keycloak:publish-{run_id}-caddy"}
   expected = {"version": 1, "run_id": run_id, "intent_sha256": intent_sha256,
@@ -1339,6 +1611,11 @@ def read_publish_attempt(state: dict, intent: dict, intent_sha256: str,
           or image_state.get("status") not in ("attempted", "verified")):
         raise ValueError
       expected_keys = {"image_id", "target_ref", "status"}
+      if image_state["status"] == "attempted" and "diagnostic" in image_state:
+        diagnostic = _validated_publish_diagnostic(image_state["diagnostic"])
+        if diagnostic != image_state["diagnostic"]:
+          raise ValueError
+        expected_keys.add("diagnostic")
       if image_state["status"] == "verified":
         expected_keys.add("readback")
         record = {"component": component, "document_type": "decent-keycloak-publish-reference",
@@ -1401,7 +1678,7 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
       **({"cleanup_operations": intent["cleanup_operations"]} if "cleanup_operations" in intent else {})})
   attempt = read_publish_attempt(state, intent, intent_sha256, bundle)
   images = attempt["images"]
-  components = ("provider", "rp-fixture", *(('caddy',) if intent.get("schema_version") == 6 else ()))
+  components = ("provider", "rp-fixture", *(('caddy',) if intent.get("schema_version") in (6, 7, 8) else ()))
   for component in components:
     entry = images.get(component)
     if entry is not None and entry["status"] == "attempted":
@@ -1424,8 +1701,17 @@ def perform_publish(args, state: dict, config: dict | None) -> None:
           target_user=intent["target"]["os_account"],
           target_node_id=intent["target"]["tailscale_node_id"],
           target_ip=intent["target"]["ip_address"], scope=intent["scope"])
-    except Exception:
-      raise Rejected("publish transfer failed; outcome unresolved") from None
+    except Exception as error:
+      diagnostic = (error.diagnostic if isinstance(error, PublishTransferFailure)
+                    else {"stage": "publish-transfer", "category": "operation-failed"})
+      diagnostic = _validated_publish_diagnostic(diagnostic)
+      if diagnostic is None:
+        diagnostic = {"stage": "publish-transfer", "category": "operation-failed"}
+      images[component]["diagnostic"] = diagnostic
+      persist_publish_attempt(state, attempt)
+      summary = (f"; stage={diagnostic['stage']} category={diagnostic['category']}" +
+                 (f" exit_code={diagnostic['exit_code']}" if "exit_code" in diagnostic else ""))
+      raise Rejected("publish transfer failed; outcome unresolved" + summary) from None
     expected_record = {"component": component,
         "document_type": "decent-keycloak-publish-reference", "image_id": image_id,
         "intent_sha256": intent_sha256, "run_id": state["run_id"], "scope": intent["scope"],
@@ -1539,14 +1825,16 @@ def guard_phase(phase: str, state: dict, config: dict | None) -> None:
     config_version = (config or {}).get("version")
     required = {"target_user", "target_dns_name", "target_ip", "proxy_ip",
                 "public_origin", "rp_public_origin"}
-    if config_version == 3:
+    if config_version in (3, 4):
       required |= {"assetlinks_origin", "assetlinks_sha256"}
+    if config_version == 4:
+      required.add("assetlinks_dependency")
     topology = remote.get("proxy_topology")
     invalid_topology = required <= remote.keys() and (
         (config_version == 1 and remote["target_ip"] == remote["proxy_ip"])
-        or (config_version in (2, 3) and topology == "same-host"
+        or (config_version in (2, 3, 4) and topology == "same-host"
             and remote["target_ip"] != remote["proxy_ip"])
-        or (config_version in (2, 3) and topology == "separate-host"
+        or (config_version in (2, 3, 4) and topology == "separate-host"
             and remote["target_ip"] == remote["proxy_ip"]))
     if (not required <= remote.keys() or remote.get("route_attested") is not True
         or invalid_topology
@@ -1645,7 +1933,7 @@ def verify_readiness_discovery(public_origin: str, adapter=None,
   require_live_invocation_authorization(phase, args)
   if (type(public_origin) is not str or len(public_origin) > 267
       or public_origin.endswith("/") or type(runtime_version) is not int
-      or runtime_version not in (1, 2, 3)):
+      or runtime_version not in (1, 2, 3, 4)):
     raise Rejected("verify readiness requires an operator-provided service origin")
   try:
     parsed = urlsplit(public_origin)
@@ -1655,9 +1943,9 @@ def verify_readiness_discovery(public_origin: str, adapter=None,
     raise Rejected("verify readiness requires an operator-provided service origin")
   if (parsed.scheme != "https" or not parsed.netloc or parsed.username is not None
       or parsed.password is not None or parsed.path or parsed.query or parsed.fragment
-      or (runtime_version == 3 and parsed.netloc != f"{parsed.hostname}:8443")):
+      or (runtime_version in (3, 4) and parsed.netloc != f"{parsed.hostname}:8443")):
     raise Rejected("verify readiness requires an operator-provided service origin")
-  if runtime_version == 3:
+  if runtime_version in (3, 4):
     if type(realm) is not str or re.fullmatch(r"r-[0-9a-f]{32}", realm) is None:
       raise Rejected("verify readiness requires the run-scoped realm")
     proxy_ip = require_tailnet_proxy_ip(proxy_ip)
@@ -1666,8 +1954,8 @@ def verify_readiness_discovery(public_origin: str, adapter=None,
     issuer = public_origin + "/keycloak/realms/master"
   url = issuer + "/.well-known/openid-configuration"
   if adapter is None:
-    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip if runtime_version == 3 else None)
-  elif (runtime_version == 3 and isinstance(adapter, ReadinessDiscoveryAdapter)
+    adapter = ReadinessDiscoveryAdapter(proxy_ip=proxy_ip if runtime_version in (3, 4) else None)
+  elif (runtime_version in (3, 4) and isinstance(adapter, ReadinessDiscoveryAdapter)
         and adapter.proxy_ip != proxy_ip):
     raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
   last_error = "readiness OIDC discovery unavailable"
@@ -1780,8 +2068,9 @@ def verify_readiness_assetlinks(origin: str, expected_sha256: str,
 def verify_readiness_denials(service_origin: str, association_origin: str,
                              adapter=None, *, args=None,
                              proxy_ip: str | None = None,
-                             phase: str = "verify readiness") -> None:
-  """Require non-contract ingress paths to be rejected by the Caddy routes."""
+                             phase: str = "verify readiness",
+                             include_service_origin: bool = True) -> None:
+  """Require non-contract ingress paths to be rejected by available routes."""
   require_live_invocation_authorization(phase, args)
   proxy_ip = require_tailnet_proxy_ip(proxy_ip)
   if adapter is None:
@@ -1789,13 +2078,13 @@ def verify_readiness_denials(service_origin: str, association_origin: str,
   elif (isinstance(adapter, ReadinessDiscoveryAdapter)
         and adapter.proxy_ip != proxy_ip):
     raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
-  probes = (
-      (service_origin, ("/admin/", "/realms/master",
-                        "/realms/master/.well-known/openid-configuration",
-                        "/health", "/metrics")),
-      (association_origin, ("/admin/", "/.well-known/assetlinks.json/extra",
-                            "/health", "/metrics")),
-  )
+  probes = []
+  if include_service_origin:
+    probes.append((service_origin, ("/admin/", "/realms/master",
+                                   "/realms/master/.well-known/openid-configuration",
+                                   "/health", "/metrics")))
+  probes.append((association_origin, ("/admin/", "/.well-known/assetlinks.json/extra",
+                                      "/health", "/metrics")))
   for origin, paths in probes:
     for path in paths:
       try:
@@ -1818,17 +2107,21 @@ def verify_readiness_origins(remote: dict, runtime_version: int, adapter=None, *
   """Check preflight TLS or post-config run-scoped v3 routes and Asset Links."""
   require_live_invocation_authorization(phase, args)
   if (type(remote) is not dict or type(runtime_version) is not int
-      or runtime_version not in (1, 2, 3)):
+      or runtime_version not in (1, 2, 3, 4)):
     raise Rejected("readiness requires a valid runtime configuration")
   service_origin = remote.get("public_origin")
   if type(service_origin) is not str:
     raise Rejected("readiness requires a service origin")
-  if runtime_version != 3:
+  if runtime_version not in (3, 4):
     if phase != "preflight":
       verify_readiness_discovery(service_origin, adapter,
                                  runtime_version=runtime_version, args=args,
                                  phase=phase)
     return
+  if runtime_version == 4 and remote.get("assetlinks_dependency") != {
+      "owner": "host-tailscale-serve", "mode": "persistent-read-only",
+      "run_owned_caddy": "forbidden"}:
+    raise Rejected("readiness requires the pinned host Serve dependency")
   association_origin = remote.get("assetlinks_origin")
   assetlinks_sha256 = remote.get("assetlinks_sha256")
   if type(association_origin) is not str or type(assetlinks_sha256) is not str:
@@ -1851,9 +2144,16 @@ def verify_readiness_origins(remote: dict, runtime_version: int, adapter=None, *
         and adapter.proxy_ip != proxy_ip):
     raise Rejected("v3 readiness adapter must be pinned to the configured tailnet proxy IPv4")
   if phase == "preflight":
+    if runtime_version == 4:
+      verify_readiness_assetlinks(association_origin, assetlinks_sha256, adapter,
+                                  args=args, proxy_ip=proxy_ip, phase=phase)
+      verify_readiness_denials(
+          service_origin, association_origin, adapter, args=args,
+          proxy_ip=proxy_ip, phase=phase,
+          include_service_origin=phase != "preflight")
     return
   if phase == "verify readiness":
-    verify_readiness_discovery(service_origin, adapter, runtime_version=3,
+    verify_readiness_discovery(service_origin, adapter, runtime_version=runtime_version,
                                realm=realm, args=args, proxy_ip=proxy_ip,
                                phase=phase)
     verify_readiness_assetlinks(association_origin, assetlinks_sha256, adapter,
@@ -1864,6 +2164,67 @@ def verify_readiness_origins(remote: dict, runtime_version: int, adapter=None, *
   raise Rejected("unsupported v3 readiness probe phase")
 
 
+def _readiness_failure_category(error: Exception) -> str:
+  """Project a readiness exception into a fixed, non-sensitive category."""
+  if type(error).__name__ == "LifecycleRejected":
+    return "deployed-state-unresolved"
+  if type(error).__name__ == "RemoteOperationRejected":
+    return "adapter-operation-failed"
+  if isinstance(error, TimeoutError):
+    return "timeout"
+  if isinstance(error, OSError):
+    return "transport-failed"
+  if isinstance(error, (ValueError, TypeError, KeyError, RecursionError)):
+    return "invalid-response"
+  return "operation-failed"
+
+
+def _readiness_failure_diagnostic(adapter):
+  """Keep only the helper's strict readiness substep and bounded facts."""
+  from scripts import issue74_admin_rest
+  value = getattr(adapter, "last_diagnostic", None)
+  projected = issue74_admin_rest.validate_readiness_login_failure(value)
+  if projected is None:
+    return None
+  diagnostic = {"stage": projected["stage"], "step": projected["step"],
+                "category": projected["category"]}
+  if "status" in projected:
+    diagnostic["http_status"] = projected["status"]
+  if "facts" in projected:
+    diagnostic["facts"] = dict(projected["facts"])
+  return diagnostic
+
+
+def _persist_readiness_failure(state: dict, intent_raw: bytes,
+                               step: str, error: Exception,
+                               diagnostic: dict | None = None) -> None:
+  allowed_steps = {
+      "ownership-record-read", "ownership-record-validation",
+      "network-readback", "deploy-plan-readback", "deployed-state-readback",
+      "origin-verification", "rp-login", "login-result-validation",
+      "readiness-record-persist",
+  }
+  if step not in allowed_steps:
+    step = "readiness-verification"
+  receipt = {"document_type": "keycloakctl-readiness-failure",
+      "schema_version": 2, "run_id": state["run_id"],
+      "intent_sha256": sha256(intent_raw).hexdigest(), "step": step,
+      "category": _readiness_failure_category(error)}
+  if diagnostic is not None:
+    receipt["diagnostic"] = diagnostic
+  raw = canonical_json(receipt)
+  with open_directory((*RUNS, state["run_id"])) as directory:
+    try:
+      write_exclusive(directory, "readiness-failure.json", raw)
+    except FileExistsError:
+      if read_regular("readiness-failure.json", dir_fd=directory,
+                      expected_mode=0o600) != raw:
+        raise Rejected("readiness failure record conflict") from None
+    if read_regular("readiness-failure.json", dir_fd=directory,
+                    expected_mode=0o600) != raw:
+      raise Rejected("readiness failure record readback conflict")
+
+
 def perform_readiness_verification(args, state: dict, config: dict, adapter) -> dict:
   """Exercise the owned RP route, but keep unadopted denial policies inconclusive."""
   require_live_invocation_authorization("verify readiness", args)
@@ -1872,8 +2233,9 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
   from scripts import issue74_target_lifecycle
   intent, _target, _digest = publish_target_and_intent(
       state, config, operation="verify-readiness")
-  if intent.get("schema_version") != 6:
-    raise Rejected("verify readiness requires a schema-v6 run-intent")
+  if intent.get("schema_version") not in (6, 7, 8):
+    raise Rejected("verify readiness requires a schema-v6/v7/v8 run-intent")
+  failure_step = "ownership-record-read"
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
       intent_raw = read_regular("run-intent.json", dir_fd=directory,
@@ -1885,33 +2247,50 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
         pass
       else:
         raise Rejected("readiness record already exists for this run")
+      try:
+        read_regular("readiness-failure.json", dir_fd=directory,
+                     expected_mode=0o600)
+      except FileNotFoundError:
+        pass
+      else:
+        raise Rejected("readiness failure record already exists for this run")
     record = adapter.read_ownership_record(state["run_id"])
     if record is None:
       raise ValueError
+    failure_step = "ownership-record-validation"
     issue74_deployment_record.validate_record(record, state["run_id"], intent_raw)
+    failure_step = "network-readback"
     network = adapter.read_resource_by_locator(
         "network", f"issue74-{state['run_id']}")
     if type(network) is not dict or type(network.get("id")) is not str:
       raise ValueError
+    failure_step = "deploy-plan-readback"
     config_raw = getattr(args, "config_raw", None) or canonical_json(config)
     plan = issue74_deploy_plan.read_plan(
         state["run_id"], intent_raw, config_raw, root=ROOT)
+    failure_step = "deployed-state-readback"
     deployed = issue74_target_lifecycle.deployed_from_journal(
         intent, plan, state["run_id"], intent_raw, adapter)
     remote = config.get("remote")
     if type(remote) is not dict:
       raise ValueError
     origin = remote.get("public_origin")
+    failure_step = "origin-verification"
     verify_readiness_origins(remote, config.get("version", 1), args=args,
                              phase="verify readiness",
                              realm="r-" + state["run_id"]
-                             if config.get("version") == 3 else None)
-    issuer_path = "/realms/r-" if config.get("version") == 3 else "/keycloak/realms/r-"
+                             if config.get("version") in (3, 4) else None)
+    issuer_path = ("/realms/r-" if config.get("version") in (3, 4)
+                   else "/keycloak/realms/r-")
+    failure_step = "rp-login"
     result = adapter.run_readiness_login(public_origin=origin,
         issuer=origin + issuer_path + state["run_id"],
         client_id="c-" + state["run_id"])
+    failure_step = "login-result-validation"
     if result != {"status": "authenticated"}:
       raise ValueError
+    failure_step = "host-serve-readback"
+    issue74_target_lifecycle._verify_host_serve_dependency(intent, adapter)
     readiness_record = {
         "document_type": "keycloakctl-readiness-only",
         "schema_version": 1, "run_id": state["run_id"],
@@ -1921,6 +2300,7 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
         "public_admin_denial": "pass",
         "public_management_denial": "pass", "overall": "pass"}
     raw = canonical_json(readiness_record)
+    failure_step = "readiness-record-persist"
     with open_directory((*RUNS, state["run_id"])) as directory:
       try:
         write_exclusive(directory, "readiness-record.json", raw)
@@ -1934,7 +2314,13 @@ def perform_readiness_verification(args, state: dict, config: dict, adapter) -> 
     return readiness_record
   except Rejected:
     raise
-  except Exception:
+  except Exception as error:
+    try:
+      _persist_readiness_failure(state, intent_raw, failure_step, error,
+          diagnostic=_readiness_failure_diagnostic(adapter)
+          if failure_step == "rp-login" else None)
+    except Exception:
+      pass
     raise Rejected("readiness remains inconclusive; deployment readback or flow failed") from None
 
 
@@ -2066,7 +2452,7 @@ def attempt_phase(phase: str, state: dict, config: dict | None, args=None) -> No
       baseline_raw, projection_raw = preflight_artifact_bytes(args, config)
       perform_preflight(config, baseline_raw, args=args)
       tls_status = ("TLS source metadata was verified; "
-                    if config.get("version") == 3 else "")
+                    if config.get("version") in (3, 4) else "")
       print(
           "preflight partial checks passed; fixed-port availability is only a snapshot; "
           + tls_status
@@ -2215,6 +2601,55 @@ print(json.dumps({"verified":True},separators=(",",":")))
                      json.dumps(payload, sort_keys=True, separators=(",", ":"))])
 
 
+def validate_tailscale_serve_status(raw: bytes, dns_name: str) -> None:
+  """Require one exact, tailnet-only Asset Links handler and no Funnel."""
+  if (type(raw) is not bytes or len(raw) > MAX_REMOTE_OUTPUT_BYTES
+      or type(dns_name) is not str):
+    raise Rejected("preflight Serve status is invalid")
+  hostname = dns_name.rstrip(".").lower()
+  if re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", hostname) is None:
+    raise Rejected("preflight Serve status is invalid")
+  try:
+    status = parse_json(raw)
+  except (UnicodeError, ValueError, RecursionError):
+    raise Rejected("preflight Serve status is invalid") from None
+  endpoint = hostname + ":443"
+  web = status.get("Web") if type(status) is dict else None
+  endpoint_config = web.get(endpoint) if type(web) is dict else None
+  handlers = (endpoint_config.get("Handlers")
+              if type(endpoint_config) is dict else None)
+  if (type(handlers) is not dict or set(handlers) != {"/.well-known/assetlinks.json"}):
+    raise Rejected("preflight Serve route mismatch")
+  handler = handlers["/.well-known/assetlinks.json"]
+  if type(handler) is not dict:
+    raise Rejected("preflight Serve route mismatch")
+  handler_fields = [key for key in ("Proxy", "Path", "Text") if key in handler]
+  if (len(handler_fields) != 1 or type(handler[handler_fields[0]]) is not str
+      or not handler[handler_fields[0]]):
+    raise Rejected("preflight Serve route mismatch")
+  def has_enabled_funnel(config: dict, *, foreground: bool = False) -> bool:
+    funnel = config.get("AllowFunnel", {})
+    if (type(funnel) is not dict
+        or any(type(key) is not str or not key or type(value) is not bool
+               for key, value in funnel.items())):
+      raise Rejected("preflight Serve Funnel policy mismatch")
+    if any(funnel.values()):
+      return True
+    nested = config.get("Foreground", {})
+    if type(nested) is not dict or (foreground and nested):
+      raise Rejected("preflight Serve Funnel policy mismatch")
+    for session_id, session_config in nested.items():
+      if (type(session_id) is not str or not session_id
+          or type(session_config) is not dict):
+        raise Rejected("preflight Serve Funnel policy mismatch")
+      if has_enabled_funnel(session_config, foreground=True):
+        return True
+    return False
+
+  if has_enabled_funnel(status):
+    raise Rejected("preflight Serve Funnel policy mismatch")
+
+
 def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=None,
                       *, args=None) -> None:
   """Read-only target identity, TLS, fixed-port, and rootless-engine checks."""
@@ -2250,16 +2685,18 @@ def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=N
 
   target = f"{target_user}@{target_host}"
 
-  def run_remote(command: str) -> subprocess.CompletedProcess:
+  def run_remote(probe: str, command: str, *, timeout: float = 10) -> subprocess.CompletedProcess:
     try:
-      result = run_bounded_subprocess([tailscale, "ssh", target, command], timeout=10)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError, OutputLimitExceeded):
-      raise Rejected("preflight SSH check failed") from None
+      result = run_bounded_subprocess([tailscale, "ssh", target, command], timeout=timeout)
+    except subprocess.TimeoutExpired:
+      raise Rejected(f"preflight SSH probe failed: {probe} (timeout)") from None
+    except (OSError, UnicodeError, OutputLimitExceeded):
+      raise Rejected(f"preflight SSH probe failed: {probe}") from None
     if result.returncode:
-      raise Rejected("preflight SSH check failed")
+      raise Rejected(f"preflight SSH probe failed: {probe}")
     return result
 
-  identity = run_remote("tailscale status --json")
+  identity = run_remote("identity", "tailscale status --json")
   try:
     status = parse_json(identity.stdout)
   except (UnicodeError, ValueError, RecursionError):
@@ -2274,7 +2711,7 @@ def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=N
       or node_id != expected_node_id or observed_name != expected_name
       or type(addresses) is not list or target_ip not in addresses):
     raise Rejected("preflight identity mismatch")
-  if (config or {}).get("version") == 3:
+  if (config or {}).get("version") in (3, 4):
     proxy_ip = require_tailnet_proxy_ip(remote.get("proxy_ip"))
     topology = remote.get("proxy_topology")
     if (topology not in ("same-host", "separate-host")
@@ -2282,13 +2719,22 @@ def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=N
         or (topology == "separate-host" and proxy_ip == target_ip)
         or not tailscale_status_contains_ip(status, proxy_ip)):
       raise Rejected("preflight proxy identity mismatch")
+  if (config or {}).get("version") == 4:
+    try:
+      serve = run_remote("serve-status", "tailscale serve status --json")
+      validate_tailscale_serve_status(serve.stdout, target_dns_name)
+    except Rejected:
+      raise
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+      raise Rejected("preflight Serve status check failed") from None
 
-  listeners = run_remote("ss -H -ltn")
+  listeners = run_remote("listeners", "ss -H -ltn")
   validate_free_tailnet_ports(listeners.stdout, target_ip)
 
-  podman = run_remote("podman info --format json")
+  # Rootless engine initialization can take longer than the other SSH probes.
+  podman = run_remote("podman-info", "podman info --format json", timeout=30)
   try:
-    info = parse_json(podman.stdout)
+    info = parse_podman_info_json(podman.stdout)
   except (UnicodeError, ValueError, RecursionError):
     raise Rejected("preflight invalid Podman response") from None
   if (type(info) is not dict or type(info.get("host")) is not dict
@@ -2296,16 +2742,18 @@ def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=N
       or info["host"]["security"].get("rootless") is not True):
     raise Rejected("preflight not rootless")
 
-  if (config or {}).get("version") == 3:
+  if (config or {}).get("version") in (3, 4):
     try:
       baseline = parse_json(baseline_raw)
-      tls_result = run_remote(preflight_tls_check_command(baseline))
+      tls_result = run_remote("tls-source", preflight_tls_check_command(baseline))
       tls_metadata = parse_json(tls_result.stdout)
-    except (Rejected, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+    except Rejected:
+      raise
+    except (UnicodeError, ValueError, TypeError, KeyError, RecursionError):
       raise Rejected("preflight TLS source check failed") from None
     if tls_metadata != {"verified": True}:
       raise Rejected("preflight TLS source check failed")
-    verify_readiness_origins(remote, 3, origin_adapter, args=args,
+    verify_readiness_origins(remote, config.get("version", 1), origin_adapter, args=args,
                              phase="preflight")
 
   # This read-only listener snapshot catches current conflicts only; it does not
@@ -2315,7 +2763,8 @@ def perform_preflight(config: dict | None, baseline_raw: bytes, origin_adapter=N
 def run_bounded_subprocess(arguments: list[str], *, timeout: float,
                            stdout_limit: int = MAX_REMOTE_OUTPUT_BYTES,
                            stderr_limit: int = MAX_REMOTE_OUTPUT_BYTES,
-                           cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+                           cwd: Path | None = None, env: dict | None = None,
+                           stdin=None) -> subprocess.CompletedProcess:
   """Capture bounded output with nonblocking reads and process-group cleanup."""
   if os.name != "posix":
     raise OSError("bounded subprocess capture requires POSIX pipe support")
@@ -2371,9 +2820,11 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
   capture_error = False
   try:
     process = subprocess.Popen(
-        arguments, cwd=ROOT if cwd is None else cwd, env=env,
+        arguments, cwd=ROOT if cwd is None else cwd, env=env, stdin=stdin,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         bufsize=0, start_new_session=True)
+    if stdin is not None and hasattr(stdin, "close"):
+      stdin.close()
     assert process.stdout is not None and process.stderr is not None
     for name, pipe, limit in (("stdout", process.stdout, stdout_limit),
                               ("stderr", process.stderr, stderr_limit)):
@@ -2436,7 +2887,8 @@ def run_bounded_subprocess(arguments: list[str], *, timeout: float,
   returncode = process.returncode
   close_streams()
   if timed_out:
-    raise subprocess.TimeoutExpired(arguments, timeout)
+    raise subprocess.TimeoutExpired(arguments, timeout,
+        output=bytes(buffers["stdout"]), stderr=bytes(buffers["stderr"]))
   if overflow or capture_error:
     raise OutputLimitExceeded
   return subprocess.CompletedProcess(arguments, returncode, bytes(buffers["stdout"]),
@@ -2712,14 +3164,15 @@ def materialize_resolver_build_inputs(directory: Path) -> tuple[Path, Path]:
       [sys.executable, "container/verify_resolver_runtime_inputs.py", "--sources", str(sources),
        "--dependencies", str(dependencies)],
   )
-  for command in commands:
+  for step, command in zip(("materialize-sources", "materialize-binary-dependencies",
+                            "verify-inputs"), commands, strict=True):
     try:
       result = subprocess.run(command, cwd=ROOT, env=environment,
                               capture_output=True, text=True, check=False)
     except OSError:
-      raise BuildPrerequisiteError from None
+      raise BuildPrerequisiteError(step) from None
     if result.returncode:
-      raise BuildPrerequisiteError
+      raise BuildPrerequisiteError(step, result.returncode)
   return sources, dependencies
 
 
@@ -3157,9 +3610,10 @@ def perform_build(state: dict, config: dict | None) -> None:
           with tempfile.TemporaryDirectory(prefix=f"keycloakctl-{run_id}-") as temporary:
             try:
               sources, dependencies = materialize_resolver_build_inputs(Path(temporary))
-            except BuildPrerequisiteError:
+            except BuildPrerequisiteError as error:
               failure = {"version": 1, "run_id": run_id,
-                         "phase": "resolver-inputs", "status": "failed"}
+                         "phase": "resolver-inputs", "status": "failed",
+                         "diagnostics": error.diagnostics()}
               write_exclusive(run_directory, f"failure-{uuid4().hex}.json", canonical_json(failure))
               raise Unavailable("provider build prerequisites failed") from None
             for name, dockerfile, context in (
@@ -3204,9 +3658,67 @@ def perform_build(state: dict, config: dict | None) -> None:
   print("build verified")
 
 
-def record_test_failure(state: dict, phase: str) -> None:
+def python_suite_failure_diagnostics(result: subprocess.CompletedProcess) -> dict:
+  """Project unittest output to bounded, non-sensitive failure metadata."""
+  stdout = result.stdout if isinstance(result.stdout, str) else ""
+  stderr = result.stderr if isinstance(result.stderr, str) else ""
+  output = stdout + "\n" + stderr
+  summary = re.search(r"\bRan ([0-9]{1,6}) tests? in [0-9]+(?:\.[0-9]+)?s", output)
+  failed = re.search(r"\bFAILED \(([^)\n]{1,200})\)", output)
+
+  def count_matches(label: str) -> int:
+    match = re.search(rf"(?:^|,\s*){label}=([0-9]{{1,6}})(?:,|$)", failed.group(1)) if failed else None
+    return int(match.group(1)) if match else 0
+
+  test_ids = []
+  for match in re.finditer(r"^(?:FAIL|ERROR): ([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)$", output, re.MULTILINE):
+    test_id = match.group(1)
+    if test_id not in test_ids:
+      test_ids.append(test_id)
+    if len(test_ids) == 20:
+      break
+  diagnostics = {
+      "returncode": result.returncode if type(result.returncode) is int else 255,
+      "tests_run": int(summary.group(1)) if summary else None,
+      "failure_count": count_matches("failures"),
+      "error_count": count_matches("errors"),
+      "test_ids": test_ids,
+  }
+  gate = re.search(
+      r"^canonical Python gate failed: ([a-z][a-z-]{1,63}) returncode=([1-9][0-9]{0,2})$",
+      output, re.MULTILINE)
+  allowed_gates = {
+      "resolver-source-materialization", "resolver-dependency-materialization",
+      "resolver-input-verification", "oidc-wheel-download", "resolver-wheelhouse-extraction",
+      "resolver-dependency-install", "oidc-dependency-install", "resolver-runtime-patching",
+  }
+  if gate and gate.group(1) in allowed_gates and int(gate.group(2)) <= 255:
+    diagnostics["gate"] = gate.group(1)
+  failure_kind = re.search(
+      r"^canonical Python diagnostic: oidc-wheel-download failure_kind=([a-z-]{1,32})$",
+      output, re.MULTILINE)
+  if failure_kind and failure_kind.group(1) in {
+      "tls", "dns", "network", "hash-mismatch", "package-unavailable",
+      "storage", "permission", "exec-error", "unknown",
+  }:
+    diagnostics["failure_kind"] = failure_kind.group(1)
+  return diagnostics
+
+
+def python_suite_execution_diagnostics(error: Exception) -> dict:
+  """Project parent-runner failures to fixed categories without exception text."""
+  if isinstance(error, subprocess.TimeoutExpired):
+    return {"execution_error": "timeout"}
+  if isinstance(error, OSError):
+    return {"execution_error": "spawn-failed"}
+  return {"execution_error": "unknown"}
+
+
+def record_test_failure(state: dict, phase: str, diagnostics: dict | None = None) -> None:
   with open_directory((*RUNS, state["run_id"])) as directory:
     failure = {"version": 1, "run_id": state["run_id"], "phase": phase, "status": "failed"}
+    if diagnostics is not None:
+      failure["diagnostics"] = diagnostics
     write_exclusive(directory, f"failure-{uuid4().hex}.json", canonical_json(failure))
 
 
@@ -3269,12 +3781,14 @@ def perform_test(state: dict, config: dict | None) -> None:
 
   try:
     python_tests = subprocess.run([sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-tests"],
-        cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=900)
-  except (OSError, subprocess.TimeoutExpired):
-    record_test_failure(state, "python-tests")
+        cwd=ROOT, env=environment, capture_output=True, text=True, check=False,
+        timeout=PYTHON_TEST_STAGE_TIMEOUT_SECONDS)
+  except (OSError, subprocess.TimeoutExpired) as error:
+    record_test_failure(state, "python-tests",
+                        python_suite_execution_diagnostics(error))
     raise Unavailable("Python acceptance suite failed") from None
   if python_tests.returncode:
-    record_test_failure(state, "python-tests")
+    record_test_failure(state, "python-tests", python_suite_failure_diagnostics(python_tests))
     raise Unavailable("Python acceptance suite failed")
 
   compile_command = [sys.executable, "-m", "scripts.keycloakctl_local_gates", "python-compile"]
@@ -3408,7 +3922,7 @@ the two exact same-run image IDs over Tailscale SSH, records a durable
 per-image attempted state before each transfer, and records only a verified
 write-once target-manifest readback. An unresolved attempt blocks replay.
 This is candidate-only implementation evidence, not a live transfer or
-criterion acceptance. `deploy` requires schema-v6 Caddy-only intents; schema-v5 intents are retained for journal-based teardown only. V6 verifies and stages intent-bound Caddyfile/Asset Links artifacts, keeps Keycloak/RP private, and publishes only Caddy on target Tailscale ports 443/8443. `verify readiness` reads back the run-intent, attempt journal, and ownership record, then creates a strong synthetic user with a one-shot helper and exercises the real RP callback. Plaintext credentials remain in helper memory; public route and management denial policies stay inconclusive until exact statuses are adopted.
+criterion acceptance. `deploy` supports schema-v6/v7 legacy topology and schema-v8 Serve-backed topology; schema-v5 intents are teardown-only. V6/V7 preserve their intent-bound Caddyfile/Asset Links artifacts, private Keycloak/RP backends, and target Tailscale Caddy ports 443/8443. V8 publishes only target-IP :8443, keeps the backends private, and treats persistent host-owned Tailscale Serve on standard HTTPS :443 as a read-only Asset Links dependency; the run-owned Caddy lifecycle does not stage or mount Asset Links. V7 is the readiness contract and omits the unused helper-JAR digest; v6 retains its prior helper binding. `verify readiness` reads back the run-intent, attempt journal, and ownership record, then creates a strong synthetic user with a one-shot helper and exercises the real RP callback. Plaintext credentials remain in helper memory; public route and management denial policies stay inconclusive until exact statuses are adopted.
 `teardown` uses the durable
 journal to preflight ownership, remove exact run-owned resources with readback,
 then remove the bootstrap secret/private files only after verifying the exact
@@ -3475,7 +3989,7 @@ of live acceptance.
       command.add_argument("--config", required=True, metavar="FILE",
                            help="same exact non-secret runtime config used to seal the run")
       command.add_argument("--assetlinks", metavar="FILE",
-                           help="exact Asset Links bytes bound by a schema-v6 intent")
+                           help="exact Asset Links bytes bound by a schema-v6/v7 intent")
       add_live_authorization_arguments(command)
     if name == "preflight":
       command.add_argument("--baseline", metavar="FILE",
@@ -3488,7 +4002,7 @@ of live acceptance.
       command.add_argument("--projection", required=True, metavar="FILE",
                            help="public canonical source-bound case projection JSON")
       command.add_argument("--assetlinks", metavar="FILE",
-                           help="exact Asset Links bytes bound by a schema-v6 intent")
+                           help="exact Asset Links bytes bound by a schema-v6/v7 intent")
     if name == "acceptance":
       command.add_argument("--profile", choices=("offline", "ci"), required=True)
       command.add_argument("--pull-base-images", action="store_true",
@@ -3509,7 +4023,7 @@ of live acceptance.
     if name == "verify":
       command.add_argument("scope", choices=LIVE_PROFILES)
       command.add_argument("--assetlinks", metavar="FILE",
-                           help="exact Asset Links bytes bound by a schema-v6 readiness intent")
+                           help="exact Asset Links bytes bound by a schema-v6/v7 readiness intent")
     if name == "promote":
       command.add_argument("--receipt", required=True, help="reviewed promotion receipt")
       command.add_argument("--allow-publish", action="store_true", help="required on this invocation")
@@ -3697,6 +4211,70 @@ def pull_container_base_images(engine: str, *, root: Path = ROOT) -> None:
       raise RuntimeError("pinned container base image pull failed")
 
 
+def acceptance_build_bundle(state: dict, config: dict) -> tuple[dict, str]:
+  """Read back acceptance images without rerunning the already-passed test suites."""
+  bundle = read_build_bundle(state)
+  if bundle is None:
+    raise Rejected("verified build receipt required before image smoke")
+  engine = config.get("engine", "podman")
+  if engine not in {"podman", "docker"}:
+    raise Rejected("unsupported local test engine")
+  try:
+    source_sha256 = build_source_digest()
+  except (OSError, ValueError):
+    raise Rejected("image smoke source inputs unavailable") from None
+  records = bundle["records"]
+  if (any(record["source_sha256"] != source_sha256 for record in records.values())
+      or any(record["config_sha256"] != state["config_sha256"] for record in records.values())):
+    raise Rejected("image smoke build source or configuration readback conflict")
+  for record in records.values():
+    if not verify_image_id(engine, record["image_id"]):
+      raise Rejected("image smoke build image readback conflict")
+  return bundle, engine
+
+
+def perform_acceptance_image_smoke(state: dict, config: dict) -> None:
+  """Smoke the built provider image after acceptance's test stages have passed."""
+  bundle, engine = acceptance_build_bundle(state, config)
+  provider_image_id = bundle["records"]["provider"]["image_id"]
+  command = [engine, "run", "--rm", "--network=none", "--entrypoint",
+             "/opt/keycloak/bin/kc.sh", provider_image_id, "--version"]
+  try:
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                            check=False, timeout=120)
+    from scripts.keycloakctl_source import java_21_runtime
+  except (OSError, subprocess.TimeoutExpired):
+    raise Unavailable("provider image smoke failed") from None
+  output = result.stdout + result.stderr
+  if result.returncode or "Keycloak 26.8.0" not in output or not java_21_runtime(output):
+    raise Unavailable("provider image smoke failed")
+
+
+def perform_acceptance_fixture_smoke(state: dict, config: dict) -> None:
+  """Smoke the RP fixture image independently of the already-run Python suite."""
+  bundle, engine = acceptance_build_bundle(state, config)
+  fixture_image_id = bundle["records"]["rp-fixture"]["image_id"]
+  command = [engine, "run", "--rm", "--network=none", fixture_image_id, "--smoke"]
+  try:
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                            check=False, timeout=120)
+  except (OSError, subprocess.TimeoutExpired):
+    raise Unavailable("RP fixture image smoke failed") from None
+  if result.returncode or result.stdout.strip() != "RP fixture smoke passed":
+    raise Unavailable("RP fixture image smoke failed")
+  help_command = [engine, "run", "--rm", "--network=none", fixture_image_id, "--help"]
+  try:
+    help_result = subprocess.run(help_command, cwd=ROOT, capture_output=True,
+                                 text=True, check=False, timeout=120)
+  except (OSError, subprocess.TimeoutExpired):
+    raise Unavailable("RP fixture image service CLI smoke failed") from None
+  required_options = ("--serve", "--issuer", "--client-id", "--public-origin",
+                      "--route-prefix", "--bind-host", "--port")
+  if (help_result.returncode
+      or any(option not in help_result.stdout for option in required_options)):
+    raise Unavailable("RP fixture image service CLI smoke failed")
+
+
 def acceptance_run_stages(profile: str, receipt: dict, *, pull_base_images: bool = False) -> int:
   """Execute offline local gates and retain their run-scoped images."""
   engine = "docker" if os.environ.get("CI", "").lower() == "true" else "podman"
@@ -3731,8 +4309,8 @@ def acceptance_run_stages(profile: str, receipt: dict, *, pull_base_images: bool
     if pull_base_images and not stage("base-image-pull", lambda: pull_container_base_images(engine)): return 2
     if not stage("provider-image-build", lambda: perform_build(state, config)): return 2
     record("rp-fixture-image-build", "pass")
-    if not stage("image-smoke", lambda: perform_test(state, config)): return 2
-    record("rp-fixture-smoke", "pass")
+    if not stage("image-smoke", lambda: perform_acceptance_image_smoke(state, config)): return 2
+    if not stage("rp-fixture-smoke", lambda: perform_acceptance_fixture_smoke(state, config)): return 2
     if not stage("diff-check", lambda: require_zero(verify_diff_check())): return 2
   finally:
     record("cleanup", "not_run")
@@ -3813,7 +4391,7 @@ def validate_run_intent_inputs(config: dict, profile: str, *, config_raw: bytes)
   parsed = parse_json(config_raw)
   if type(parsed) is not dict or parsed != config or parsed.get("profile") != profile:
     raise ValueError("run intent configuration mismatch")
-  if type(parsed.get("version")) is not int or parsed["version"] not in (1, 2, 3):
+  if type(parsed.get("version")) is not int or parsed["version"] not in (1, 2, 3, 4):
     raise ValueError("run intent configuration version invalid")
 
 
@@ -3850,7 +4428,8 @@ def write_full_seal_completion_marker(state: dict, intent_raw: bytes,
 
 
 def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
-    *, source_includes: tuple[str, ...] = ()) -> None:
+    *, source_includes: tuple[str, ...] = (),
+    allow_source_drift_for_teardown: bool = False) -> None:
   """Fail closed on prior full-seal evidence before any local work."""
   try:
     with open_directory((*RUNS, state["run_id"])) as directory:
@@ -3896,11 +4475,15 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
 
 
       source_includes = tuple(source_includes)
+      if allow_source_drift_for_teardown and (
+          intent_raw is None or source_raw is None or marker_raw is None):
+        raise ValueError
       if source_raw is not None:
         source_document = parse_json(source_raw)
         source_includes = tuple(entry["path"] for entry in source_document.get("files", [])
                                 if type(entry) is dict and type(entry.get("path")) is str)
-        if capture_source_manifest(includes=source_includes) != source_raw:
+        if (not allow_source_drift_for_teardown
+            and capture_source_manifest(includes=source_includes) != source_raw):
           raise ValueError
       if intent_raw is None and source_raw is not None and marker_raw is None:
         # An interrupted pre-seal run may resume only while the captured source is unchanged.
@@ -3916,7 +4499,8 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
       if source_raw is None:
         raise ValueError
       source_includes = tuple(source_includes)
-      if capture_source_manifest(includes=source_includes) != source_raw:
+      if (not allow_source_drift_for_teardown
+          and capture_source_manifest(includes=source_includes) != source_raw):
         raise ValueError
       source = parse_json(source_raw)
       if (type(source) is not dict or source.keys() != {"version", "files"}
@@ -3931,7 +4515,9 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
           raise ValueError
         return
       intent = parse_json(intent_raw)
-      intent_schema_version = (6 if intent.get("schema_version") == 6 else
+      intent_schema_version = (8 if intent.get("schema_version") == 8 else
+                               7 if intent.get("schema_version") == 7 else
+                               6 if intent.get("schema_version") == 6 else
                                5 if intent.get("schema_version") == 5 else
                                4 if intent.get("schema_version") == 4 else
                                3 if intent.get("schema_version") == 3 else
@@ -3964,15 +4550,25 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
                               "case_ids", "assigned_operators", "remote_operations", "cleanup_operations",
                               "helper_jar_sha256", "caddy_image_id", "caddyfile_sha256",
                               "assetlinks_sha256", "caddy_tls", "run_topology"})
+      elif intent_schema_version == 7:
+        expected_keys.update({"run_plan_sha256", "baseline_pointer", "target", "operations",
+                              "case_ids", "assigned_operators", "remote_operations", "cleanup_operations",
+                              "caddy_image_id", "caddyfile_sha256", "assetlinks_sha256",
+                              "caddy_tls", "run_topology"})
+      elif intent_schema_version == 8:
+        expected_keys.update({"run_plan_sha256", "baseline_pointer", "target", "operations",
+                              "case_ids", "assigned_operators", "remote_operations", "cleanup_operations",
+                              "caddy_image_id", "caddyfile_sha256", "assetlinks_sha256",
+                              "caddy_tls", "run_topology", "assetlinks_dependency"})
       validate_run_intent_document(intent)
       if (type(intent) is not dict or intent.keys() != expected_keys
-          or (intent_schema_version in (2, 3, 4, 5, 6) and "run_plan_sha256" not in artifact_hashes)
+          or (intent_schema_version in (2, 3, 4, 5, 6, 7, 8) and "run_plan_sha256" not in artifact_hashes)
           or (intent_schema_version in (2, 3) and
               artifact_hashes.get("planned_remote_operations") != (
                   ["publish"] if intent_schema_version == 2 else ["publish", "deploy"]))
           or (intent_schema_version in (5, 6)
               and artifact_hashes.get("helper_jar_sha256") != intent.get("helper_jar_sha256"))
-          or (intent_schema_version in (4, 5, 6) and
+          or (intent_schema_version in (4, 5, 6, 7, 8) and
               (artifact_hashes.get("remote_operations") != intent.get("remote_operations")
                or artifact_hashes.get("cleanup_operations") != intent.get("cleanup_operations")
                ))
@@ -4025,7 +4621,7 @@ def validate_persisted_full_intent(state: dict, artifact_hashes: dict[str, str],
           or bundle["records"]["provider"]["image_id"] != intent["provider_image_id"]
           or bundle["records"]["rp-fixture"]["image_id"] != intent["rp_fixture_image_id"]
           or intent["cli_helper_sha256"] != source_cli_helper_sha256(
-              source, include_caddyfile_helper=intent_schema_version == 6)):
+              source, include_caddyfile_helper=intent_schema_version in (6, 7, 8))):
         raise ValueError
   except Rejected:
     raise Rejected("run-intent readback conflict") from None
@@ -4598,7 +5194,9 @@ def seal_local_run_intent(state: dict, source_manifest_raw: bytes,
   source_sha256 = sha256(source_manifest_raw).hexdigest()
   intent = {
       "document_type": "keycloakctl-local-run-intent",
-      "schema_version": (6 if "caddy_image_id" in plan else
+      "schema_version": (8 if parse_json(run_plan_raw).get("schema_version") == 8 else
+                         7 if parse_json(run_plan_raw).get("schema_version") == 7 else
+                         6 if "caddy_image_id" in plan else
                          5 if "helper_jar_sha256" in artifact_hashes else
                          4 if "remote_operations" in plan else
                          3 if plan.get("planned_remote_operations") == ["publish", "deploy"]
@@ -4814,10 +5412,10 @@ def main(argv: list[str] | None = None) -> int:
       if phase in ("configure", "teardown"):
         if state["profile"] not in LIVE_PROFILES:
           raise Rejected(f"{phase} requires a readiness or qualification run")
-        intent, _target, _digest = publish_target_and_intent(state, config or {}, operation=phase)
+        intent, _target, intent_digest = publish_target_and_intent(state, config or {}, operation=phase)
         version = intent.get("schema_version")
-        if ((phase == "teardown" and version not in (5, 6))
-            or (phase == "configure" and version != 6)):
+        if ((phase == "teardown" and version not in (5, 6, 7, 8))
+            or (phase == "configure" and version not in (6, 7, 8))):
           raise Rejected(f"{phase} requires a schema-v6 run-intent")
       if phase == "preflight":
         validate_sealed_preflight_scope(state, config)
@@ -4858,7 +5456,11 @@ def main(argv: list[str] | None = None) -> int:
         print("readiness record: ready (not qualification eligible)")
       elif phase == "configure" or phase == "teardown":
         adapter = issue74_target_adapter(args, phase, state, config or {})
-        dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
+        result = dispatch_issue74_target_operation(phase, state, config or {}, args, adapter)
+        teardown_result = result.get("teardown") if phase == "teardown" else None
+        if type(teardown_result) is dict:
+          receipt = persist_teardown_result(state, intent_digest, teardown_result)
+          print(f"teardown result: {receipt['status']}; readback verified")
       else:
         attempt_phase(phase, state, config, args)
     return 0

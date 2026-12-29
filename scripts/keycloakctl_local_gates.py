@@ -13,6 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+PYTHON_SUITE_TIMEOUT_SECONDS = 900
 
 # This inventory is the canonical keycloakctl Python acceptance suite.
 PYTHON_TESTS = (
@@ -112,6 +113,50 @@ def run(command: list[str], *, env: dict[str, str] | None = None,
   return subprocess.run(command, cwd=cwd, env=env, check=False).returncode
 
 
+def classify_oidc_download_failure(output: str) -> str:
+  """Return a fixed category without retaining package-manager output."""
+  categories = (
+      ("tls", ("CERTIFICATE_VERIFY_FAILED", "SSLError")),
+      ("dns", ("NameResolutionError", "Temporary failure in name resolution",
+                "getaddrinfo failed")),
+      ("network", ("ReadTimeout", "ConnectTimeout", "ConnectionError",
+                    "Network is unreachable", "Connection reset", "Max retries exceeded")),
+      ("hash-mismatch", ("THESE PACKAGES DO NOT MATCH THE HASHES", "hashes do not match")),
+      ("package-unavailable", ("No matching distribution found",
+                                "Could not find a version that satisfies the requirement")),
+      ("storage", ("No space left on device",)),
+      ("permission", ("Permission denied",)),
+  )
+  for category, markers in categories:
+    if any(marker in output for marker in markers):
+      return category
+  return "unknown"
+
+
+def run_oidc_wheel_download(command: list[str], *, env: dict[str, str], cwd: Path) -> int:
+  """Run the locked wheel download and emit only a bounded failure category."""
+  print("+ " + shlex.join(command), flush=True)
+  try:
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+                            text=True, check=False)
+  except OSError:
+    print("canonical Python diagnostic: oidc-wheel-download failure_kind=exec-error",
+          file=sys.stderr)
+    return 127
+  if result.returncode:
+    output = (result.stdout if isinstance(result.stdout, str) else "") + "\n" + (
+        result.stderr if isinstance(result.stderr, str) else "")
+    category = classify_oidc_download_failure(output)
+    print(f"canonical Python diagnostic: oidc-wheel-download failure_kind={category}",
+          file=sys.stderr)
+  else:
+    if result.stdout:
+      print(result.stdout, end="")
+    if result.stderr:
+      print(result.stderr, end="", file=sys.stderr)
+  return result.returncode
+
+
 def run_python_tests(*, root: Path = ROOT) -> int:
   with tempfile.TemporaryDirectory(prefix="decent-keycloak-tests-") as temporary:
     run_dir = Path(temporary)
@@ -124,34 +169,45 @@ def run_python_tests(*, root: Path = ROOT) -> int:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     commands = (
-      [sys.executable, "container/build_resolver_runtime.py", "--materialize-sources",
-       "--sources-directory", str(sources)],
-      [sys.executable, "container/build_resolver_runtime.py", "--materialize-binary-dependencies",
-       "--binary-dependencies-directory", str(dependencies)],
-      [sys.executable, "container/verify_resolver_runtime_inputs.py", "--sources", str(sources),
-       "--dependencies", str(dependencies)],
-      [sys.executable, "-m", "pip", "download", "--disable-pip-version-check",
-       "--require-hashes", "--only-binary=:all:", "--index-url", "https://pypi.org/simple",
-       "--dest", str(oidc_wheelhouse), "-r", "requirements/issue8-oidc.lock"],
+      ("resolver-source-materialization",
+       [sys.executable, "container/build_resolver_runtime.py", "--materialize-sources",
+        "--sources-directory", str(sources)]),
+      ("resolver-dependency-materialization",
+       [sys.executable, "container/build_resolver_runtime.py", "--materialize-binary-dependencies",
+        "--binary-dependencies-directory", str(dependencies)]),
+      ("resolver-input-verification",
+       [sys.executable, "container/verify_resolver_runtime_inputs.py", "--sources", str(sources),
+        "--dependencies", str(dependencies)]),
+      ("oidc-wheel-download",
+       [sys.executable, "-m", "pip", "download", "--disable-pip-version-check",
+        "--require-hashes", "--only-binary=:all:", "--index-url", "https://pypi.org/simple",
+        "--dest", str(oidc_wheelhouse), "-r", "requirements/issue8-oidc.lock"]),
     )
-    for command in commands:
-      result = run(command, env=env, cwd=root)
+    for step, command in commands:
+      result = (run_oidc_wheel_download(command, env=env, cwd=root)
+                if step == "oidc-wheel-download" else run(command, env=env, cwd=root))
       if result:
+        print(f"canonical Python gate failed: {step} returncode={result}", file=sys.stderr)
         return result
-    if extract_verified_wheelhouse(dependencies / "resolver-wheelhouse.tar.gz", resolver_wheelhouse):
-      print("failed to extract verified resolver wheelhouse", file=sys.stderr)
-      return 2
+    extract_result = extract_verified_wheelhouse(dependencies / "resolver-wheelhouse.tar.gz", resolver_wheelhouse)
+    if extract_result:
+      print(f"canonical Python gate failed: resolver-wheelhouse-extraction returncode={extract_result}",
+            file=sys.stderr)
+      return extract_result
     installs = (
-      [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
-       "--no-index", "--find-links", str(resolver_wheelhouse), "--require-hashes",
-       "--target", str(install_dir), "-r", "container/resolver-requirements.lock.txt"],
-      [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
-       "--no-index", "--find-links", str(oidc_wheelhouse), "--require-hashes",
-       "--target", str(oidc_install_dir), "-r", "requirements/issue8-oidc.lock"],
+      ("resolver-dependency-install",
+       [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
+        "--no-index", "--find-links", str(resolver_wheelhouse), "--require-hashes",
+        "--target", str(install_dir), "-r", "container/resolver-requirements.lock.txt"]),
+      ("oidc-dependency-install",
+       [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-compile",
+        "--no-index", "--find-links", str(oidc_wheelhouse), "--require-hashes",
+        "--target", str(oidc_install_dir), "-r", "requirements/issue8-oidc.lock"]),
     )
-    for command in installs:
+    for step, command in installs:
       result = run(command, env=env, cwd=root)
       if result:
+        print(f"canonical Python gate failed: {step} returncode={result}", file=sys.stderr)
         return result
     registry_file = sources / "registry/src/decent_registry/dht/libp2p_dht.py"
     result = run([
@@ -159,6 +215,8 @@ def run_python_tests(*, root: Path = ROOT) -> int:
       str(install_dir), "--registry-file", str(registry_file),
     ], cwd=root)
     if result:
+      print(f"canonical Python gate failed: resolver-runtime-patching returncode={result}",
+            file=sys.stderr)
       return result
     suite_env = dict(os.environ)
     suite_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -169,7 +227,8 @@ def run_python_tests(*, root: Path = ROOT) -> int:
     suite = [sys.executable, "-m", "unittest", *PYTHON_TESTS, "-q"]
     try:
       result = subprocess.run(suite, cwd=root, env=suite_env, capture_output=True,
-                              text=True, check=False, timeout=900)
+                              text=True, check=False,
+                              timeout=PYTHON_SUITE_TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
       print("canonical Python suite failed or timed out", file=sys.stderr)
       return 124

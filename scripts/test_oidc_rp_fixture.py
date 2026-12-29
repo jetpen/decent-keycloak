@@ -43,6 +43,7 @@ def jwt_part(value: object) -> str:
 class FakeIssuer:
   """Loopback-only OIDC issuer which validates the original PKCE verifier."""
   def __init__(self):
+    self.require_client_data = False
     self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     self.kid = "fixture-signing-key"
     self.issuer = "http://127.0.0.1:0/issuer"
@@ -83,7 +84,8 @@ class FakeIssuer:
               or q.get("response_type") != ["code"]
               or q.get("scope") != ["openid"]
               or q.get("code_challenge_method") != ["S256"]
-              or len(q.get("nonce", [])) != 1 or not q["nonce"][0]):
+              or len(q.get("nonce", [])) != 1 or not q["nonce"][0]
+              or (outer.require_client_data and q.get("client_data") is None)):
             self.send_error(400)
             return
           code = secrets.token_urlsafe(24)
@@ -163,8 +165,10 @@ class RPFixtureLocalStartupSmokeTest(unittest.TestCase):
       connection.request("GET", "/not-a-route")
       response = connection.getresponse()
       body = response.read()
+      diagnostic = response.getheader("X-Issue74-RP-Diagnostic")
       connection.close()
       self.assertEqual((400, b"request rejected"), (response.status, body))
+      self.assertEqual("route-not-found", diagnostic)
       self.assertEqual(0, fixture.session_count)
     finally:
       fixture.close()
@@ -215,6 +219,25 @@ class RPFixturePrivateBindEntrypointTest(unittest.TestCase):
   def _args(self, *extra):
     return ["--serve", "--issuer", "https://idp.example/realm", "--client-id", "fixture-client",
         "--public-origin", "https://rp.example", "--route-prefix", "/rp", *extra]
+
+  def test_v2_private_bind_passes_exact_ip_and_caddy_backend_port(self):
+    listener = Mock()
+    listener.return_value.server_port = 8081
+    listener.return_value.server_address = ("10.23.45.67", 8081)
+    with patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", listener), redirect_stdout(io.StringIO()):
+      self.assertEqual(0, rp_main(self._args("--bind-mode", "container-private-ip-v2",
+          "--container-ip", "10.23.45.67", "--port", "8081")))
+    self.assertEqual(("10.23.45.67", 8081), listener.call_args.args[0])
+    for extra in (("--container-ip", "0.0.0.0", "--port", "8081"),
+                  ("--container-ip", "10.23.45.67", "--port", "18081")):
+      listener.reset_mock()
+      with (patch("scripts.oidc_rp_fixture.ThreadingHTTPServer", listener),
+            redirect_stderr(io.StringIO())):
+        try:
+          self.assertEqual(2, rp_main(self._args("--bind-mode", "container-private-ip-v2", *extra)))
+        except SystemExit as error:
+          self.assertEqual(2, error.code)
+      listener.assert_not_called()
 
   def test_versioned_private_bind_passes_exact_ip_and_existing_port_to_listener(self):
     observed = []
@@ -405,6 +428,7 @@ class RPFixtureContractTest(unittest.TestCase):
       fixture.close()
 
   def test_single_origin_login_uses_keycloak_discovery_and_rp_callback_paths(self):
+    self.issuer.require_client_data = True
     issuer_url = "https://qualification.example.net:8443/keycloak/realms/qualification"
     config = FixtureConfig(issuer_url, self.issuer.client_id,
         public_origin="https://qualification.example.net:8443", route_prefix="/rp")
@@ -412,9 +436,9 @@ class RPFixtureContractTest(unittest.TestCase):
     server = fixture.start()
 
     class Response:
-      status = 200
-      def __init__(self, document):
-        self.document = json.dumps(document).encode("utf-8")
+      def __init__(self, document, status=200):
+        self.status = status
+        self.document = document if isinstance(document, bytes) else json.dumps(document).encode("utf-8")
       def __enter__(self):
         return self
       def __exit__(self, *_args):
@@ -446,17 +470,48 @@ class RPFixtureContractTest(unittest.TestCase):
         self.assertEqual(["https://qualification.example.net:8443/rp/callback"],
                          query["redirect_uri"])
 
-      for uri in ("https://attacker.example/jwks",
-                  "https://qualification.example.net:9443/keycloak/realms/qualification/protocol/openid-connect/certs"):
-        foreign = {**metadata, "jwks_uri": uri}
-        with (self.subTest(uri=uri),
-              patch("scripts.oidc_rp_fixture._open_issuer_request", return_value=Response(foreign)) as open_url):
+      invalid_cases = (
+          ("endpoint-origin-mismatch", {**metadata,
+              "jwks_uri": "https://attacker.example/jwks"}, "issuer-endpoint-origin-mismatch"),
+          ("endpoint-port-mismatch", {**metadata,
+              "jwks_uri": "https://qualification.example.net:9443/keycloak/realms/qualification/protocol/openid-connect/certs"},
+              "issuer-endpoint-origin-mismatch"),
+          ("issuer-identity-mismatch", {**metadata, "issuer": issuer_url + "/wrong"},
+              "issuer-identity-mismatch"),
+          ("missing-endpoint", {k: v for k, v in metadata.items() if k != "jwks_uri"},
+              "issuer-required-field-invalid"),
+          ("endpoint-query", Response({**metadata,
+              "jwks_uri": issuer_url + "/certs?x=1"}),
+              "issuer-endpoint-query-fragment-rejected"),
+          ("discovery-http-status", Response({}, status=503),
+              "issuer-discovery-http-status"),
+          ("discovery-invalid-json", Response(b"not-json"),
+              "issuer-discovery-invalid-json"),
+          ("metadata-not-object", Response([]), "issuer-metadata-not-object"),
+          ("endpoint-scheme", Response({**metadata,
+              "jwks_uri": "ftp://qualification.example.net/certs"}),
+              "issuer-endpoint-scheme-rejected"),
+      )
+      for case, document, label in invalid_cases:
+        with (self.subTest(case=case),
+              patch("scripts.oidc_rp_fixture._open_issuer_request",
+                  return_value=document if isinstance(document, Response) else Response(document))):
           connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
           connection.request("GET", "/rp/login")
           response = connection.getresponse()
           self.assertEqual((400, b"request rejected"), (response.status, response.read()))
+          self.assertEqual(label, response.getheader("X-Issue74-RP-Diagnostic"))
           connection.close()
-          open_url.assert_called_once()
+      with patch("scripts.oidc_rp_fixture._open_issuer_request",
+                 side_effect=OSError("private exception sentinel")):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+        connection.request("GET", "/rp/login")
+        response = connection.getresponse()
+        self.assertEqual((400, b"request rejected"), (response.status, response.read()))
+        self.assertEqual("issuer-discovery-fetch-failed",
+            response.getheader("X-Issue74-RP-Diagnostic"))
+        self.assertNotIn("private exception sentinel", str(response.getheaders()))
+        connection.close()
     finally:
       fixture.close()
 
@@ -487,6 +542,35 @@ class RPFixtureContractTest(unittest.TestCase):
       FixtureConfig(self.issuer.issuer, self.issuer.client_id, session_ttl_seconds=3601)
     with self.assertRaises(ValueError):
       FixtureConfig(self.issuer.issuer, self.issuer.client_id, session_ttl_seconds=0)
+
+  def test_keycloak_callback_accepts_bound_issuer_and_session_metadata(self):
+    cookie, location, state, _nonce = self.start_login()
+
+    def add_keycloak_metadata(callback, query):
+      values = {name: items[0] for name, items in query.items()}
+      values["iss"] = self.issuer.issuer
+      values["session_state"] = "session-state-only-for-test"
+      parts = urlsplit(callback)
+      return parts._replace(query=urlencode(values)).geturl()
+
+    status, _headers, body = self.authorize_and_callback(
+        cookie, location, state, callback_mutation=add_keycloak_metadata)
+    self.assertEqual((200, b"authenticated"), (status, body))
+    self.assertEqual(1, self.fixture.session_count)
+
+  def test_keycloak_callback_rejects_unbound_issuer_metadata(self):
+    cookie, location, state, _nonce = self.start_login()
+
+    def add_wrong_issuer(callback, query):
+      values = {name: items[0] for name, items in query.items()}
+      values["iss"] = "https://wrong.example/realm"
+      parts = urlsplit(callback)
+      return parts._replace(query=urlencode(values)).geturl()
+
+    status, _headers, body = self.authorize_and_callback(
+        cookie, location, state, callback_mutation=add_wrong_issuer)
+    self.assertEqual((400, b"request rejected"), (status, body))
+    self.assertEqual(0, self.fixture.session_count)
 
   def test_authorization_code_pkce_and_validated_token_create_only_ephemeral_session(self):
     cookie, location, state, nonce = self.start_login()

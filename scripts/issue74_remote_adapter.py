@@ -15,12 +15,18 @@ import subprocess
 import time
 from copy import deepcopy
 
+from scripts import keycloakctl_bootstrap_secret
+
 RUN_RE = re.compile(r"[0-9a-f]{32}\Z")
 IMAGE_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 LABEL = "io.decent.lifecycle.run-id"
 DEFAULT_TIMEOUT = 30.0
+# Admin helper RPCs allow 120 seconds remotely, plus target checks and readback.
+ADMIN_HELPER_RPC_TIMEOUT = 180.0
+START_CONTAINER_RPC_TIMEOUT = 60.0
 DEFAULT_OUTPUT_LIMIT = 65536
 MAX_REMOTE_CONFIG_BYTES = 16384
+MAX_REMOTE_PROGRAM_CHARS = 32768
 CONFIG_NAMES = {
   "realm-marker-config": "realm-marker-config.json",
   "client-marker-config": "client-marker-config.json",
@@ -38,14 +44,56 @@ class RemoteOperationRejected(RuntimeError):
   """Fixed, value-free failure at the remote adapter boundary."""
 
 
+def valid_start_evidence(value, run_id, container_id):
+  """Validate the bounded failure snapshot, not arbitrary Podman output."""
+  def code(rc):
+    return type(rc) is int and -255 <= rc <= 255
+
+  if (type(value) is not dict or set(value) != {"run_id", "container_id", "elapsed_ms",
+        "ps", "inspect", "inspect_at_decision", "init_visible", "events", "log_signatures"}
+      or value["run_id"] != run_id or value["container_id"] != container_id
+      or type(value["elapsed_ms"]) is not int or not 0 <= value["elapsed_ms"] <= 300000
+      or type(value["inspect_at_decision"]) is not bool
+      or (value["init_visible"] is not None and type(value["init_visible"]) is not bool)):
+    return False
+  states = ("created", "running", "paused", "restarting", "exited", "dead", "removing")
+  ps = value["ps"]
+  if ps is not None and (type(ps) is not dict or set(ps) != {"state", "exited", "exit_code"}
+      or ps["state"] not in states + ("initialized", "stopping", "stopped", "unknown")
+      or type(ps["exited"]) is not bool or not code(ps["exit_code"])):
+    return False
+  observed = value["inspect"]
+  if observed is not None and (type(observed) is not dict
+      or set(observed) != {"state", "running", "exit_code", "oom_killed"}
+      or observed["state"] not in states or type(observed["running"]) is not bool
+      or not code(observed["exit_code"]) or type(observed["oom_killed"]) is not bool):
+    return False
+  if observed is None and (value["inspect_at_decision"] or
+      any(value[k] is not None for k in ("events", "log_signatures", "init_visible"))):
+    return False
+  events = value["events"]
+  if events is not None and (type(events) is not list or len(events) > 16 or any(
+      type(e) is not dict or set(e) != {"status", "exit_code"}
+      or e["status"] not in ("start", "stop", "died", "restart", "exited", "kill", "cleanup")
+      or (e["exit_code"] is not None and (not code(e["exit_code"])
+          or e["status"] not in ("died", "exited"))) for e in events)):
+    return False
+  logs = value["log_signatures"]
+  return logs is None or (type(logs) is list and len(logs) <= 7 and all(
+      x in ("listener-ready", "server-start-failed", "invalid-option", "address-in-use",
+            "permission-denied", "java-memory-error", "jvm-fatal-error") for x in logs)
+      and len(set(logs)) == len(logs))
+
+
 # Executed only on the selected peer. Each invocation verifies the peer's own
 # Tailscale identity immediately before any Podman mutation.
-_REMOTE_HELPER = r'''import base64,ipaddress,json,os,secrets,selectors,signal,stat,subprocess,sys,time
+_REMOTE_HELPER = r'''import base64,ipaddress,json,os,re,secrets,selectors,signal,stat,subprocess,sys,time
 p=json.loads(sys.argv[1]); t=p["target"]
 
-def run(argv, check=True):
-  proc=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
-  sel=None; out=bytearray(); deadline=time.monotonic()+20
+def run(argv, check=True, *, timeout=20, merge_stderr=False):
+  proc=subprocess.Popen(argv,stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,start_new_session=True)
+  sel=None; out=bytearray(); deadline=time.monotonic()+timeout
   try:
     sel=selectors.DefaultSelector()
     os.set_blocking(proc.stdout.fileno(),False); sel.register(proc.stdout,selectors.EVENT_READ)
@@ -71,6 +119,25 @@ def run(argv, check=True):
   finally:
     if sel is not None: sel.close()
     if proc.stdout: proc.stdout.close()
+
+def run_status(argv, timeout=120):
+  proc=None
+  try:
+    proc=subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+      start_new_session=True)
+    rc=proc.wait(timeout=timeout)
+    return None if rc==0 else {"category":"command-exit","exit_code":rc}
+  except subprocess.TimeoutExpired:
+    if proc is not None:
+      try: os.killpg(proc.pid,signal.SIGKILL)
+      except Exception:
+        try: proc.kill()
+        except Exception: pass
+      try: proc.wait(timeout=1)
+      except Exception: pass
+    return {"category":"command-timeout"}
+  except Exception:
+    return {"category":"command-start-failed"}
 
 def run_input(argv,data):
   if type(data) is not bytes or len(data)>32768: raise RuntimeError()
@@ -117,14 +184,73 @@ def verify_target():
   security=(info.get("host") or {}).get("security") or {}
   if os.geteuid()==0 or security.get("rootless") is not True: raise RuntimeError()
 
-verify_target()
 a=p["args"]; op=p["op"]; runid=p["run_id"]; label="io.decent.lifecycle.run-id"
+try:
+  verify_target()
+except Exception:
+  if op=="start_container" and a.get("role") in ("keycloak","rp","caddy"):
+    print(json.dumps({"start_failure":{"stage":a["role"]+"-container-start",
+      "step":"target-check-before-start","category":"remote-helper-failed"}},
+      separators=(",",":")))
+    raise SystemExit(0)
+  raise
+
 def emit(v): print(json.dumps(v,separators=(",",":")))
+def digest_value(value):
+  if type(value) is not str: return None
+  value=value.removeprefix("sha256:")
+  return value if re.fullmatch(r"[0-9a-f]{64}",value) else None
+
+def validate_image(actual,expected):
+  expected_digest=digest_value(expected)
+  actual_digest=digest_value(actual)
+  if expected_digest is None or actual_digest is None: raise RuntimeError()
+  values=json.loads(run(["podman","image","inspect",expected]))
+  if type(values) is not list or len(values)!=1 or type(values[0]) is not dict: raise RuntimeError()
+  image=values[0]; config_digest=digest_value(image.get("Id"))
+  repo_digests=image.get("RepoDigests") or []
+  if type(repo_digests) is not list or any(type(item) is not str for item in repo_digests): raise RuntimeError()
+  repo_digest_values=[digest_value(item.rsplit("@",1)[-1]) for item in repo_digests]
+  if repo_digests and expected_digest not in repo_digest_values and expected_digest!=config_digest: raise RuntimeError()
+  if actual_digest not in (expected_digest,config_digest): raise RuntimeError()
+
 def validate_network(nid):
+  if type(nid) is not str or not nid: raise RuntimeError()
   values=json.loads(run(["podman","network","inspect",nid])); n=values[0]
-  if (n.get("id")!=nid or n.get("name")!="issue74-"+runid
-      or (n.get("Labels") or {}).get(label)!=runid or n.get("internal") is not True): raise RuntimeError()
+  network_id=digest_value(n.get("id"))
+  labels=n.get("Labels") or n.get("labels") or {}
+  if (network_id is None or n.get("name")!="issue74-"+runid
+      or labels.get(label)!=runid
+      or n.get("internal") is not True
+      or (p.get("network_id") is not None and network_id!=p["network_id"])): raise RuntimeError()
+  n=dict(n); n["id"]=network_id
   return n
+
+def network_subnet_cidr(n):
+  subnets=n.get("subnets")
+  if type(subnets) is not list or len(subnets)!=1 or type(subnets[0]) is not dict:
+    raise RuntimeError()
+  raw=subnets[0].get("subnet")
+  if type(raw) is not str: raise RuntimeError()
+  try: cidr=ipaddress.ip_network(raw,strict=True)
+  except ValueError: raise RuntimeError() from None
+  if cidr.version!=4 or not cidr.is_private or cidr.prefixlen>30: raise RuntimeError()
+  return str(cidr)
+
+def rp_serve_spec(network):
+  subnet=ipaddress.ip_network(network_subnet_cidr(network))
+  private=(ipaddress.ip_network(x) for x in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))
+  gateway=ipaddress.ip_address(network["subnets"][0]["gateway"])
+  if (subnet.prefixlen>29 or not any(subnet.subnet_of(x) for x in private)
+      or not subnet.network_address<gateway<subnet.broadcast_address): raise RuntimeError()
+  address=subnet.broadcast_address-1
+  if address==gateway: address-=1
+  host=t["dns_name"].removesuffix(".")
+  if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+",host) is None: raise RuntimeError()
+  origin="https://"+host+":8443"
+  return str(address),["--serve","--issuer",origin+"/realms/r-"+runid,
+    "--client-id","c-"+runid,"--public-origin",origin,"--route-prefix","/rp",
+    "--bind-mode","container-private-ip-v2","--container-ip",str(address),"--port","8081"]
 
 def validate_volume(name):
   values=json.loads(run(["podman","volume","inspect",name])); v=values[0]
@@ -159,13 +285,11 @@ def verify_tls_source(reference, directory_mode, file_mode=None):
     finally: os.close(file_fd)
   finally: os.close(fd)
 
-def validate_container(cid,role):
+def validate_container(cid,role,*,verify_rp_serve=False):
   values=json.loads(run(["podman","inspect",cid])); v=values[0]; cfg=v.get("Config") or {}; hc=v.get("HostConfig") or {}
   labels=cfg.get("Labels") or {}; ports=hc.get("PortBindings") or {}
   expected_volume="issue74-keycloak-data-"+runid if role=="keycloak" else None
   mounts=v.get("Mounts") or []
-  if role=="keycloak" and p.get("private_backends") is True:
-    if cfg.get("Cmd") != ["start-dev","--proxy-headers=xforwarded","--proxy-trusted-addresses=caddy"]: raise RuntimeError()
   if role=="keycloak":
     if (len(mounts)!=1 or mounts[0].get("Type")!="volume"
         or mounts[0].get("Name")!=expected_volume
@@ -174,36 +298,44 @@ def validate_container(cid,role):
     validate_volume(expected_volume)
   elif role=="caddy":
     tls=p.get("caddy_tls") or {}
-    expected_mounts=[
-      ("Caddyfile", "/etc/caddy/Caddyfile"),
-      ("assetlinks.json", "/run/keycloakctl/assetlinks/assetlinks.json"),
-      (tls.get("certificate_ref"), "/run/keycloakctl/tls/certificate.pem"),
-      (tls.get("private_key_ref"), "/run/keycloakctl/tls/private-key.pem")]
-    if len(mounts)!=4: raise RuntimeError()
-    for mount,(source_ref,destination) in zip(mounts,expected_mounts):
-      if (type(source_ref) is not str or mount.get("Type")!="bind"
-          or mount.get("Destination")!=destination
+    v8=p.get("caddy_schema_version")==8
+    expected_mounts={
+      "/etc/caddy/Caddyfile": ("config", "Caddyfile", "caddyfile"),
+      "/run/keycloakctl/tls/certificate.pem": ("tls", tls.get("certificate_ref"), None),
+      "/run/keycloakctl/tls/private-key.pem": ("tls", tls.get("private_key_ref"), None)}
+    if not v8:
+      expected_mounts["/run/keycloakctl/assetlinks/assetlinks.json"]=(
+        "config", "assetlinks.json", "assetlinks")
+    if len(mounts)!=len(expected_mounts): raise RuntimeError()
+    seen=set()
+    for mount in mounts:
+      destination=mount.get("Destination")
+      expected=expected_mounts.get(destination)
+      if (expected is None or destination in seen or mount.get("Type")!="bind"
           or mount.get("RW") is not False):
         raise RuntimeError()
-      if destination in ("/etc/caddy/Caddyfile", "/run/keycloakctl/assetlinks/assetlinks.json"):
-        source_name="Caddyfile" if destination=="/etc/caddy/Caddyfile" else "assetlinks.json"
+      seen.add(destination)
+      source_kind,source_value,config_kind=expected
+      if source_kind=="config":
         expected_source=os.path.join(os.environ["HOME"],".local","state",
-          "keycloakctl","runs",runid,source_name)
-        kind="caddyfile" if source_name=="Caddyfile" else "assetlinks"
-        if mount.get("Source")!=expected_source or read_config(kind).get("sha256")!=p["config_hashes"].get(kind):
+          "keycloakctl","runs",runid,source_value)
+        if (mount.get("Source")!=expected_source
+            or read_config(config_kind).get("sha256")!=p["config_hashes"].get(config_kind)):
           raise RuntimeError()
-      elif mount.get("Source")!=os.path.join(os.environ["HOME"],*source_ref.split("/")):
+      elif (type(source_value) is not str
+            or mount.get("Source")!=os.path.join(os.environ["HOME"],*source_value.split("/"))):
         raise RuntimeError()
+    if seen!=set(expected_mounts): raise RuntimeError()
   elif mounts: raise RuntimeError()
   if (v.get("Id")!=cid or labels.get(label)!=runid
       or labels.get("io.decent.lifecycle.role")!=role
-      or labels.get("io.decent.lifecycle.name")!="issue74-"+role+"-"+runid
-      or v.get("Image")!=p["images"][role]): raise RuntimeError()
+      or labels.get("io.decent.lifecycle.name")!="issue74-"+role+"-"+runid): raise RuntimeError()
+  validate_image(v.get("Image"),p["images"][role])
   found=[]
   for cp, binds in ports.items():
     for b in binds or []: found.append((int(cp.split("/")[0]),int(b.get("HostPort")),b.get("HostIp")))
   if role=="caddy":
-    expected_bindings=[(443,443,t["ip_address"]),(8443,8443,t["ip_address"])]
+    expected_bindings=[(8443,8443,t["ip_address"])] if p.get("caddy_schema_version")==8 else [(443,443,t["ip_address"]),(8443,8443,t["ip_address"])]
   else:
     host,inner=(18080,8080) if role=="keycloak" else (18081,8081)
     expected_bindings=[] if p.get("private_backends") is True else [(inner,host,t["ip_address"])]
@@ -211,24 +343,41 @@ def validate_container(cid,role):
   networks=(v.get("NetworkSettings") or {}).get("Networks") or {}
   if len(networks)!=1: raise RuntimeError()
   network=next(iter(networks.values()))
-  if network.get("Aliases") != [role]: raise RuntimeError()
-  validate_network(network.get("NetworkID"))
+  if type(network.get("Aliases")) is not list or role not in network["Aliases"]: raise RuntimeError()
+  attachment=network
+  network=validate_network(attachment.get("NetworkID"))
+  if role=="keycloak" and p.get("private_backends") is True:
+    expected_command=["start-dev","--proxy-headers=xforwarded",
+      "--proxy-trusted-addresses="+network_subnet_cidr(network)]
+    if cfg.get("Cmd")!=expected_command: raise RuntimeError()
+  if verify_rp_serve and role=="rp" and p.get("caddy_schema_version")==8:
+    address,command=rp_serve_spec(network)
+    if (cfg.get("Cmd")!=command or ((v.get("State") or {}).get("Running") is True
+        and attachment.get("IPAddress")!=address)): raise RuntimeError()
+
 
 def inspect(kind,rid):
   if kind=="network":
-    n=json.loads(run(["podman","network","inspect",rid]))[0]
-    return {"id":n.get("id"),"name":n.get("name"),"labels":n.get("Labels") or {},"private":n.get("internal") is True}
+    n=validate_network(rid)
+    return {"id":n.get("id"),"name":n.get("name"),
+      "labels":n.get("Labels") or n.get("labels") or {},
+      "private":n.get("internal") is True,"subnet_cidr":network_subnet_cidr(n)}
   if kind=="volume":
     v=validate_volume(rid)
     return {"name":v.get("Name"),"labels":v.get("Labels") or {},
       "owner_run_id":(v.get("Labels") or {}).get(label),"private":True}
   v=json.loads(run(["podman","inspect",rid]))[0]; cfg=v.get("Config") or {}; hc=v.get("HostConfig") or {}; ns=(v.get("NetworkSettings") or {}).get("Networks") or {}
   aliases=[]; netid=None
-  for entry in ns.values(): aliases=entry.get("Aliases") or []; netid=entry.get("NetworkID") or netid
+  for entry in ns.values():
+    aliases=entry.get("Aliases") or []
+    network=validate_network(entry.get("NetworkID"))
+    netid=network.get("id")
   bindings=hc.get("PortBindings") or {}; hp=cp=ha=None
   for key, binds in bindings.items():
     if binds: cp=int(key.split("/")[0]); hp=int(binds[0].get("HostPort")); ha=binds[0].get("HostIp")
   labels=cfg.get("Labels") or {}; role=labels.get("io.decent.lifecycle.role")
+  if role not in ("keycloak","rp","caddy") or role not in aliases: raise RuntimeError()
+  aliases=[role]
   state=(v.get("State") or {}).get("Running")
   if type(state) is not bool: raise RuntimeError()
   if role=="caddy":
@@ -238,22 +387,22 @@ def inspect(kind,rid):
         published_ports.append({"host_port":int(bind.get("HostPort")),
           "container_port":int(key.split("/")[0])})
     return {"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),
-      "labels":{label:labels.get(label)},"image_id":v.get("Image"),
+      "labels":{label:labels.get(label)},"image_id":p["images"]["caddy"],
       "network_id":netid,"aliases":aliases,"private_network":bool(netid),
       "host_address":t["ip_address"],"published_ports":published_ports,
-      "mounts":[{"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
-        "destination":"/etc/caddy/Caddyfile","read_only":True},
-        {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
-        "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
-        {"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
+      "mounts":([{"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
+        "destination":"/etc/caddy/Caddyfile","read_only":True}]
+        + ([] if p.get("caddy_schema_version")==8 else [{"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
+        "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True}])
+        + [{"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
         "destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
         {"source":"$HOME/"+p["caddy_tls"]["private_key_ref"],
-        "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}],
+        "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]),
       "role":"caddy","running":state}
   if p.get("private_backends") is True:
     cp=8080 if labels.get("io.decent.lifecycle.role")=="keycloak" else 8081
   result={"id":v.get("Id"),"name":labels.get("io.decent.lifecycle.name"),"labels":{label:labels.get(label)},
-    "image_id":v.get("Image"),"network_id":netid,"aliases":aliases,"private_network":bool(netid),
+    "image_id":p["images"][role],"network_id":netid,"aliases":aliases,"private_network":bool(netid),
     "host_address":ha,"host_port":hp,"container_port":cp,"admin_host_port":None,
     "data_volume":("issue74-keycloak-data-"+runid if labels.get("io.decent.lifecycle.role")=="keycloak" else None),
     "role":labels.get("io.decent.lifecycle.role"),"running":state}
@@ -409,6 +558,38 @@ elif op=="private_directory_absent":
       if os.listdir(directory): emit({"absent":False})
       else: emit({"absent":False})
     finally: os.close(directory); os.close(parent)
+elif op=="read_tailscale_serve_status":
+  if a!={}: raise RuntimeError()
+  verify_target()
+  status=json.loads(run(["tailscale","serve","status","--json"]))
+  verify_target()
+  if type(status) is not dict: raise RuntimeError()
+  emit(status)
+elif op=="read_teardown_absence_inventory":
+  names={"keycloak-container":"issue74-keycloak-"+runid,
+    "rp-container":"issue74-rp-"+runid,
+    "caddy-container":"issue74-caddy-"+runid,
+    "network":"issue74-"+runid,
+    "keycloak-data-volume":"issue74-keycloak-data-"+runid,
+    "podman-secret":"decent-keycloak-bootstrap-"+runid}
+  statuses={}
+  checks={"keycloak-container":["podman","container","exists"],
+    "rp-container":["podman","container","exists"],
+    "caddy-container":["podman","container","exists"],
+    "network":["podman","network","exists"],
+    "keycloak-data-volume":["podman","volume","exists"],
+    "podman-secret":["podman","secret","exists"]}
+  for kind,name in names.items():
+    result=subprocess.run(checks[kind]+[name],stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,timeout=20,check=False)
+    if result.returncode==1: statuses[kind]="absent"
+    elif result.returncode==0: statuses[kind]="present"
+    else: raise RuntimeError()
+  parent,directory=existing_private_directory()
+  if directory is None: directory_absent=True
+  else:
+    os.close(directory); os.close(parent); directory_absent=False
+  emit({"run_private_directory_absent":directory_absent,"resources":statuses})
 elif op=="remove_private_directory":
   parent,directory=existing_private_directory()
   if directory is None: emit({"removed":True})
@@ -432,8 +613,12 @@ elif op=="image_present":
   elif exists.returncode!=0: raise RuntimeError()
   else:
     inspected=json.loads(run(["podman","image","inspect",image_id]))
-    if (type(inspected) is not list or len(inspected)!=1
-        or (inspected[0].get("Id") or inspected[0].get("ID"))!=image_id):
+    observed_id=(inspected[0].get("Id") or inspected[0].get("ID")) if type(inspected) is list and len(inspected)==1 else None
+    expected_id=image_id.removeprefix("sha256:")
+    if (type(observed_id) is not str
+        or observed_id.removeprefix("sha256:")!=expected_id
+        or len(expected_id)!=64
+        or any(c not in "0123456789abcdef" for c in expected_id)):
       raise RuntimeError()
     emit({"present":True})
 elif op=="create_volume":
@@ -459,13 +644,24 @@ elif op=="remove_volume":
   if exists.returncode!=1: raise RuntimeError()
   emit({"removed":True})
 elif op=="create_network":
-  s=a["spec"]; verify_target(); netid=run(["podman","network","create","--internal","--label",label+"="+runid,s["name"]]).decode().strip()
-  if not netid: raise RuntimeError()
-  emit({"id":netid})
+  s=a["spec"]; verify_target(); run(["podman","network","create","--internal","--label",label+"="+runid,s["name"]])
+  # Podman create prints the network name (and older versions may print a
+  # path), not a stable ID. Trust only the exact run-scoped inspect readback.
+  values=json.loads(run(["podman","network","inspect",s["name"]]))
+  if type(values) is not list or len(values)!=1: raise RuntimeError()
+  observed_id=values[0].get("id")
+  if (type(observed_id) is not str
+      or re.fullmatch(r"[0-9a-f]{64}",observed_id) is None
+      or values[0].get("name")!=s["name"]
+      or values[0].get("internal") is not True
+      or (values[0].get("Labels") or values[0].get("labels") or {}).get(label)!=runid):
+    raise RuntimeError()
+  validate_network(observed_id); verify_target()
+  emit({"id":observed_id})
 elif op=="read_network": emit(inspect("network",a["id"]))
 elif op=="create_container":
   s=a["spec"]; role=s["role"]; name=s["name"]
-  validate_network(s["network_id"])
+  network=validate_network(s["network_id"])
   expected_volume="issue74-keycloak-data-"+runid if role=="keycloak" else None
   if s.get("data_volume")!=expected_volume: raise RuntimeError()
   if expected_volume is not None: validate_volume(expected_volume)
@@ -474,18 +670,23 @@ elif op=="create_container":
     "--label","io.decent.lifecycle.role="+role,"--label","io.decent.lifecycle.name="+name]
   if role=="caddy":
     tls=p.get("caddy_tls") or {}
+    v8=p.get("caddy_schema_version")==8
+    expected_ports=[{"host_port":8443,"container_port":8443}] if v8 else [
+      {"host_port":443,"container_port":443},{"host_port":8443,"container_port":8443}]
+    expected_mounts=[
+      {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
+       "destination":"/etc/caddy/Caddyfile","read_only":True}]
+    if not v8: expected_mounts.append({"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
+       "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True})
+    expected_mounts += [
+      {"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
+       "destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
+      {"source":"$HOME/"+p["caddy_tls"]["private_key_ref"],
+       "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]
     if (p.get("private_backends") is not True or s.get("host_address")!=t["ip_address"]
-        or s.get("published_ports")!=[{"host_port":443,"container_port":443},
-          {"host_port":8443,"container_port":8443}] or s.get("mounts")!=[
-          {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/Caddyfile",
-           "destination":"/etc/caddy/Caddyfile","read_only":True},
-          {"source":"$HOME/.local/state/keycloakctl/runs/"+runid+"/assetlinks.json",
-           "destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
-          {"source":"$HOME/"+p["caddy_tls"]["certificate_ref"],
-           "destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
-          {"source":"$HOME/"+p["caddy_tls"]["private_key_ref"],
-           "destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]): raise RuntimeError()
-    for kind,filename in (("caddyfile","Caddyfile"),("assetlinks","assetlinks.json")):
+        or s.get("published_ports")!=expected_ports or s.get("mounts")!=expected_mounts): raise RuntimeError()
+    config_kinds=(("caddyfile","Caddyfile"),) if v8 else (("caddyfile","Caddyfile"),("assetlinks","assetlinks.json"))
+    for kind,filename in config_kinds:
       if read_config(kind).get("sha256")!=p["config_hashes"].get(kind): raise RuntimeError()
     if (set(tls)!={"source","certificate_ref","private_key_ref","directory_mode",
         "private_key_mode","mount_mode"} or tls.get("source")!="tailscale-issued-https"
@@ -495,7 +696,7 @@ elif op=="create_container":
       raise RuntimeError()
     verify_tls_source(tls["certificate_ref"],tls["directory_mode"])
     verify_tls_source(tls["private_key_ref"],tls["directory_mode"],tls["private_key_mode"])
-    for port in (443,8443): cmd.extend(["-p",s["host_address"]+":"+str(port)+":"+str(port)])
+    for port in ((8443,) if v8 else (443,8443)): cmd.extend(["-p",s["host_address"]+":"+str(port)+":"+str(port)])
     for mount in s["mounts"]:
       if mount["destination"]=="/etc/caddy/Caddyfile":
         source=os.path.join(os.environ["HOME"],".local","state","keycloakctl","runs",runid,"Caddyfile")
@@ -515,19 +716,24 @@ elif op=="create_container":
   if expected_volume is not None:
     cmd[-1:-1]=["--volume",expected_volume+":/opt/keycloak/data:Z,U"]
   if role=="keycloak" and p.get("private_backends") is True:
-    expected_command=["start-dev","--proxy-headers=xforwarded","--proxy-trusted-addresses=caddy"]
+    expected_command=["start-dev","--proxy-headers=xforwarded",
+      "--proxy-trusted-addresses="+network_subnet_cidr(validate_network(s["network_id"]))]
     if s.get("command")!=expected_command: raise RuntimeError()
     cmd.extend(expected_command)
   elif "command" in s:
     raise RuntimeError()
+  if role=="rp" and p.get("caddy_schema_version")==8:
+    address,command=rp_serve_spec(network)
+    cmd[-1:-1]=["--ip",address]
+    cmd.extend(command)
   verify_target(); out=run(cmd).decode().strip()
   if not out: raise RuntimeError()
-  verify_target(); validate_container(out,role); verify_target()
+  verify_target(); validate_container(out,role,verify_rp_serve=True); verify_target()
   emit({"id":out})
 elif op=="read_container": emit(inspect("container",a["id"]))
 elif op=="bootstrap_admin":
   name=a["secret_name"]; volume="issue74-keycloak-data-"+runid
-  if name!="issue74-bootstrap-admin": raise RuntimeError()
+  if name!="decent-keycloak-bootstrap-"+runid: raise RuntimeError()
   validate_volume(volume)
   exists=subprocess.run(["podman","secret","exists",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
   if exists.returncode!=1: raise RuntimeError()
@@ -550,7 +756,7 @@ elif op=="bootstrap_admin":
     "if IFS= read -r extra <&3; then exit 2; fi",
     "exec 3<&-",
     "export KEYCLOAKCTL_BOOTSTRAP_ADMIN_SECRET",
-    "exec /opt/keycloak/bin/kc.sh bootstrap-admin service --client-id "+client_id
+    "exec /opt/keycloak/bin/kc.sh bootstrap-admin service --optimized --client-id "+client_id
       +" --client-secret:env=KEYCLOAKCTL_BOOTSTRAP_ADMIN_SECRET --no-prompt",
   ))+"\n"
 
@@ -558,19 +764,22 @@ elif op=="bootstrap_admin":
     volume+":/opt/keycloak/data:Z,U","--secret",
     name+",target="+secret_path+",type=mount,uid=1000,gid=0,mode=0400",
     "--entrypoint","/bin/bash",p["images"]["keycloak"],"-c",script]
-  verify_target(); run(cmd); verify_target()
+  verify_target(); failure=run_status(cmd); verify_target()
+  if failure is not None:
+    emit({"bootstrap_failure":{"stage":"bootstrap-admin",**failure}})
+    raise SystemExit(0)
   emit({"admin_id":client_id,"secret_name":name,"owner_run_id":runid})
 elif op=="admin_rest":
   nid=a["network_id"]; image=a["image_id"]; name=a["secret_name"]
   validate_network(nid)
-  if image!=p["images"]["rp"] or name!="issue74-bootstrap-admin": raise RuntimeError()
+  if image!=p["images"]["rp"] or name!="decent-keycloak-bootstrap-"+runid: raise RuntimeError()
   inspected=json.loads(run(["podman","secret","inspect",name]))
   if (type(inspected) is not list or len(inspected)!=1
       or (inspected[0].get("Spec") or {}).get("Name")!=name
       or (inspected[0].get("Spec") or {}).get("Labels")!={label:runid,
         "io.decent.lifecycle.purpose":"bootstrap-admin"}): raise RuntimeError()
   program=a["program"]
-  if type(program) is not str or len(program)>16384: raise RuntimeError()
+  if type(program) is not str or len(program)>32768: raise RuntimeError()
   data=sys.stdin.buffer.read(32769)
   if len(data)>32768: raise RuntimeError()
   cmd=["podman","run","--pull=never","--rm","--interactive","--network",nid,
@@ -581,16 +790,119 @@ elif op=="admin_rest":
   emit(result)
 elif op=="start_container":
   cid=a["id"]; role=a["role"]
-  validate_container(cid,role)
-  current=inspect("container",cid)
+  if role not in ("keycloak","rp","caddy"): raise RuntimeError()
+  start_wall=None; start_clock=None; ps_state=None; inspect_state=None
+  def capture_start_failure():
+    end_wall=time.time()
+    evidence={"run_id":runid,"container_id":cid,"ps":ps_state,"inspect":inspect_state,
+      "inspect_at_decision":inspect_state is not None,
+      "elapsed_ms":min(300000,int((time.monotonic()-start_clock)*1000)),
+      "init_visible":None,"events":None,"log_signatures":None}
+    if inspect_state is None:
+      try: evidence["inspect"]=startup_state(timeout=2)
+      except Exception: return evidence
+    try:
+      rows=run(["podman","top",cid,"pid"],timeout=2).decode("ascii").split()
+      if rows and rows[0]=="PID" and all(re.fullmatch(r"[1-9][0-9]*",row) for row in rows[1:]):
+        evidence["init_visible"]="1" in rows[1:]
+    except Exception: pass
+    try:
+      raw=run(["podman","events","--stream=false","--no-trunc","--filter","container="+cid,
+        "--since",str(start_wall),"--until",str(end_wall),"--format","json"],timeout=2)
+      events=[]
+      for line in raw.splitlines():
+        event=json.loads(line)
+        if event.get("ID")!=cid or event.get("Type")!="container": continue
+        status=event.get("Status")
+        if status not in ("start","stop","died","restart","exited","kill","cleanup"): continue
+        rc=event.get("ContainerExitCode") if status in ("died","exited") else None
+        events.append({"status":status,"exit_code":rc if type(rc) is int and -255<=rc<=255 else None})
+      evidence["events"]=events[-16:]
+    except Exception: pass
+    try:
+      text=run(["podman","logs","--tail","80",cid],timeout=2,merge_stderr=True).lower()
+      evidence["log_signatures"]=[name for name,markers in (
+        ("listener-ready",(b"listening on:",)),
+        ("server-start-failed",(b"failed to start server",b"failed to start quarkus")),
+        ("invalid-option",(b"unknown option",b"unrecognized option",b"not a valid ip address")),
+        ("address-in-use",(b"address already in use",)),
+        ("permission-denied",(b"permission denied",b"accessdeniedexception")),
+        ("java-memory-error",(b"outofmemoryerror",b"java heap space")),
+        ("jvm-fatal-error",(b"a fatal error has been detected by the java runtime",)),
+      ) if any(marker in text for marker in markers)]
+    except Exception: pass
+    return evidence
+  def start_failure(step,category,exit_code=None,oom_killed=None,state=None):
+    value={"stage":role+"-container-start","step":step,"category":category}
+    if exit_code is not None: value["exit_code"]=exit_code
+    if oom_killed is not None: value["oom_killed"]=oom_killed
+    if state is not None: value["state"]=state
+    result={"start_failure":value}
+    if start_wall is not None and step in ("podman-start","post-start-state","post-start-readback"):
+      result["evidence"]=capture_start_failure()
+    emit(result)
+    raise SystemExit(0)
+  def startup_state(timeout=20):
+    values=json.loads(run(["podman","inspect",cid],timeout=timeout))
+    if type(values) is not list or len(values)!=1 or type(values[0]) is not dict:
+      raise RuntimeError()
+    value=values[0]; labels=(value.get("Config") or {}).get("Labels") or {}
+    if (value.get("Id")!=cid or labels.get(label)!=runid
+        or labels.get("io.decent.lifecycle.role")!=role
+        or labels.get("io.decent.lifecycle.name")!="issue74-"+role+"-"+runid): raise RuntimeError()
+    state=value.get("State")
+    if type(state) is not dict: raise RuntimeError()
+    status=state.get("Status"); running=state.get("Running")
+    rc=state.get("ExitCode"); oom=state.get("OOMKilled")
+    if (status not in ("created","running","paused","restarting","exited","dead","removing")
+        or type(running) is not bool or type(oom) is not bool or type(rc) is not int or not -255<=rc<=255):
+      raise RuntimeError()
+    return {"state":status,"running":running,"exit_code":rc,"oom_killed":oom}
+  try: validate_container(cid,role,verify_rp_serve=True)
+  except Exception: start_failure("container-validation","remote-helper-failed")
+  try: current=inspect("container",cid)
+  except Exception: start_failure("pre-start-readback","remote-helper-failed")
   if current["running"] is not True:
-    verify_target(); run(["podman","start",cid]); verify_target()
-  observed=inspect("container",cid)
-  if observed["running"] is not True: raise RuntimeError()
+    try: verify_target()
+    except Exception: start_failure("target-check-before-start","remote-helper-failed")
+    start_wall=time.time(); start_clock=time.monotonic()
+    failure=run_status(["podman","start",cid])
+    if failure is not None:
+      start_failure("podman-start",failure["category"],failure.get("exit_code"))
+    try: verify_target()
+    except Exception: start_failure("target-check-after-start","remote-helper-failed")
+  deadline=time.monotonic()+30
+  while True:
+    try:
+      synced=run(["podman","ps","--all","--sync","--no-trunc","--filter","id="+cid,
+        "--format","{{.ID}}|{{.State}}|{{.Exited}}|{{.ExitCode}}"]).decode("utf-8").strip().split("|")
+      if (len(synced)!=4 or synced[0]!=cid
+          or synced[1] not in ("created","initialized","running","paused","restarting",
+            "exited","dead","removing","stopping","stopped","unknown")
+          or synced[2] not in ("true","false")):
+        start_failure("post-start-state","state-unavailable")
+      ps_exit_code=int(synced[3])
+      if not -255<=ps_exit_code<=255: start_failure("post-start-state","state-unavailable")
+      ps_state={"state":synced[1],"exited":synced[2]=="true","exit_code":ps_exit_code}
+    except Exception: start_failure("post-start-state","state-unavailable")
+    if synced[1]=="running" and synced[2]=="false": break
+    if time.monotonic()>=deadline:
+      if synced[1] in ("exited","dead") and synced[2]=="true":
+        try: inspect_state=startup_state()
+        except Exception: start_failure("post-start-state","state-unavailable")
+        if inspect_state["state"] not in ("exited","dead") or inspect_state["exit_code"]!=ps_exit_code:
+          start_failure("post-start-state","state-unavailable")
+        start_failure("post-start-state","container-exited",inspect_state["exit_code"],
+          inspect_state["oom_killed"],inspect_state["state"])
+      start_failure("post-start-state","startup-deadline",state=synced[1])
+    time.sleep(1)
+  if role=="rp" and p.get("caddy_schema_version")==8:
+    try: validate_container(cid,role,verify_rp_serve=True)
+    except Exception: start_failure("post-start-readback","remote-helper-failed")
   emit({"id":cid,"running":True})
 elif op=="read_bootstrap_secret":
   name=a["name"]
-  if name!="issue74-bootstrap-admin": raise RuntimeError()
+  if name!="decent-keycloak-bootstrap-"+runid: raise RuntimeError()
   exists=subprocess.run(["podman","secret","exists",name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20,check=False)
   if exists.returncode==1: emit(None)
   elif exists.returncode!=0: raise RuntimeError()
@@ -603,7 +915,7 @@ elif op=="read_bootstrap_secret":
     emit({"name":name,"owner_run_id":runid,"purpose":"bootstrap-admin"})
 elif op=="remove_bootstrap_secret":
   name=a["name"]
-  if name!="issue74-bootstrap-admin": raise RuntimeError()
+  if name!="decent-keycloak-bootstrap-"+runid: raise RuntimeError()
   inspected=json.loads(run(["podman","secret","inspect",name]))
   if (type(inspected) is not list or len(inspected)!=1
       or (inspected[0].get("Spec") or {}).get("Name")!=name
@@ -632,7 +944,7 @@ elif op=="read_resource_by_locator":
     nid=n.get("id")
     if n.get("name")!=locator or type(nid) is not str or not nid: raise RuntimeError()
     n=validate_network(nid); emit({"id":nid,"name":n.get("name"),
-      "labels":n.get("Labels") or {},"private":n.get("internal") is True})
+      "labels":n.get("Labels") or n.get("labels") or {},"private":n.get("internal") is True})
   elif kind=="keycloak-data-volume":
     v=validate_volume(locator); emit({"name":v.get("Name"),"labels":v.get("Labels") or {},
       "owner_run_id":(v.get("Labels") or {}).get(label),"private":True})
@@ -749,7 +1061,8 @@ class TailscalePodmanAdapter:
                  tailscale_binary="tailscale", bound_intent_sha256=None,
                  baseline_raw=None, caddy_image_id=None,
                  caddyfile_sha256=None, assetlinks_sha256=None,
-                 caddy_tls=None, caddyfile_bytes=None, assetlinks_bytes=None):
+                 caddy_tls=None, caddyfile_bytes=None, assetlinks_bytes=None,
+                 caddy_intent_version=7):
     try:
       self.target = _identity(target)
       if type(run_id) is not str or RUN_RE.fullmatch(run_id) is None:
@@ -765,9 +1078,15 @@ class TailscalePodmanAdapter:
           and (type(bound_intent_sha256) is not str
                or re.fullmatch(r"[0-9a-f]{64}", bound_intent_sha256) is None)):
         raise ValueError
-      caddy_bindings = (caddy_image_id, caddyfile_sha256, assetlinks_sha256)
+      if type(caddy_intent_version) is not int or caddy_intent_version not in (6, 7, 8):
+        raise ValueError
+      v8 = caddy_intent_version == 8
+      caddy_bindings = (caddy_image_id, caddyfile_sha256) if v8 else (
+          caddy_image_id, caddyfile_sha256, assetlinks_sha256)
       if (any(value is None for value in caddy_bindings) and not all(
           value is None for value in caddy_bindings)):
+        raise ValueError
+      if v8 and (assetlinks_sha256 is not None or assetlinks_bytes is not None):
         raise ValueError
       if caddy_image_id is not None and bound_intent_sha256 is None:
         raise ValueError
@@ -797,6 +1116,7 @@ class TailscalePodmanAdapter:
             or caddy_tls["certificate_ref"] == caddy_tls["private_key_ref"]):
         raise ValueError
       self.run_id = run_id
+      self._caddy_intent_version = caddy_intent_version
       self.bound_intent_sha256 = bound_intent_sha256
       self._config_hashes = {"caddyfile": caddyfile_sha256,
                              "assetlinks": assetlinks_sha256}
@@ -834,7 +1154,9 @@ class TailscalePodmanAdapter:
         raise ValueError
       self.tailscale_binary = tailscale_binary
       self.last_error = None
+      self.last_diagnostic = None
       self.network_id = None
+      self.network_subnet_cidr = None
       self.data_volume_id = None
     except Exception:
       raise RemoteOperationRejected("remote operation failed") from None
@@ -876,9 +1198,39 @@ class TailscalePodmanAdapter:
     if run_id != self.run_id:
       raise RuntimeError
     from scripts import keycloakctl_cli
-    with keycloakctl_cli.open_directory((*keycloakctl_cli.RUNS, run_id)) as directory:
-      self._validate_journal_directory(directory)
-      return self._read_attempt_journal_at(directory)
+    try:
+      directory_context = keycloakctl_cli.open_directory((*keycloakctl_cli.RUNS, run_id))
+      with directory_context as directory:
+        self._validate_journal_directory(directory)
+        return self._read_attempt_journal_at(directory)
+    except FileNotFoundError:
+      return None
+
+  def read_tailscale_serve_status(self):
+    result = self._request("read_tailscale_serve_status", {})
+    if type(result) is not dict:
+      self._reject()
+    from scripts import keycloakctl_cli
+    try:
+      return keycloakctl_cli.canonical_json(result)
+    except Exception:
+      self._reject()
+
+  def read_teardown_absence_inventory(self, run_id):
+    if run_id != self.run_id:
+      self._reject()
+    result = self._request("read_teardown_absence_inventory", {})
+    expected = {"keycloak-container", "rp-container", "caddy-container",
+                "network", "keycloak-data-volume", "podman-secret"}
+    if (type(result) is not dict
+        or set(result) != {"run_private_directory_absent", "resources"}
+        or type(result["run_private_directory_absent"]) is not bool
+        or type(result["resources"]) is not dict
+        or set(result["resources"]) != expected
+        or any(type(value) is not str or value not in ("absent", "present")
+               for value in result["resources"].values())):
+      self._reject()
+    return result
 
   def _read_ownership_record_at(self, directory):
     from scripts import keycloakctl_cli
@@ -987,13 +1339,16 @@ class TailscalePodmanAdapter:
 
   def _request(self, operation, args, *, stdin_payload=None):
     proc = None
+    self.last_error = None
     try:
       if stdin_payload is not None and (
           type(stdin_payload) is not bytes or len(stdin_payload) > MAX_REMOTE_CONFIG_BYTES):
         raise ValueError
       payload = json.dumps({"op": operation, "run_id": self.run_id,
         "target": self.target, "images": self.images,
+        "network_id": self.network_id,
         "private_backends": self.caddy_image_id is not None,
+        "caddy_schema_version": self._caddy_intent_version,
         "config_hashes": self._config_hashes, "caddy_tls": self._caddy_tls,
         "args": args}, sort_keys=True,
         separators=(",", ":"), ensure_ascii=True)
@@ -1009,7 +1364,13 @@ class TailscalePodmanAdapter:
           raise BrokenPipeError
         proc.stdin.write(stdin_payload)
         proc.stdin.close()
-      stdout, _stderr = _read_bounded(proc, self.timeout, self.output_limit)
+      operation_timeout = (
+          max(self.timeout, ADMIN_HELPER_RPC_TIMEOUT)
+          if operation in ("bootstrap_admin", "admin_rest")
+          else max(self.timeout, START_CONTAINER_RPC_TIMEOUT)
+          if operation == "start_container"
+          else self.timeout)
+      stdout, _stderr = _read_bounded(proc, operation_timeout, self.output_limit)
       result = json.loads(stdout.decode("utf-8"))
       if type(result) is not dict and result is not None:
         raise ValueError
@@ -1112,8 +1473,8 @@ class TailscalePodmanAdapter:
         from scripts import issue74_restricted_artifacts
         self._owner_configs = issue74_restricted_artifacts.load_restricted_configs(
             self._baseline)
-      field = "realm_raw" if name == "realm-source" else "client_raw"
-      value = getattr(self._owner_configs, field)
+      configs = self._owner_configs
+      value = configs.realm_bytes if name == "realm-source" else configs.oidc_client_bytes
       if type(value) is not bytes or len(value) > MAX_REMOTE_CONFIG_BYTES:
         self._reject()
       return value
@@ -1183,7 +1544,8 @@ class TailscalePodmanAdapter:
     """Return exact caller-supplied Caddy bytes only when intent-bound by digest."""
     try:
       if (run_id != self.run_id or name not in ("caddyfile", "assetlinks")
-          or self.caddy_image_id is None):
+          or self.caddy_image_id is None
+          or (self._caddy_intent_version == 8 and name != "caddyfile")):
         self._reject()
       data = self._caddy_artifacts.get(name)
       expected = self._config_hashes.get(name)
@@ -1261,9 +1623,18 @@ class TailscalePodmanAdapter:
     result = self._request("read_network", {"id": resource_id})
     expected = {"id": resource_id, "name": f"issue74-{self.run_id}",
           "labels": {LABEL: self.run_id}, "private": True}
-    if result != expected:
+    if (type(result) is not dict or any(result.get(key) != value
+        for key, value in expected.items()) or type(result.get("subnet_cidr")) is not str
+        or set(result) != set(expected) | {"subnet_cidr"}):
       self._reject()
-    return result
+    try:
+      subnet = ipaddress.ip_network(result["subnet_cidr"], strict=True)
+    except ValueError:
+      self._reject()
+    if subnet.version != 4 or not subnet.is_private or subnet.prefixlen > 30:
+      self._reject()
+    self.network_subnet_cidr = str(subnet)
+    return {**expected, "subnet_cidr": self.network_subnet_cidr}
 
   def create_container(self, spec):
     self._validate_container_spec(spec)
@@ -1285,9 +1656,39 @@ class TailscalePodmanAdapter:
     expected = f"issue74-keycloak-data-{self.run_id}"
     if type(data_volume) is not str or data_volume != expected:
       self._reject()
-    result = self._request("bootstrap_admin", {"secret_name": "issue74-bootstrap-admin"})
+    self.last_diagnostic = None
+    self.last_error = None
+    try:
+      secret_name = keycloakctl_bootstrap_secret.secret_name(self.run_id)
+      result = self._request("bootstrap_admin", {"secret_name": secret_name})
+    except Exception:
+      categories = {
+        "RuntimeError": "remote-helper-failed",
+        "TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+        "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+        "ValueError": "invalid-response", "OSError": "transport-failed",
+        "BrokenPipeError": "transport-failed"}
+      self.last_diagnostic = {"stage": "bootstrap-admin",
+          "category": categories.get(self.last_error, "remote-operation-failed")}
+      raise RemoteOperationRejected("remote operation failed") from None
+    if type(result) is dict and type(result.get("bootstrap_failure")) is dict:
+      failure = result["bootstrap_failure"]
+      if (failure.get("stage") != "bootstrap-admin"
+          or failure.get("category") not in ("command-exit", "command-timeout",
+                                              "command-start-failed")
+          or (failure["category"] == "command-exit"
+              and (type(failure.get("exit_code")) is not int
+                   or failure["exit_code"] == 0
+                   or not -255 <= failure["exit_code"] <= 255))
+          or (failure["category"] != "command-exit"
+              and set(failure) != {"stage", "category"})
+          or (failure["category"] == "command-exit"
+              and set(failure) != {"stage", "category", "exit_code"})):
+        self._reject()
+      self.last_diagnostic = dict(failure)
+      self._reject()
     if result != {"admin_id": "keycloakctl-bootstrap-admin-" + self.run_id,
-                  "secret_name": "issue74-bootstrap-admin",
+                  "secret_name": keycloakctl_bootstrap_secret.secret_name(self.run_id),
                   "owner_run_id": self.run_id}:
       self._reject()
     return {"admin_id": result["admin_id"], "secret_name": result["secret_name"]}
@@ -1298,7 +1699,7 @@ class TailscalePodmanAdapter:
         or type(config_bytes) is not bytes or len(config_bytes) > 32768):
       self._reject()
     args = {"network_id": network_id, "image_id": self.images["rp"],
-            "secret_name": "issue74-bootstrap-admin",
+            "secret_name": keycloakctl_bootstrap_secret.secret_name(self.run_id),
             "program": issue74_admin_rest.ADMIN_REST_HELPER}
     result = self._request("admin_rest", args, stdin_payload=config_bytes)
     expected = {"realm_id": "r-" + self.run_id}
@@ -1312,12 +1713,36 @@ class TailscalePodmanAdapter:
     return result
 
   def run_readiness_login(self, *, public_origin, issuer, client_id):
+    from scripts import issue74_admin_rest
     if (type(public_origin) is not str or type(issuer) is not str
         or type(client_id) is not str or not public_origin or not issuer or not client_id):
       self._reject()
-    result = self._run_admin_action({"action": "readiness-login",
-        "public_origin": public_origin, "issuer": issuer, "client_id": client_id})
+    self.last_diagnostic = None
+    try:
+      result = self._run_admin_action({"action": "readiness-login",
+          "public_origin": public_origin, "issuer": issuer, "client_id": client_id})
+    except Exception:
+      error_category = {
+          "TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+          "OSError": "transport-failed", "BrokenPipeError": "transport-failed",
+          "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+          "ValueError": "invalid-response",
+      }.get(self.last_error, "helper-execution-failed")
+      self.last_diagnostic = {"stage": "readiness-login", "step": "helper-execution",
+                              "category": error_category}
+      raise RemoteOperationRejected("remote operation failed") from None
+    if type(result) is dict and set(result) == {"readiness_login_failure"}:
+      failure = result["readiness_login_failure"]
+      diagnostic = issue74_admin_rest.validate_readiness_login_failure(failure)
+      if diagnostic is None:
+        self.last_diagnostic = {"stage": "readiness-login", "step": "helper-execution",
+                                "category": "invalid-response"}
+      else:
+        self.last_diagnostic = diagnostic
+      raise RemoteOperationRejected("remote operation failed") from None
     if result != {"status": "authenticated"}:
+      self.last_diagnostic = {"stage": "readiness-login", "step": "result-validation",
+                              "category": "invalid-response"}
       self._reject()
     return result
 
@@ -1329,38 +1754,134 @@ class TailscalePodmanAdapter:
                               separators=(",", ":")).encode("utf-8")
     result = self._request("admin_rest", {
         "network_id": self.network_id, "image_id": self.images["rp"],
-        "secret_name": "issue74-bootstrap-admin",
+        "secret_name": keycloakctl_bootstrap_secret.secret_name(self.run_id),
         "program": issue74_admin_rest.ADMIN_REST_HELPER},
         stdin_payload=config_bytes)
     return result
 
   def read_temporary_admin_account(self, client_id):
     expected = "keycloakctl-bootstrap-admin-" + self.run_id
+    stage = "temporary-admin-account-readback"
+    steps = {"token-acquisition", "client-query", "service-account-user-query",
+             "helper-execution"}
+    categories = {"credential-unavailable", "request-failed", "http-status",
+                  "response-too-large", "invalid-json", "invalid-response",
+                  "remote-timeout", "transport-failed", "remote-operation-failed"}
     if client_id != expected:
       self._reject()
-    result = self._run_admin_action({"action": "inspect", "client_id": client_id})
+    self.last_diagnostic = None
+    self.last_error = None
+    try:
+      result = self._run_admin_action({"action": "inspect", "client_id": client_id})
+    except Exception:
+      category = {"TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+          "OSError": "transport-failed", "BrokenPipeError": "transport-failed",
+          "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+          "ValueError": "invalid-response"}.get(self.last_error, "remote-operation-failed")
+      self.last_diagnostic = {"stage": stage, "step": "helper-execution",
+                              "category": category}
+      raise RemoteOperationRejected("remote operation failed") from None
+    if type(result) is dict and set(result) == {"admin_failure"}:
+      failure = result["admin_failure"]
+      failure_category = failure.get("category") if type(failure) is dict else None
+      allowed_failure_keys = {"stage", "step", "category"}
+      if failure_category == "http-status":
+        allowed_failure_keys.add("status")
+      elif failure_category == "credential-unavailable":
+        allowed_failure_keys.update({"bootstrap_status", "verifier_status"})
+      valid_statuses = all(
+          type(failure.get(key)) is int and 100 <= failure[key] <= 599
+          for key in ("bootstrap_status", "verifier_status")
+          if key in failure) if type(failure) is dict else False
+      if (type(failure) is not dict
+          or failure.get("stage") != stage
+          or failure.get("step") not in steps - {"helper-execution"}
+          or failure_category not in categories - {
+              "remote-timeout", "transport-failed", "remote-operation-failed"}
+          or set(failure) - allowed_failure_keys
+          or (failure_category == "http-status"
+              and (set(failure) != {"stage", "step", "category", "status"}
+                   or type(failure.get("status")) is not int
+                   or not 100 <= failure["status"] <= 599))
+          or (failure_category == "credential-unavailable"
+              and (set(failure) != {"stage", "step", "category",
+                                   "bootstrap_status", "verifier_status"}
+                   or not valid_statuses))
+          or (failure_category not in ("http-status", "credential-unavailable")
+              and set(failure) != {"stage", "step", "category"})):
+        self.last_diagnostic = {"stage": stage, "step": "helper-execution",
+                                "category": "invalid-response"}
+        self._reject()
+      self.last_diagnostic = dict(failure)
+      raise RemoteOperationRejected("remote operation failed") from None
     if result is None:
       return None
     if (type(result) is not dict or result.get("client_id") != client_id
         or type(result.get("client_resource_id")) is not str
         or not result["client_resource_id"]
         or type(result.get("user_id")) is not str or not result["user_id"]):
+      self.last_diagnostic = {"stage": stage, "step": "response-validation",
+                              "category": "invalid-response"}
       self._reject()
     return result
 
   def remove_temporary_admin_account(self, client_id, user_id):
     expected = "keycloakctl-bootstrap-admin-" + self.run_id
+    stage = "temporary-admin-account-readback"
     if (client_id != expected or type(user_id) is not str or not user_id):
       self._reject()
-    result = self._run_admin_action({"action": "teardown", "client_id": client_id,
-                                     "user_id": user_id})
+    self.last_diagnostic = None
+    self.last_error = None
+    try:
+      result = self._run_admin_action({"action": "teardown", "client_id": client_id,
+                                       "user_id": user_id})
+    except Exception:
+      category = {"TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+          "OSError": "transport-failed", "BrokenPipeError": "transport-failed",
+          "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+          "ValueError": "invalid-response"}.get(self.last_error, "remote-operation-failed")
+      self.last_diagnostic = {"stage": stage, "step": "helper-execution",
+                              "category": category}
+      raise RemoteOperationRejected("remote operation failed") from None
+    if type(result) is dict and set(result) == {"admin_failure"}:
+      failure = result["admin_failure"]
+      failure_category = failure.get("category") if type(failure) is dict else None
+      steps = {"token-acquisition", "client-query", "service-account-user-query"}
+      if failure_category == "http-status":
+        valid = (type(failure) is dict
+            and set(failure) == {"stage", "step", "category", "status"}
+            and type(failure.get("status")) is int
+            and 100 <= failure["status"] <= 599)
+      elif failure_category == "credential-unavailable":
+        valid = (type(failure) is dict
+            and set(failure) == {"stage", "step", "category",
+                                 "bootstrap_status", "verifier_status"}
+            and type(failure.get("bootstrap_status")) is int
+            and 100 <= failure["bootstrap_status"] <= 599
+            and type(failure.get("verifier_status")) is int
+            and 100 <= failure["verifier_status"] <= 599)
+      else:
+        valid = (type(failure) is dict
+            and set(failure) == {"stage", "step", "category"}
+            and failure_category in {"request-failed", "response-too-large",
+                "invalid-json", "invalid-response", "remote-timeout",
+                "transport-failed", "remote-operation-failed"})
+      if (not valid or failure.get("stage") != stage
+          or failure.get("step") not in steps):
+        self.last_diagnostic = {"stage": stage, "step": "helper-execution",
+                                "category": "invalid-response"}
+        self._reject()
+      self.last_diagnostic = dict(failure)
+      raise RemoteOperationRejected("remote operation failed") from None
     if result != {"admin_absent": True, "realm_absent": True,
                  "verifier_absent": True}:
+      self.last_diagnostic = {"stage": stage, "step": "response-validation",
+                              "category": "invalid-response"}
       self._reject()
     return result
 
   def read_bootstrap_secret(self, name):
-    if name != "issue74-bootstrap-admin":
+    if name != keycloakctl_bootstrap_secret.secret_name(self.run_id):
       self._reject()
     result = self._request("read_bootstrap_secret", {"name": name})
     if result is None:
@@ -1372,23 +1893,102 @@ class TailscalePodmanAdapter:
     return result
 
   def remove_bootstrap_secret(self):
-    result = self._request("remove_bootstrap_secret", {"name": "issue74-bootstrap-admin"})
+    result = self._request("remove_bootstrap_secret", {
+        "name": keycloakctl_bootstrap_secret.secret_name(self.run_id)})
     if result != {"removed": True}:
       self._reject()
     return None
 
   def start_container(self, resource_id):
+    self.last_start_evidence = None
     if type(resource_id) is not str or not resource_id:
       self._reject()
-    current = self.read_container(resource_id)
+    stage = "keycloak-container-start"
+    steps = {"container-validation", "pre-start-readback", "target-check-before-start",
+             "podman-start", "target-check-after-start", "post-start-readback",
+             "post-start-state", "start-request"}
+    categories = {"remote-helper-failed", "command-exit", "command-timeout",
+                  "command-start-failed", "not-running", "transport-failed",
+                  "invalid-response", "remote-operation-failed", "container-exited",
+                  "startup-deadline", "state-unavailable"}
+    self.last_diagnostic = None
+    self.last_error = None
+    try:
+      current = self.read_container(resource_id)
+    except Exception:
+      category = {"TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+          "OSError": "transport-failed", "BrokenPipeError": "transport-failed",
+          "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+          "ValueError": "invalid-response"}.get(self.last_error, "remote-operation-failed")
+      self.last_diagnostic = {"stage": stage, "step": "pre-start-readback",
+                              "category": category}
+      raise RemoteOperationRejected("remote operation failed") from None
     if current["running"] is True:
       return current
-    result = self._request("start_container", {
-        "id": resource_id, "role": current["role"]})
+    stage = current["role"] + "-container-start"
+    try:
+      result = self._request("start_container", {
+          "id": resource_id, "role": current["role"]})
+    except Exception:
+      category = {"TimeoutError": "remote-timeout", "TimeoutExpired": "remote-timeout",
+          "OSError": "transport-failed", "BrokenPipeError": "transport-failed",
+          "JSONDecodeError": "invalid-response", "UnicodeDecodeError": "invalid-response",
+          "ValueError": "invalid-response"}.get(self.last_error, "remote-operation-failed")
+      self.last_diagnostic = {"stage": stage, "step": "start-request", "category": category}
+      raise RemoteOperationRejected("remote operation failed") from None
+    if type(result) is dict and set(result) in ({"start_failure"}, {"start_failure", "evidence"}):
+      failure = result["start_failure"]
+      if (type(failure) is not dict or failure.get("stage") != stage
+          or failure.get("step") not in steps - {"start-request"}
+          or failure.get("category") not in categories - {"transport-failed", "invalid-response",
+              "remote-operation-failed"}
+          or (failure.get("category") == "command-exit"
+              and (type(failure.get("exit_code")) is not int
+                   or not -255 <= failure["exit_code"] <= 255
+                   or failure["exit_code"] == 0))
+          or (failure.get("category") == "container-exited"
+              and (failure.get("step") != "post-start-state"
+                   or type(failure.get("exit_code")) is not int
+                   or not -255 <= failure["exit_code"] <= 255
+                   or type(failure.get("oom_killed")) is not bool
+                   or failure.get("state") not in ("exited", "dead")
+                   or set(failure) != {"stage", "step", "category", "exit_code",
+                                       "oom_killed", "state"}))
+          or (failure.get("category") == "startup-deadline"
+              and (failure.get("step") != "post-start-state"
+                   or failure.get("state") not in {
+                       "created", "running", "paused", "restarting", "removing",
+                       "initialized", "stopping", "stopped", "unknown", "exited", "dead"}
+                   or set(failure) != {"stage", "step", "category", "state"}))
+          or (failure.get("category") == "state-unavailable"
+              and (failure.get("step") != "post-start-state"
+                   or set(failure) != {"stage", "step", "category"}))
+          or (failure.get("category") != "command-exit" and set(failure) !=
+              {"stage", "step", "category"}
+              and failure.get("category") not in {"container-exited", "startup-deadline"})
+          or (failure.get("category") == "command-exit" and set(failure) !=
+              {"stage", "step", "category", "exit_code"})):
+        self._reject()
+      if "evidence" in result:
+        if (failure["step"] not in ("podman-start", "post-start-state", "post-start-readback")
+            or not valid_start_evidence(result["evidence"], self.run_id, resource_id)):
+          self.last_diagnostic = {"stage": stage, "step": "start-request", "category": "invalid-response"}
+          self._reject()
+        self.last_start_evidence = deepcopy(result["evidence"])
+      self.last_diagnostic = dict(failure)
+      raise RemoteOperationRejected("remote operation failed") from None
     if result != {"id": resource_id, "running": True}:
+      self.last_diagnostic = {"stage": stage, "step": "post-start-readback",
+                              "category": "invalid-response"}
       self._reject()
-    observed = self.read_container(resource_id)
+    try:
+      observed = self.read_container(resource_id)
+    except Exception:
+      self.last_diagnostic = {"stage": stage, "step": "post-start-readback",
+                              "category": "remote-operation-failed"}
+      raise RemoteOperationRejected("remote operation failed") from None
     if observed.get("running") is not True:
+      self.last_diagnostic = {"stage": stage, "step": "post-start-state", "category": "not-running"}
       self._reject()
     return observed
 
@@ -1398,6 +1998,7 @@ class TailscalePodmanAdapter:
         "keycloak-data-volume": f"issue74-keycloak-data-{self.run_id}",
         "keycloak-container": f"issue74-keycloak-{self.run_id}",
         "rp-container": f"issue74-rp-{self.run_id}",
+        "caddy-container": f"issue74-caddy-{self.run_id}",
     }
     if kind not in expected or locator != expected[kind]:
       self._reject()
@@ -1471,8 +2072,15 @@ class TailscalePodmanAdapter:
         "labels": {LABEL: self.run_id}, "image_id": self.caddy_image_id,
         "aliases": ["caddy"], "private_network": True,
         "host_address": self.target["ip_address"],
-        "published_ports": [{"host_port": 443, "container_port": 443},
-          {"host_port": 8443, "container_port": 8443}], "mounts": [
+        "published_ports": ([{"host_port": 8443, "container_port": 8443}] if self._caddy_intent_version == 8 else
+          [{"host_port": 443, "container_port": 443}, {"host_port": 8443, "container_port": 8443}]),
+        "mounts": ([
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
+           "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}] if self._caddy_intent_version == 8 else [
           {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
            "destination": "/etc/caddy/Caddyfile", "read_only": True},
           {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/assetlinks.json",
@@ -1480,7 +2088,7 @@ class TailscalePodmanAdapter:
           {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
            "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
           {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
-           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}]}
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}])}
       if (self.caddy_image_id is None or any(spec.get(key) != value
           for key, value in expected.items()) or type(spec.get("network_id")) is not str
           or not spec["network_id"] or (self.network_id is not None
@@ -1498,7 +2106,10 @@ class TailscalePodmanAdapter:
       "container_port": inner, "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}
     if role == "keycloak" and self.caddy_image_id is not None:
-      expected["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+      if self.network_subnet_cidr is None:
+        self._reject()
+      expected["command"] = ["start-dev", "--proxy-headers=xforwarded",
+          f"--proxy-trusted-addresses={self.network_subnet_cidr}"]
     if type(spec.get("network_id")) is not str or not spec["network_id"]:
       self._reject()
     if self.network_id is not None and spec["network_id"] != self.network_id:
@@ -1515,8 +2126,15 @@ class TailscalePodmanAdapter:
         "labels": {LABEL: self.run_id}, "image_id": self.caddy_image_id,
         "aliases": ["caddy"], "private_network": True,
         "host_address": self.target["ip_address"],
-        "published_ports": [{"host_port": 443, "container_port": 443},
-          {"host_port": 8443, "container_port": 8443}], "mounts": [
+        "published_ports": ([{"host_port": 8443, "container_port": 8443}] if self._caddy_intent_version == 8 else
+          [{"host_port": 443, "container_port": 443}, {"host_port": 8443, "container_port": 8443}]),
+        "mounts": ([
+          {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
+           "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
+          {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}] if self._caddy_intent_version == 8 else [
           {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/Caddyfile",
            "destination": "/etc/caddy/Caddyfile", "read_only": True},
           {"source": f"$HOME/.local/state/keycloakctl/runs/{self.run_id}/assetlinks.json",
@@ -1524,7 +2142,7 @@ class TailscalePodmanAdapter:
           {"source": "$HOME/" + self._caddy_tls["certificate_ref"],
            "destination": CADDY_TLS_DESTINATIONS["certificate_ref"], "read_only": True},
           {"source": "$HOME/" + self._caddy_tls["private_key_ref"],
-           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}]}
+           "destination": CADDY_TLS_DESTINATIONS["private_key_ref"], "read_only": True}])}
       network_id = observed.get("network_id")
       if (self.caddy_image_id is None or type(observed.get("running")) is not bool
           or type(network_id) is not str or not network_id
@@ -1541,7 +2159,10 @@ class TailscalePodmanAdapter:
       "admin_host_port": None,
       "data_volume": self.data_volume_id if role == "keycloak" else None}
     if role == "keycloak" and self.caddy_image_id is not None:
-      spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+      if self.network_subnet_cidr is None:
+        self._reject()
+      spec["command"] = ["start-dev", "--proxy-headers=xforwarded",
+          f"--proxy-trusted-addresses={self.network_subnet_cidr}"]
     network_id = observed.get("network_id")
     if (type(observed.get("running")) is not bool
       or type(network_id) is not str or not network_id

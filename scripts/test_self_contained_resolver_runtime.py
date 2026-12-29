@@ -291,6 +291,43 @@ class SelfContainedResolverRuntimeTest(unittest.TestCase):
             host='files.pythonhosted.org', path_prefix='/packages/')
       self.assertEqual(payload, destination.read_bytes())
 
+      destination.unlink()
+      partial = destination.with_name(destination.name + '.part')
+
+      class StalledResponse(Response):
+        def read(self, size=-1):
+          if self.tell() == 0:
+            return super().read(3)
+          raise TimeoutError('simulated stalled transfer')
+
+      class RetryingOpener:
+        def __init__(self, recover):
+          self.calls = 0
+          self.recover = recover
+
+        def open(self, request, timeout):
+          self.calls += 1
+          if partial.exists() or destination.exists():
+            raise AssertionError('retry exposed an incomplete download')
+          return Response(payload) if self.recover and self.calls > 1 else StalledResponse(payload)
+
+      recovering = RetryingOpener(recover=True)
+      with patch('urllib.request.build_opener', return_value=recovering):
+        builder._download_verified(url, destination, hashlib.sha256(payload).hexdigest(),
+            host='files.pythonhosted.org', path_prefix='/packages/')
+      self.assertEqual(2, recovering.calls)
+      self.assertEqual(payload, destination.read_bytes())
+      destination.unlink()
+
+      stalled = RetryingOpener(recover=False)
+      with patch('urllib.request.build_opener', return_value=stalled):
+        with self.assertRaisesRegex(RuntimeError, 'binary dependency download timed out: ' + filename):
+          builder._download_verified(url, destination, hashlib.sha256(payload).hexdigest(),
+              host='files.pythonhosted.org', path_prefix='/packages/')
+      self.assertEqual(3, stalled.calls)
+      self.assertFalse(partial.exists())
+      self.assertFalse(destination.exists())
+
       mismatch_destination = Path(temporary) / 'mismatch.whl'
       bad_url = 'https://files.pythonhosted.org/packages/bb/mismatch.whl'
       class MismatchResponse(Response):

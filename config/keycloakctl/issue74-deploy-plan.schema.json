@@ -21,7 +21,7 @@
     },
     "schema_version": {
       "type": "integer",
-      "enum": [1, 2]
+      "enum": [1, 2, 3]
     },
     "run_id": {
       "type": "string",
@@ -51,6 +51,7 @@
     "caddyfile_sha256": {"$ref": "#/$defs/sha256"},
     "assetlinks_sha256": {"$ref": "#/$defs/sha256"},
     "caddy_tls": {"$ref": "#/$defs/caddyTls"},
+    "assetlinks_dependency": {"$ref": "#/$defs/assetlinksDependency"},
     "status": {
       "const": "local-intent-only"
     }
@@ -69,7 +70,15 @@
       "if": {"properties": {"schema_version": {"const": 2}}, "required": ["schema_version"]},
       "then": {
         "required": ["run_topology", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls"],
-        "properties": {"resources": {"minItems": 3, "maxItems": 3}}
+        "properties": {"resources": {"minItems": 3, "maxItems": 3}, "run_topology": {"properties": {"caddy": {"properties": {"published_ports": {"const": [443, 8443]}}}}}}
+      }
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+      "then": {
+        "required": ["run_topology", "caddyfile_sha256", "caddy_tls", "assetlinks_dependency"],
+        "not": {"required": ["assetlinks_sha256"]},
+        "properties": {"resources": {"minItems": 3, "maxItems": 3}, "run_topology": {"properties": {"caddy": {"properties": {"published_ports": {"const": [8443]}}}}}}
       }
     }
   ],
@@ -206,6 +215,15 @@
         "state": {"const": "not_started"}
       }
     },
+    "assetlinksDependency": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "mode", "run_owned_caddy"],
+      "properties": {
+        "owner": {"const": "host-tailscale-serve"},
+        "mode": {"const": "persistent-read-only"},
+        "run_owned_caddy": {"const": "forbidden"}
+      }
+    },
     "runTopology": {
       "type": "object", "additionalProperties": false,
       "required": ["network_scope", "caddy", "backends"],
@@ -217,7 +235,7 @@
           "properties": {
             "host_ip": {"type": "string", "format": "ip-address"},
             "host_binding": {"const": "target-tailscale-ip"},
-            "published_ports": {"const": [443, 8443]}
+            "published_ports": {"enum": [[443, 8443], [8443]]}
           }
         },
         "backends": {

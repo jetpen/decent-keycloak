@@ -76,6 +76,7 @@ class BootstrapSecretHandoffTests(unittest.TestCase):
     self.assertIn("KEYCLOAKCTL_BOOTSTRAP_ADMIN_SECRET", script)
     self.assertIn("keycloakctl-bootstrap-admin-" + self.RUN_ID, script)
     self.assertIn("--client-secret:env=KEYCLOAKCTL_BOOTSTRAP_ADMIN_SECRET", script)
+    self.assertIn("bootstrap-admin service --optimized", script)
     self.assertNotIn(self.SECRET, repr(target.events))
     self.assertNotIn(self.SECRET, repr(target.output))
     self.assertNotIn("--env", argv)

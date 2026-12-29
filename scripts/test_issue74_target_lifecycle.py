@@ -51,12 +51,18 @@ class FakeAdapter:
     self.server_resources = {}
     self.staged_configs = {}
     self.private_dir_missing = True
+    self.absence_inventory = {
+        "run_private_directory_absent": False,
+        "resources": {key: "unknown" for key in (
+            "keycloak-container", "rp-container", "caddy-container", "network",
+            "keycloak-data-volume", "podman-secret")}}
     self.owner_digest_mismatch = False
     self.absent_admins = set()
     self.admin_absence_verified = True
     self.admin_helper_credentials_available = True
     self.stuck_removal_kind: str | None = None
     self.bootstrap_result = None
+    self.last_diagnostic = None
     self.helper_result = None
     from scripts import issue74_caddyfile
     template = (Path(keycloakctl_cli.__file__).resolve().parents[1] /
@@ -64,6 +70,13 @@ class FakeAdapter:
     self.caddyfile = issue74_caddyfile.render_caddyfile(
         template, hashlib.sha256(template).hexdigest(), "host.example")
     self.assetlinks = b'{"assetlinks":[]}\n'
+    self.serve_status = keycloakctl_cli.canonical_json({"Web": {
+      "host.example:443": {"Handlers": {
+        "/.well-known/assetlinks.json": {"Text": "[]"}}}}})
+
+  def read_tailscale_serve_status(self):
+    self._event("read_tailscale_serve_status")
+    return self.serve_status
 
   def generate_bootstrap_secret(self):
     return self.secret
@@ -75,11 +88,14 @@ class FakeAdapter:
     return copy.deepcopy(self.ownership_record)
 
   def write_attempt_journal(self, journal, expected_digest=None):
+    if self.private_dir_missing and self.attempt is not None:
+      raise RuntimeError("journal directory has been removed")
     current_digest = (None if self.attempt is None else
                       hashlib.sha256(attempt_journal.canonical_journal(self.attempt)).hexdigest())
     if current_digest != expected_digest:
       raise RuntimeError("stale journal revision")
     self.attempt = copy.deepcopy(journal)
+    self.private_dir_missing = False
 
   def read_attempt_journal(self, run_id):
     return copy.deepcopy(self.attempt)
@@ -115,7 +131,8 @@ class FakeAdapter:
 
   def create_network(self, spec):
     self._event("create_network", spec["name"])
-    value = {"id": "network-exact", **copy.deepcopy(spec)}
+    value = {"id": "network-exact", **copy.deepcopy(spec),
+             "subnet_cidr": "10.89.0.0/24"}
     self.objects[("network", value["id"])] = value
     return value["id"]
 
@@ -182,8 +199,8 @@ class FakeAdapter:
     self._event("bootstrap_admin", data_volume)
     if data_volume != f"issue74-keycloak-data-{RUN}":
       raise RuntimeError("wrong volume")
-    self.server_resources[("podman-secret", lifecycle.SECRET_NAME)] = {
-        "id": lifecycle.SECRET_NAME, "owner_run_id": RUN}
+    self.server_resources[("podman-secret", lifecycle.bootstrap_secret_name(RUN))] = {
+        "id": lifecycle.bootstrap_secret_name(RUN), "owner_run_id": RUN}
     self.server_resources[("temporary-admin-account",
                            "keycloakctl-bootstrap-admin-" + RUN)] = {
         "client_id": "keycloakctl-bootstrap-admin-" + RUN,
@@ -191,7 +208,7 @@ class FakeAdapter:
         "user_id": "bootstrap-user-resource-id", "owner_run_id": RUN}
     return copy.deepcopy(self.bootstrap_result) if self.bootstrap_result is not None else {
         "admin_id": "keycloakctl-bootstrap-admin-" + RUN,
-        "secret_name": lifecycle.SECRET_NAME}
+        "secret_name": lifecycle.bootstrap_secret_name(RUN)}
 
   def start_container(self, resource_id):
     self._event("start_container", resource_id)
@@ -213,8 +230,20 @@ class FakeAdapter:
         "verifier_client_id": "verifier-client-id", "verifier_user_id": "verifier-user-id"}
 
   def remove_bootstrap_secret(self):
-    self._event("remove_bootstrap_secret", lifecycle.SECRET_NAME)
-    self.server_resources.pop(("podman-secret", lifecycle.SECRET_NAME), None)
+    self._event("remove_bootstrap_secret", lifecycle.bootstrap_secret_name(RUN))
+    self.server_resources.pop(("podman-secret", lifecycle.bootstrap_secret_name(RUN)), None)
+
+  def read_teardown_absence_inventory(self, run_id):
+    self._event("read_teardown_absence_inventory", run_id)
+    return copy.deepcopy(getattr(self, "absence_inventory", {
+        "run_private_directory_absent": True,
+        "resources": {
+            "caddy-container": "absent",
+            "keycloak-container": "absent",
+            "rp-container": "absent",
+            "network": "absent",
+            "keycloak-data-volume": "absent",
+            "podman-secret": "absent"}}))
 
   def remove_private_directory(self, run_id, root):
     self._event("remove_private_directory", run_id)
@@ -327,7 +356,8 @@ class FakeAdapter:
     if kind == "keycloak-data-volume":
       self.volumes.pop(resource_id, None)
       for key in list(self.server_resources):
-        if key[0] in ("realm", "client", "verifier-principal"):
+        if key[0] in ("realm", "client", "verifier-principal",
+                      "temporary-admin-account"):
           self.server_resources.pop(key, None)
     else:
       self.objects.pop((storage_kind, resource_id), None)
@@ -359,6 +389,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       "route_attested": False})
     self.config_raw = json.dumps(config, sort_keys=True, separators=(",", ":")).encode() + b"\n"
     self.intent["config_sha256"] = hashlib.sha256(self.config_raw).hexdigest()
+    self.plan = issue74_deploy_plan.build_plan(
+      RUN, lifecycle._canonical_intent(self.intent), self.config_raw)
     self.intent.update(schema_version=6,
       remote_operations=["preflight", "publish", "deploy", "configure", "verify-readiness"],
       cleanup_operations=["teardown"], helper_jar_sha256="9" * 64,
@@ -374,8 +406,28 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           "published_ports": [443, 8443]},
         "backends": {"host_published_ports": []}})
     self.intent_raw = lifecycle._canonical_intent(self.intent)
-    self.plan = issue74_deploy_plan.build_plan(RUN, self.intent_raw, self.config_raw)
+    self.plan.update(schema_version=2,
+      caddyfile_sha256=self.intent["caddyfile_sha256"],
+      assetlinks_sha256=self.intent["assetlinks_sha256"],
+      caddy_tls=self.intent["caddy_tls"], run_topology=self.intent["run_topology"])
+    self.plan["resources"].append({"role": "caddy", "resource_id": "issue74-caddy-" + RUN,
+      "owner_run_id": RUN, "image_id": self.intent["caddy_image_id"], "state": "not_started"})
+    self.plan["intent_sha256"] = hashlib.sha256(self.intent_raw).hexdigest()
     self.root = Path("/safe/fake-root")
+
+  def test_teardown_plan_digest_matches_exact_canonical_intent_bytes(self):
+    plan = copy.deepcopy(self.plan)
+    intent_raw = keycloakctl_cli.canonical_json(self.intent)
+    plan["intent_sha256"] = hashlib.sha256(intent_raw).hexdigest()
+    lifecycle._validate_inputs(
+        self.intent, plan, RUN, self.root, self.adapter, "teardown", intent_raw)
+    with self.assertRaises(ValueError):
+      lifecycle._validate_inputs(
+          self.intent, plan, RUN, self.root, self.adapter, "teardown")
+    with self.assertRaises(ValueError):
+      lifecycle._validate_inputs(
+          self.intent, plan, RUN, self.root, self.adapter, "teardown",
+          intent_raw + b" ")
 
   def test_v5_intent_cannot_start_or_configure_resources_but_remains_teardown_eligible(self):
     intent = make_intent()
@@ -454,12 +506,14 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           "admin_host_port": None,
           "data_volume": volume_id if role == "keycloak" else None}
       if role == "keycloak":
-        backend_spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+        backend_spec["command"] = ["start-dev", "--proxy-headers=xforwarded",
+                                   "--proxy-trusted-addresses=10.89.0.0/24"]
       entry = {"kind": kind, "locator": backend_spec["name"],
           "owner_run_id": RUN, "network_id": network_id,
           "image_id": image_id, "spec_sha256": hashlib.sha256(json.dumps(
             backend_spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
-      spec = lifecycle._journal_expected_spec(entry, journal, intent, RUN)
+      spec = lifecycle._journal_expected_spec(
+          entry, journal, intent, RUN, network_subnet_cidr="10.89.0.0/24")
       self.assertEqual({"host_address": None, "host_port": None,
                         "container_port": port},
                        {key: spec[key] for key in ("host_address", "host_port", "container_port")})
@@ -540,7 +594,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertTrue(all(item["host_address"] is None and item["host_port"] is None
                         for item in backend_specs))
     keycloak = next(item for item in backend_specs if item["role"] == "keycloak")
-    self.assertEqual(["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"], keycloak["command"])
+    self.assertEqual(["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=10.89.0.0/24"], keycloak["command"])
     caddy = next(item for name, item in self.adapter.objects.items()
                  if name[0] == "container" and item["role"] == "caddy")
     self.assertEqual("100.64.0.2", caddy["host_address"])
@@ -562,6 +616,101 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual("container-caddy", next(item["resource_id"]
         for item in recovered["record"]["resources"]
         if item["kind"] == "caddy-container"))
+
+  def test_v7_deploy_configure_and_teardown_keep_helper_digest_absent(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=7, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    intent.pop("helper_jar_sha256")
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(
+      lifecycle._canonical_intent(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+
+    deployed = lifecycle.deploy(intent, plan, RUN, self.root, self.adapter)
+    self.assertEqual(4, deployed["record"]["schema_version"])
+    self.assertNotIn("helper_jar_sha256", deployed["record"])
+    recovered = lifecycle.deployed_from_journal(
+      intent, plan, RUN, lifecycle._canonical_intent(intent), self.adapter)
+    self.assertEqual(4, recovered["record"]["schema_version"])
+
+    configured = lifecycle.configure(intent, plan, RUN, self.root, self.adapter, recovered)
+    self.assertEqual(4, configured["record"]["schema_version"])
+    self.assertNotIn("helper_jar_sha256", configured["record"])
+    self.assertTrue(issue74_deployment_record.validate_record(
+      configured["record"], RUN, lifecycle._canonical_intent(intent)))
+    self.assertTrue(lifecycle.teardown_from_journal(
+      intent, plan, RUN, self.root, self.adapter))
+
+  def test_v8_deploy_and_journal_recovery_publish_only_8443_without_assetlinks(self):
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=8, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_dependency={"owner": "host-tailscale-serve",
+        "mode": "persistent-read-only", "run_owned_caddy": "forbidden"},
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [8443]},
+        "backends": {"host_published_ports": []}})
+    intent.pop("helper_jar_sha256")
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=3, intent_sha256=hashlib.sha256(
+      keycloakctl_cli.canonical_json(intent)).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_dependency=intent["assetlinks_dependency"],
+      caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"],
+      resources=[{"role": "provider", "owner_run_id": RUN,
+                  "image_id": intent["provider_image_id"]},
+                 {"role": "rp-fixture", "owner_run_id": RUN,
+                  "image_id": intent["rp_fixture_image_id"]},
+                 {"role": "caddy", "owner_run_id": RUN,
+                  "image_id": intent["caddy_image_id"]}])
+    plan.pop("assetlinks_sha256", None)
+    sealed_bytes = keycloakctl_cli.canonical_json(intent)
+    self.assertEqual(lifecycle._canonical_intent(intent) + b"\n", sealed_bytes)
+    deployed = lifecycle.deploy(intent, plan, RUN, self.root, self.adapter, intent_raw=sealed_bytes)
+    record = deployed["record"]
+    self.assertEqual(5, record["schema_version"])
+    self.assertEqual({"service-endpoint": 8443}, {
+      item["resource_id"]: item["port"] for item in record["resources"]
+      if item["kind"] == "published-endpoint"})
+    self.assertFalse(any(item["kind"] == "caddy-config" and item["resource_id"] == "assetlinks"
+                         for item in record["resources"]))
+    caddy = next(item for item in deployed["containers"] if item["role"] == "caddy")
+    self.assertEqual([{"host_port": 8443, "container_port": 8443}], caddy["published_ports"])
+    self.assertFalse(any("assetlinks" in mount["source"] or "assetlinks" in mount["destination"]
+                         for mount in caddy["mounts"]))
+    recovered = lifecycle.deployed_from_journal(
+      intent, plan, RUN, sealed_bytes, self.adapter)
+    self.assertEqual(5, recovered["record"]["schema_version"])
+    with self.assertRaises(lifecycle.LifecycleRejected):
+      lifecycle.deployed_from_journal(intent, plan, RUN, sealed_bytes[:-1], self.adapter)
+    configured = lifecycle.configure(intent, plan, RUN, self.root, self.adapter, recovered,
+                                     intent_raw=sealed_bytes)
+    self.assertEqual(5, configured["record"]["schema_version"])
+    self.assertTrue(issue74_deployment_record.validate_record(
+      configured["record"], RUN, sealed_bytes))
+    self.assertEqual(1, sum(event[0] == "read_tailscale_serve_status"
+                            for event in self.adapter.events))
+    self.assertTrue(lifecycle.teardown_from_journal(
+      intent, plan, RUN, self.root, self.adapter, intent_raw=sealed_bytes))
+    self.assertEqual(2, sum(event[0] == "read_tailscale_serve_status"
+                            for event in self.adapter.events))
 
   def test_v6_configure_persists_bound_record_and_teardown_recovers_from_journal(self):
     intent = copy.deepcopy(self.intent)
@@ -702,7 +851,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         with self.assertRaises(lifecycle.LifecycleRejected):
           invoke()
         expected_events = ["engine_identity"] if operation == "configure" else (
-            [] if operation == "deployed-from-journal" else ["engine_identity"])
+            [] if operation == "deployed-from-journal" else
+            ["engine_identity", "read_teardown_absence_inventory"])
         self.assertEqual(expected_events, [event[0] for event in self.adapter.events])
         self.assertIsNone(self.adapter.attempt)
         self.assertIsNone(self.adapter.ownership_record)
@@ -813,7 +963,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertNotIn("remove_bootstrap_secret", names)
     self.assertIn(("temporary-admin-account", "keycloakctl-bootstrap-admin-" + RUN),
                   self.adapter.server_resources)
-    self.assertIn(("podman-secret", lifecycle.SECRET_NAME), self.adapter.server_resources)
+    self.assertIn(("podman-secret", lifecycle.bootstrap_secret_name(RUN)), self.adapter.server_resources)
     self.assertEqual("r-" + RUN,
         next(item["resource_id"] for item in configured["record"]["resources"]
              if item["kind"] == "realm"))
@@ -846,6 +996,159 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           lifecycle.configure(self.intent, self.plan, RUN, self.root, adapter, deployed)
         self.assertFalse(any(event[0] == "stage_config" for event in adapter.events))
 
+  def test_deploy_error_projects_only_the_fixed_bootstrap_diagnostic(self):
+    adapter = FakeAdapter()
+    adapter.failure = "bootstrap_admin"
+    adapter.last_diagnostic = {"stage": "bootstrap-admin", "category": "command-exit",
+                               "exit_code": 23}
+    with self.assertRaises(lifecycle.LifecycleRejected) as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    self.assertIn("sanitized bootstrap command exit code 23", str(error.exception))
+    self.assertNotIn(adapter.secret, str(error.exception))
+
+  def test_deploy_error_projects_keycloak_start_substep_and_exit_code(self):
+    adapter = FakeAdapter()
+    def fail_start(_resource_id):
+      adapter.last_diagnostic = {"stage": "keycloak-container-start",
+          "step": "podman-start", "category": "command-exit", "exit_code": 23}
+      raise RuntimeError("synthetic adapter fault")
+
+    with patch.object(adapter, "start_container", side_effect=fail_start), \
+         self.assertRaises(lifecycle.LifecycleRejected) as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+
+    self.assertIn("sanitized deploy step keycloak-container-start podman-start command-exit exit code 23",
+                  str(error.exception))
+    self.assertNotIn("synthetic adapter fault", str(error.exception))
+    self.assertNotIn(adapter.secret, str(error.exception))
+
+  def test_deploy_error_projects_allowlisted_keycloak_exit_state(self):
+    adapter = FakeAdapter()
+    def fail_start(_resource_id):
+      adapter.last_diagnostic = {"stage": "keycloak-container-start",
+          "step": "post-start-state", "category": "container-exited",
+          "exit_code": 17, "oom_killed": False, "state": "exited"}
+      raise RuntimeError("synthetic adapter fault")
+
+    with patch.object(adapter, "start_container", side_effect=fail_start), \
+         self.assertRaises(lifecycle.LifecycleRejected) as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+
+    self.assertIn("post-start-state container-exited state exited exit code 17 oom-killed false",
+                  str(error.exception))
+    self.assertNotIn("synthetic adapter fault", str(error.exception))
+    self.assertNotIn(adapter.secret, str(error.exception))
+
+  def test_deploy_dispatch_keeps_bound_start_failure_evidence_after_teardown(self):
+    from argparse import Namespace
+    from tempfile import TemporaryDirectory
+
+    adapter = self.adapter
+    intent_raw = keycloakctl_cli.canonical_json(self.intent)
+    plan = {**self.plan, "intent_sha256": hashlib.sha256(intent_raw).hexdigest()}
+    def fail_start(cid):
+      adapter.last_diagnostic = {"stage": "keycloak-container-start", "step": "post-start-state",
+          "category": "container-exited", "state": "exited", "exit_code": 2, "oom_killed": False}
+      adapter.last_start_evidence = {"run_id": RUN, "container_id": cid, "elapsed_ms": 30001,
+          "ps": {"state": "exited", "exited": True, "exit_code": 2}, "inspect": None,
+          "inspect_at_decision": False, "init_visible": None, "events": None, "log_signatures": None}
+      raise RuntimeError("SECRET_START_OUTPUT")
+
+    with TemporaryDirectory() as directory:
+      root = Path(directory)
+      run_dir = root.joinpath(*keycloakctl_cli.RUNS, RUN)
+      run_dir.mkdir(parents=True, mode=0o700)
+      with (patch.object(keycloakctl_cli, "ROOT", root),
+            patch.object(keycloakctl_cli, "publish_target_and_intent",
+                return_value=(self.intent, "unused", plan["intent_sha256"])),
+            patch.object(keycloakctl_cli, "validate_plan_config_binding"),
+            patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=plan),
+            patch.object(adapter, "start_container", side_effect=fail_start),
+            self.assertRaisesRegex(keycloakctl_cli.Rejected, "post-start-state container-exited")):
+        keycloakctl_cli.dispatch_issue74_target_operation("deploy", {"run_id": RUN}, {},
+            Namespace(allow_live=True), adapter)
+      receipt = run_dir / "startup-failure.json"
+      self.assertTrue(receipt.is_file())
+      raw = receipt.read_bytes()
+      body = json.loads(raw)
+      self.assertEqual(RUN, body["run_id"])
+      self.assertEqual(plan["intent_sha256"], body["intent_sha256"])
+      self.assertEqual(adapter.last_start_evidence, body["observations"])
+      self.assertEqual(adapter.last_diagnostic, body["failure"])
+      self.assertNotIn(b"SECRET", raw)
+      self.assertEqual(0o600, receipt.stat().st_mode & 0o777)
+      lifecycle.teardown_from_journal(self.intent, plan, RUN, root, adapter, intent_raw=intent_raw)
+      self.assertEqual(raw, receipt.read_bytes())
+
+  def test_deploy_attributes_rp_start_exit_after_keycloak_and_admin_readback(self):
+    adapter = self.adapter
+    original_start = adapter.start_container
+    def fail_rp(cid):
+      if adapter.objects[("container", cid)]["role"] != "rp":
+        return original_start(cid)
+      adapter.last_diagnostic = {"stage": "rp-container-start", "step": "podman-start",
+                                 "category": "command-exit", "exit_code": 2}
+      raise RuntimeError("SECRET_RP_ERROR")
+
+    with patch.object(adapter, "start_container", side_effect=fail_rp), \
+         self.assertRaisesRegex(lifecycle.LifecycleRejected, "rp-container-start podman-start command-exit exit code 2") as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    self.assertNotIn("SECRET_RP_ERROR", str(error.exception))
+    self.assertEqual("rp-container-start", error.exception.startup_failure["failure"]["stage"])
+    self.assertTrue(any(e[0] == "read_temporary_admin_account" for e in adapter.events))
+
+  def test_deploy_error_identifies_temporary_admin_readback_operation(self):
+    adapter = FakeAdapter()
+
+    def fail_read(_client_id):
+      adapter.last_diagnostic = {"stage": "temporary-admin-account-readback",
+          "step": "client-query", "category": "http-status", "status": 503}
+      raise RuntimeError("synthetic secret-bearing adapter fault")
+
+    with patch.object(adapter, "read_temporary_admin_account", side_effect=fail_read), \
+         self.assertRaises(lifecycle.LifecycleRejected) as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+
+    self.assertIn(
+        "sanitized deploy step temporary-admin-account-readback client-query http-status HTTP status 503",
+        str(error.exception))
+    self.assertNotIn(adapter.secret, str(error.exception))
+    self.assertNotIn("synthetic secret-bearing adapter fault", str(error.exception))
+
+  def test_deploy_error_projects_token_endpoint_statuses_without_secrets(self):
+    adapter = FakeAdapter()
+
+    def fail_read(_client_id):
+      adapter.last_diagnostic = {"stage": "temporary-admin-account-readback",
+          "step": "token-acquisition", "category": "credential-unavailable",
+          "bootstrap_status": 401, "verifier_status": 503}
+      raise RuntimeError("synthetic secret-bearing adapter fault")
+
+    with patch.object(adapter, "read_temporary_admin_account", side_effect=fail_read), \
+         self.assertRaises(lifecycle.LifecycleRejected) as error:
+      lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+
+    self.assertIn("token-acquisition credential-unavailable", str(error.exception))
+    self.assertIn("bootstrap status 401", str(error.exception))
+    self.assertIn("verifier status 503", str(error.exception))
+    self.assertNotIn(adapter.secret, str(error.exception))
+    self.assertNotIn("synthetic secret-bearing adapter fault", str(error.exception))
+
+  def test_deploy_error_projects_fixed_remote_operation_category(self):
+    for category in ("remote-operation-failed", "remote-helper-failed",
+                     "remote-timeout", "invalid-response", "transport-failed"):
+      with self.subTest(category=category):
+        adapter = FakeAdapter()
+        adapter.failure = "bootstrap_admin"
+        adapter.last_diagnostic = {"stage": "bootstrap-admin", "category": category}
+
+        with self.assertRaises(lifecycle.LifecycleRejected) as error:
+          lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+
+        self.assertIn(f"sanitized bootstrap category {category}",
+                      str(error.exception))
+        self.assertNotIn(adapter.secret, str(error.exception))
+
   def test_teardown_preserves_configs_and_secrets_until_resource_absence(self):
     adapter = FakeAdapter()
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
@@ -857,12 +1160,154 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     teardown_events = adapter.events[before:]
     self.assertTrue(adapter.staged_configs)
     names = [event[0] for event in teardown_events]
-    self.assertLess(names.index("remove_temporary_admin_account"),
-                    names.index("remove_bootstrap_secret"))
+    self.assertNotIn("remove_temporary_admin_account", names)
     self.assertIn("remove_bootstrap_secret", names)
     self.assertNotIn(("temporary-admin-account", "keycloakctl-bootstrap-admin-" + RUN),
                      adapter.server_resources)
     self.assertFalse(adapter.private_dir_missing)
+
+  def test_teardown_defers_inaccessible_admin_until_owned_data_volume_is_removed(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    for (kind, resource_id), value in adapter.objects.items():
+      if kind == "container":
+        value["running"] = False
+    journal = adapter.read_attempt_journal(RUN)
+    admin_entry = next(item for item in journal["resources"]
+                       if item["kind"] == "temporary-admin-account")
+    admin_entry["state"] = "creating"
+    admin_entry.pop("resource_id", None)
+    previous_digest = hashlib.sha256(attempt_journal.canonical_journal(
+        adapter.read_attempt_journal(RUN))).hexdigest()
+    adapter.write_attempt_journal(journal, expected_digest=previous_digest)
+
+    with patch.object(adapter, "read_temporary_admin_account",
+                      side_effect=RuntimeError("Keycloak is stopped")) as read_admin, \
+         patch.object(adapter, "remove_temporary_admin_account",
+                      side_effect=AssertionError("admin API must not be called")) as remove_admin:
+      self.assertTrue(lifecycle.teardown_from_journal(
+          self.intent, self.plan, RUN, self.root, adapter))
+
+    read_admin.assert_not_called()
+    remove_admin.assert_not_called()
+    self.assertFalse(adapter.volumes)
+    final_admin = next(item for item in adapter.attempt["resources"]
+                       if item["kind"] == "temporary-admin-account")
+    self.assertEqual("absent", final_admin["state"])
+    removed_volume_at = next(index for index, event in enumerate(adapter.events)
+                             if event[0] == "remove_exact_resource"
+                             and event[1] == "keycloak-data-volume")
+    volume_readbacks = [index for index, event in enumerate(adapter.events)
+                        if event == ("read_exact_resource", "keycloak-data-volume",
+                                     f"issue74-keycloak-data-{RUN}")]
+    self.assertGreaterEqual(len(volume_readbacks), 2)
+    self.assertLess(removed_volume_at, volume_readbacks[-1])
+
+  def test_teardown_defers_admin_cleanup_to_volume_even_while_keycloak_is_running(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    adapter.events.clear()
+
+    self.assertTrue(lifecycle.teardown_from_journal(
+        self.intent, self.plan, RUN, self.root, adapter))
+
+    event_names = [event[0] for event in adapter.events]
+    self.assertNotIn("read_temporary_admin_account", event_names)
+    self.assertNotIn("remove_temporary_admin_account", event_names)
+    volume_remove = next(index for index, event in enumerate(adapter.events)
+                         if event[0] == "remove_exact_resource"
+                         and event[1] == "keycloak-data-volume")
+    volume_readback = max(index for index, event in enumerate(adapter.events)
+                          if event[0] == "read_exact_resource"
+                          and event[1] == "keycloak-data-volume")
+    self.assertLess(volume_remove, volume_readback)
+    admin_entry = next(item for item in adapter.attempt["resources"]
+                       if item["kind"] == "temporary-admin-account")
+    self.assertEqual("absent", admin_entry["state"])
+    self.assertEqual("complete", adapter.attempt["state"])
+
+  def test_teardown_defers_admin_cleanup_even_when_keycloak_is_running(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    adapter.events.clear()
+
+    with patch.object(adapter, "read_temporary_admin_account",
+                      side_effect=AssertionError("admin API must not be called")) as read_admin, \
+         patch.object(adapter, "remove_temporary_admin_account",
+                      side_effect=AssertionError("admin API must not be called")) as remove_admin:
+      self.assertTrue(lifecycle.teardown_from_journal(
+          self.intent, self.plan, RUN, self.root, adapter))
+
+    read_admin.assert_not_called()
+    remove_admin.assert_not_called()
+    self.assertFalse(adapter.volumes)
+    admin_entry = next(item for item in adapter.attempt["resources"]
+                       if item["kind"] == "temporary-admin-account")
+    self.assertEqual("absent", admin_entry["state"])
+    self.assertEqual("complete", adapter.attempt["state"])
+
+  def test_teardown_resumes_after_both_admin_credentials_were_removed(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    journal = adapter.read_attempt_journal(RUN)
+    previous_digest = hashlib.sha256(attempt_journal.canonical_journal(journal)).hexdigest()
+    journal["state"] = "tearing-down"
+    admin = next(item for item in journal["resources"]
+                 if item["kind"] == "temporary-admin-account")
+    admin["state"] = "removing"
+    adapter.write_attempt_journal(journal, expected_digest=previous_digest)
+    adapter.events.clear()
+
+    def fail_read(_client_id):
+      adapter.last_diagnostic = {"stage": "temporary-admin-account-readback",
+          "step": "token-acquisition", "category": "credential-unavailable",
+          "bootstrap_status": 401, "verifier_status": 401}
+      raise RuntimeError("credentials rejected")
+
+    with patch.object(adapter, "read_temporary_admin_account", side_effect=fail_read), \
+         patch.object(adapter, "remove_temporary_admin_account") as remove_admin:
+      self.assertTrue(lifecycle.teardown_from_journal(
+          self.intent, self.plan, RUN, self.root, adapter))
+    remove_admin.assert_not_called()
+    self.assertFalse(adapter.volumes)
+    self.assertEqual("complete", adapter.attempt["state"])
+    self.assertTrue(all(item["state"] == "absent"
+                        for item in adapter.attempt["resources"]))
+    kinds = [event[1] for event in adapter.events if event[0] == "remove_exact_resource"]
+    self.assertLess(kinds.index("keycloak-container"), kinds.index("keycloak-data-volume"))
+
+  def test_teardown_does_not_depend_on_admin_rest_status_for_account_cleanup(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    with patch.object(adapter, "read_temporary_admin_account",
+                      side_effect=RuntimeError("secret-bearing admin status error")) as read_admin, \
+         patch.object(adapter, "remove_temporary_admin_account",
+                      side_effect=RuntimeError("secret-bearing admin status error")) as remove_admin:
+      self.assertTrue(lifecycle.teardown_from_journal(
+          self.intent, self.plan, RUN, self.root, adapter))
+    read_admin.assert_not_called()
+    remove_admin.assert_not_called()
+    self.assertEqual("complete", adapter.attempt["state"])
+
+  def test_teardown_completion_write_failure_projects_fixed_diagnostic(self):
+    adapter = FakeAdapter()
+    lifecycle.deploy(self.intent, self.plan, RUN, self.root, adapter)
+    original_write = adapter.write_attempt_journal
+
+    def fail_completion(journal, expected_digest=None):
+      if journal.get("state") == "complete":
+        raise RuntimeError("secret-bearing completion write fault")
+      return original_write(journal, expected_digest)
+
+    with patch.object(adapter, "write_attempt_journal", side_effect=fail_completion):
+      with self.assertRaises(lifecycle.LifecycleRejected) as error:
+        lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, adapter)
+
+    self.assertIn(
+        "sanitized teardown step journal-completion-write journal journal-write-failed",
+        str(error.exception))
+    self.assertNotIn("secret-bearing completion write fault", str(error.exception))
+    self.assertFalse(any(item["state"] != "absent" for item in adapter.attempt["resources"]))
 
   def test_configure_rejects_owner_bytes_that_mismatch_the_bound_hash(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
@@ -885,8 +1330,12 @@ class LifecycleCoordinatorTest(unittest.TestCase):
   def test_failed_configure_retains_secret_and_configs_for_teardown(self):
     deployed = lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
     self.adapter.failure = "run_admin_helper"
-    with self.assertRaises(lifecycle.LifecycleRejected):
+    with self.assertRaises(lifecycle.LifecycleRejected) as error:
       lifecycle.configure(self.intent, self.plan, RUN, self.root, self.adapter, deployed)
+    self.assertEqual({"version": 1, "run_id": RUN,
+                      "intent_sha256": hashlib.sha256(self.intent_raw).hexdigest(),
+                      "step": "admin-helper", "category": "operation-failed"},
+                     error.exception.configure_failure)
     self.assertTrue(any(e[0] == "stage_config" for e in self.adapter.events))
     self.assertFalse(any(e[0] == "remove_bootstrap_secret" for e in self.adapter.events))
     self.assertNotIn(self.adapter.secret, repr(self.adapter.events))
@@ -897,8 +1346,8 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual(1, len(secret_resources))
     secret_resource = secret_resources[0]
     self.assertEqual("verified", secret_resource["state"])
-    self.assertEqual(lifecycle.SECRET_NAME, secret_resource["resource_id"])
-    self.assertEqual(lifecycle.SECRET_NAME, secret_resource["secret_name"])
+    self.assertEqual(lifecycle.bootstrap_secret_name(RUN), secret_resource["resource_id"])
+    self.assertEqual(lifecycle.bootstrap_secret_name(RUN), secret_resource["secret_name"])
     self.assertEqual(RUN, secret_resource["owner_run_id"])
     self.assertRegex(secret_resource["spec_sha256"], r"^[0-9a-f]{64}$")
     configs = [item for item in journal["resources"]
@@ -940,10 +1389,10 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.adapter.failure = "remove_bootstrap_secret"
     with self.assertRaises(lifecycle.LifecycleRejected):
       lifecycle.teardown_from_journal(self.intent, self.plan, RUN, self.root, self.adapter)
-    self.assertFalse(self.adapter.admin_helper_credentials_available)
+    self.assertTrue(self.adapter.admin_helper_credentials_available)
     admin_entry = next(item for item in self.adapter.attempt["resources"]
                        if item["kind"] == "temporary-admin-account")
-    self.assertEqual("absent", admin_entry["state"])
+    self.assertNotEqual("absent", admin_entry["state"])
     self.adapter.failure = None
     self.assertTrue(lifecycle.teardown_from_journal(
         self.intent, self.plan, RUN, self.root, self.adapter))
@@ -957,8 +1406,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertEqual(["caddy-container", "rp-container", "keycloak-container",
                       "keycloak-data-volume", "network"], removed)
     event_names = [event[0] for event in self.adapter.events]
-    self.assertLess(event_names.index("remove_temporary_admin_account"),
-                    event_names.index("remove_bootstrap_secret"))
+    self.assertNotIn("remove_temporary_admin_account", event_names)
     self.assertLess(event_names.index("remove_bootstrap_secret"),
                     event_names.index("remove_exact_resource"))
     self.assertLess(event_names.index("remove_exact_resource"),
@@ -995,9 +1443,103 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config")
                          for event in self.adapter.events[before:]))
 
+  def test_teardown_result_is_durably_persisted_and_read_back(self):
+    import tempfile
+
+    resources = {key: "absent" for key in (
+        "keycloak-container", "rp-container", "caddy-container", "network",
+        "keycloak-data-volume", "podman-secret")}
+    result = {"status": "verified-absent", "method": "read-only-inventory",
+              "resources": resources}
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      with patch.object(keycloakctl_cli, "ROOT", root):
+        with keycloakctl_cli.open_directory(keycloakctl_cli.RUNS, create=True):
+          pass
+        with keycloakctl_cli.open_directory((*keycloakctl_cli.RUNS, RUN), create=True):
+          pass
+        receipt = keycloakctl_cli.persist_teardown_result(
+            {"run_id": RUN}, "a" * 64, result)
+        with keycloakctl_cli.open_directory((*keycloakctl_cli.RUNS, RUN)) as directory:
+          raw = keycloakctl_cli.read_regular(
+              "teardown-result.json", dir_fd=directory, expected_mode=0o600)
+        self.assertEqual(keycloakctl_cli.canonical_json(receipt), raw)
+        self.assertEqual(receipt, keycloakctl_cli.persist_teardown_result(
+            {"run_id": RUN}, "a" * 64, result))
+        with self.assertRaises(keycloakctl_cli.Rejected):
+          keycloakctl_cli.persist_teardown_result(
+              {"run_id": RUN}, "b" * 64, result)
+
+  def test_missing_journal_teardown_requires_complete_read_only_absence_inventory(self):
+    self.adapter.attempt = None
+    self.adapter.private_dir_missing = True
+    self.adapter.absence_inventory = {
+        "run_private_directory_absent": True,
+        "resources": {key: "absent" for key in (
+            "keycloak-container", "rp-container", "caddy-container", "network",
+            "keycloak-data-volume", "podman-secret")}}
+    before = len(self.adapter.events)
+    receipt = lifecycle.teardown_from_journal(
+        self.intent, self.plan, RUN, self.root, self.adapter)
+    self.assertEqual("verified-absent", receipt["status"])
+    self.assertEqual("read-only-inventory", receipt["method"])
+    self.assertEqual({key: "absent" for key in (
+        "keycloak-container", "rp-container", "caddy-container", "network",
+        "keycloak-data-volume", "podman-secret")}, receipt["resources"])
+    recovery_events = self.adapter.events[before:]
+    self.assertIn(("read_teardown_absence_inventory", RUN), recovery_events)
+    self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config",
+                                      "remove_bootstrap_secret", "remove_private_directory")
+                         for event in recovery_events))
+
+    rejected_inventories = [
+        {"run_private_directory_absent": False,
+         "resources": {key: "absent" for key in (
+             "keycloak-container", "rp-container", "caddy-container", "network",
+             "keycloak-data-volume", "podman-secret")}},
+        {"run_private_directory_absent": True,
+         "resources": {"keycloak-container": "absent"}},
+        {"run_private_directory_absent": True,
+         "resources": {key: "absent" for key in (
+             "keycloak-container", "rp-container", "caddy-container", "network",
+             "keycloak-data-volume", "podman-secret")} | {"unexpected": "absent"}},
+        {"run_private_directory_absent": True,
+         "resources": {key: "unknown" for key in (
+             "keycloak-container", "rp-container", "caddy-container", "network",
+             "keycloak-data-volume", "podman-secret")}},
+    ]
+    for inventory in rejected_inventories:
+      self.adapter.absence_inventory = inventory
+      before = len(self.adapter.events)
+      with self.subTest(inventory=inventory), self.assertRaises(lifecycle.LifecycleRejected):
+        lifecycle.teardown_from_journal(
+            self.intent, self.plan, RUN, self.root, self.adapter)
+      recovery_events = self.adapter.events[before:]
+      self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config",
+                                        "remove_bootstrap_secret", "remove_private_directory")
+                           for event in recovery_events))
+
+    self.adapter.absence_inventory = {
+        "run_private_directory_absent": True,
+        "resources": {
+            "caddy-container": "absent",
+            "keycloak-container": "present",
+            "rp-container": "absent",
+            "network": "absent",
+            "keycloak-data-volume": "absent",
+            "podman-secret": "absent"}}
+    before = len(self.adapter.events)
+    with self.assertRaises(lifecycle.LifecycleRejected):
+      lifecycle.teardown_from_journal(
+          self.intent, self.plan, RUN, self.root, self.adapter)
+    recovery_events = self.adapter.events[before:]
+    self.assertFalse(any(event[0] in ("remove_exact_resource", "remove_derived_config",
+                                      "remove_bootstrap_secret", "remove_private_directory")
+                         for event in recovery_events))
+
   def test_bootstrap_principal_must_match_run_before_container_start(self):
     self.adapter.bootstrap_result = {"admin_id": "foreign-admin",
-                                     "secret_name": lifecycle.SECRET_NAME}
+                                     "secret_name": lifecycle.bootstrap_secret_name(RUN)}
     with self.assertRaises(lifecycle.LifecycleRejected):
       lifecycle.deploy(self.intent, self.plan, RUN, self.root, self.adapter)
     event_names = [event[0] for event in self.adapter.events]
@@ -1071,8 +1613,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         assetlinks_sha256=intent["assetlinks_sha256"],
         caddy_tls=intent["caddy_tls"],
         caddyfile_bytes=self.adapter.caddyfile,
-        assetlinks_bytes=self.adapter.assetlinks)
-    deploy.assert_called_once_with(intent, self.plan, RUN, repo_root, adapter)
+        assetlinks_bytes=self.adapter.assetlinks,
+        caddy_intent_version=6)
+    deploy.assert_called_once_with(
+        intent, self.plan, RUN, repo_root, adapter,
+        intent_raw=keycloakctl_cli.canonical_json(intent))
     self.assertIn("deploy operation completed", output.getvalue())
 
   def test_public_cli_refuses_if_the_sealed_intent_changes_after_adapter_binding(self):
@@ -1122,13 +1667,16 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       args.config_raw = CONFIG
       return state, config
 
+    deploy_plan = copy.deepcopy(self.plan)
+    deploy_plan["intent_sha256"] = hashlib.sha256(
+        keycloakctl_cli.canonical_json(intent)).hexdigest()
     with (patch.object(keycloakctl_cli, "ROOT", self.root),
           patch.object(keycloakctl_cli, "config_fields", return_value={"profile": {"enum": ["dev", "ci", "readiness", "qualification"]}}),
           patch.object(keycloakctl_cli, "authorize") as authorize,
           patch.object(keycloakctl_cli, "checked_run", side_effect=checked_deploy_run),
           patch.object(keycloakctl_cli, "publish_target_and_intent",
                        return_value=(intent, "runner@host.example", "a" * 64)),
-          patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=self.plan),
+          patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=deploy_plan),
           patch.object(keycloakctl_cli, "TARGET_ADAPTER_FACTORY",
                        return_value=adapter),
           __import__("contextlib").redirect_stdout(output)):
@@ -1139,7 +1687,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     self.assertIn("deploy operation completed", output.getvalue())
     self.assertIn("create_network", [event[0] for event in adapter.events])
     self.assertTrue(attempt_journal.validate_journal(
-        adapter.attempt, RUN, lifecycle._canonical_intent(intent)))
+        adapter.attempt, RUN, keycloakctl_cli.canonical_json(intent)))
 
     unauthorized = FakeAdapter()
     output = __import__("io").StringIO()
@@ -1170,7 +1718,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
           "published_ports": [443, 8443]},
         "backends": {"host_published_ports": []}})
-    intent_raw = lifecycle._canonical_intent(intent)
+    intent_raw = keycloakctl_cli.canonical_json(intent)
     plan = copy.deepcopy(self.plan)
     plan.update(schema_version=2, intent_sha256=hashlib.sha256(intent_raw).hexdigest(),
       caddyfile_sha256=intent["caddyfile_sha256"],
@@ -1195,6 +1743,92 @@ class LifecycleCoordinatorTest(unittest.TestCase):
                           and entry["container_id"] not in {
                               item["resource_id"] for item in result["record"]["resources"]
                               if item["kind"] == "caddy-container"}])
+    self.assertEqual({"host_address": None, "host_port": None}, {
+        key: next(item for item in result["containers"] if item["role"] == "keycloak")[key]
+        for key in ("host_address", "host_port")})
+    self.assertIn("create_container", [event[0] for event in adapter.events])
+
+  def test_public_dispatch_v8_deploy_keeps_assetlinks_out_of_caddy(self):
+    from types import SimpleNamespace
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=8, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_dependency={"owner": "host-tailscale-serve",
+        "mode": "persistent-read-only", "run_owned_caddy": "forbidden"},
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600", "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [8443]}, "backends": {"host_published_ports": []}})
+    intent.pop("helper_jar_sha256", None)
+    intent_raw = keycloakctl_cli.canonical_json(intent)
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=3, intent_sha256=hashlib.sha256(intent_raw).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"], assetlinks_dependency=intent["assetlinks_dependency"],
+      caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"],
+      resources=[{"role": "provider", "owner_run_id": RUN, "image_id": intent["provider_image_id"]},
+        {"role": "rp-fixture", "owner_run_id": RUN, "image_id": intent["rp_fixture_image_id"]},
+        {"role": "caddy", "owner_run_id": RUN, "image_id": intent["caddy_image_id"]}])
+    plan.pop("assetlinks_sha256", None)
+    adapter = FakeAdapter()
+    args = SimpleNamespace(allow_live=True, config_raw=CONFIG)
+    state = {"run_id": RUN, "profile": "readiness"}
+    config = json.loads(CONFIG)
+    config.update(remote={"target_dns_name": intent["target"]["dns_name"],
+      "target_user": intent["target"]["os_account"]})
+    digest = hashlib.sha256(intent_raw).hexdigest()
+    with (patch.object(keycloakctl_cli, "publish_target_and_intent",
+                       return_value=(intent, "runner@host.example", digest)),
+          patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=plan)):
+      result = keycloakctl_cli.dispatch_issue74_target_operation("deploy", state, config, args, adapter)
+    self.assertEqual(5, result["record"]["schema_version"])
+    self.assertEqual({"service-endpoint": 8443}, {
+      item["resource_id"]: item["port"] for item in result["record"]["resources"]
+      if item["kind"] == "published-endpoint"})
+    caddy = next(item for item in result["containers"] if item["role"] == "caddy")
+    self.assertEqual([{"host_port": 8443, "container_port": 8443}], caddy["published_ports"])
+    self.assertFalse(any("assetlinks" in mount["source"] or "assetlinks" in mount["destination"]
+                         for mount in caddy["mounts"]))
+
+  def test_public_dispatch_v7_deploy_runs_the_caddy_only_lifecycle(self):
+    from types import SimpleNamespace
+
+    intent = copy.deepcopy(self.intent)
+    intent.update(schema_version=7, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256=hashlib.sha256(self.adapter.caddyfile).hexdigest(),
+      assetlinks_sha256=hashlib.sha256(self.adapter.assetlinks).hexdigest(),
+      caddy_tls={"source": "tailscale-issued-https",
+        "certificate_ref": "tls/host.crt", "private_key_ref": "tls/host.key",
+        "directory_mode": "0700", "private_key_mode": "0600",
+        "mount_mode": "read-only"},
+      run_topology={"network_scope": "run-scoped-private-podman-network",
+        "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+          "published_ports": [443, 8443]},
+        "backends": {"host_published_ports": []}})
+    intent.pop("helper_jar_sha256")
+    intent_raw = keycloakctl_cli.canonical_json(intent)
+    plan = copy.deepcopy(self.plan)
+    plan.update(schema_version=2, intent_sha256=hashlib.sha256(intent_raw).hexdigest(),
+      caddyfile_sha256=intent["caddyfile_sha256"],
+      assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      run_topology=intent["run_topology"])
+    adapter = FakeAdapter()
+    args = SimpleNamespace(allow_live=True, config_raw=CONFIG)
+    state = {"run_id": RUN, "profile": "readiness"}
+    config = json.loads(CONFIG)
+    config.update(remote={"target_dns_name": intent["target"]["dns_name"],
+      "target_user": intent["target"]["os_account"]})
+    digest = hashlib.sha256(intent_raw).hexdigest()
+    with (patch.object(keycloakctl_cli, "publish_target_and_intent",
+                       return_value=(intent, "runner@host.example", digest)),
+          patch.object(keycloakctl_cli, "execute_deploy_plan", return_value=plan)):
+      result = keycloakctl_cli.dispatch_issue74_target_operation(
+          "deploy", state, config, args, adapter)
+
+    self.assertEqual(4, result["record"]["schema_version"])
+    self.assertNotIn("helper_jar_sha256", result["record"])
+    self.assertIn("caddy-container", [entry["kind"] for entry in result["record"]["resources"]])
     self.assertEqual({"host_address": None, "host_port": None}, {
         key: next(item for item in result["containers"] if item["role"] == "keycloak")[key]
         for key in ("host_address", "host_port")})
@@ -1239,6 +1873,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         run_topology=intent["run_topology"])
       lifecycle.deploy(intent, plan, RUN, root, self.adapter)
       self.adapter.events.clear()
+      self.adapter.absence_inventory = {
+          "run_private_directory_absent": True,
+          "resources": {key: "absent" for key in (
+              "keycloak-container", "rp-container", "caddy-container", "network",
+              "keycloak-data-volume", "podman-secret")}}
       digest = hashlib.sha256(intent_raw).hexdigest()
       args = SimpleNamespace(allow_live=False, config_raw=CONFIG)
       with (patch.object(keycloakctl_cli, "ROOT", root),
@@ -1268,7 +1907,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
               ["teardown", "--run-id", RUN, "--config", "unused.json", "--allow-live"])
 
     self.assertEqual(0, result, errors.getvalue())
-    self.assertFalse(output.getvalue())
+    self.assertIn("teardown result: verified-absent; readback verified", output.getvalue())
     removed = [event[2] for event in self.adapter.events if event[0] == "remove_exact_resource"]
     self.assertLess(removed.index("container-caddy"), removed.index("container-keycloak"))
     self.assertEqual("complete", self.adapter.attempt["state"])
@@ -1277,6 +1916,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     import contextlib
     import io
     import shutil
+    import stat
     import tempfile
 
     adapter = FakeAdapter()
@@ -1302,6 +1942,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         run_dir.mkdir(mode=0o700)
         run_dir.chmod(0o700)
       raw = lifecycle._canonical_intent(intent)
+      intent_digest = hashlib.sha256(raw).hexdigest()
       intent_path = run_dir / "run-intent.json"
       intent_path.write_bytes(raw)
       intent_path.chmod(0o600)
@@ -1333,7 +1974,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
           patch.object(keycloakctl_cli, "authorize"),
           patch.object(keycloakctl_cli, "checked_run", side_effect=checked_run),
           patch.object(keycloakctl_cli, "publish_target_and_intent",
-                       return_value=(intent, "runner@host.example", "a" * 64)),
+                       return_value=(intent, "runner@host.example", intent_digest)),
           patch.object(keycloakctl_cli, "validate_artifact_bytes", return_value={
               "baseline_sha256": "a" * 64, "projection_sha256": "b" * 64}),
           patch.object(keycloakctl_cli, "load_config_source",
@@ -1347,15 +1988,33 @@ class LifecycleCoordinatorTest(unittest.TestCase):
         stack.enter_context(contextlib.redirect_stdout(output))
         stack.enter_context(contextlib.redirect_stderr(errors))
         stack.enter_context(patch.dict("os.environ", {"XDG_DATA_HOME": str(data_home)}))
+        adapter.failure = "run_admin_helper"
         configure_result = keycloakctl_cli.main(
             ["configure", "--run-id", RUN, "--config", "unused.json",
              "--baseline", str(baseline_path),
              "--projection", str(root / "projection.json"),
              "--assetlinks", str(assetlinks_path), "--allow-live"])
+        failure_receipt_path = run_dir / "configure-failure.json"
+        failure_receipt = json.loads(failure_receipt_path.read_bytes())
+        self.assertEqual(0o600, stat.S_IMODE(failure_receipt_path.stat().st_mode))
+        self.assertEqual({"version", "run_id", "intent_sha256", "step", "category"},
+                         set(failure_receipt))
+        self.assertEqual({"version": 1, "run_id": RUN,
+                          "intent_sha256": hashlib.sha256(raw).hexdigest(),
+                          "step": "admin-helper", "category": "operation-failed"},
+                         failure_receipt)
+        self.assertEqual(2, configure_result)
+        adapter.failure = None
+        adapter.absence_inventory = {
+            "run_private_directory_absent": True,
+            "resources": {key: "absent" for key in (
+                "keycloak-container", "rp-container", "caddy-container", "network",
+                "keycloak-data-volume", "podman-secret")}}
         teardown_result = keycloakctl_cli.main(
             ["teardown", "--run-id", RUN, "--config", "unused.json", "--allow-live"])
 
-    self.assertEqual(0, configure_result, errors.getvalue())
+    self.assertEqual(2, configure_result)
+    self.assertIn("configure failure evidence saved to configure-failure.json", errors.getvalue())
     self.assertEqual(0, teardown_result, errors.getvalue())
     names = [event[0] for event in adapter.events]
     self.assertIn("stage_config", names)
@@ -1366,7 +2025,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     for index, call in enumerate(target_adapter_mock.call_args_list):
       self.assertEqual(RUN, call.kwargs["run_id"])
       self.assertEqual(intent["target"], call.kwargs["target"])
-      self.assertEqual("a" * 64, call.kwargs["bound_intent_sha256"])
+      self.assertEqual(intent_digest, call.kwargs["bound_intent_sha256"])
       self.assertEqual(baseline_raw if index == 0 else None,
                        call.kwargs["baseline_raw"])
 
@@ -1474,6 +2133,11 @@ class LifecycleCoordinatorTest(unittest.TestCase):
             "configure", "--run-id", RUN, "--config", str(root / "runtime.json"),
             "--assetlinks", str(assetlinks_path), "--baseline", str(stored_baseline),
             "--projection", str(projection_path), "--allow-live"])
+        adapter.absence_inventory = {
+            "run_private_directory_absent": True,
+            "resources": {key: "absent" for key in (
+                "keycloak-container", "rp-container", "caddy-container", "network",
+                "keycloak-data-volume", "podman-secret")}}
         teardown_result = keycloakctl_cli.main([
             "teardown", "--run-id", RUN, "--config", str(root / "runtime.json"),
             "--allow-live"])
@@ -1535,7 +2199,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
       lifecycle.configure(self.intent, self.plan, RUN, self.root, adapter, deployed)
     journal = attempt_journal.load_journal(RUN, self.intent_raw, adapter)
     self.assertEqual("configuring", journal["state"])
-    self.assertIn(("podman-secret", lifecycle.SECRET_NAME), adapter.server_resources)
+    self.assertIn(("podman-secret", lifecycle.bootstrap_secret_name(RUN)), adapter.server_resources)
     self.assertEqual(4, len(adapter.staged_configs))
 
     adapter.failure = None
@@ -1544,7 +2208,7 @@ class LifecycleCoordinatorTest(unittest.TestCase):
     final = attempt_journal.load_journal(RUN, self.intent_raw, adapter)
     self.assertEqual("complete", final["state"])
     self.assertFalse(adapter.staged_configs)
-    self.assertNotIn(("podman-secret", lifecycle.SECRET_NAME), adapter.server_resources)
+    self.assertNotIn(("podman-secret", lifecycle.bootstrap_secret_name(RUN)), adapter.server_resources)
     self.assertFalse(adapter.objects)
     self.assertFalse(adapter.volumes)
 
@@ -1668,6 +2332,22 @@ class AttemptJournalTest(unittest.TestCase):
     self.adapter.attempt["intent_sha256"] = "0" * 64
     with self.assertRaises(attempt_journal.JournalRejected):
       attempt_journal.load_journal(RUN, self.intent_raw, self.adapter)
+
+
+class HostServeReadbackTest(unittest.TestCase):
+  def test_v8_lifecycle_rejects_serve_drift(self):
+    class Adapter:
+      def read_tailscale_serve_status(self):
+        return keycloakctl_cli.canonical_json({"Web": {
+          "host.example:443": {"Handlers": {
+            "/other": {"Text": "[]"}}}}})
+
+    intent = {"schema_version": 8, "target": {"dns_name": "host.example"}}
+    with self.assertRaises(keycloakctl_cli.Rejected):
+      lifecycle._verify_host_serve_dependency(intent, Adapter())
+
+  def test_predecessor_lifecycle_does_not_require_serve_reader(self):
+    lifecycle._verify_host_serve_dependency({"schema_version": 7}, object())
 
 
 if __name__ == "__main__":

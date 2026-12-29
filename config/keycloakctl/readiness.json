@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "profile": "readiness",
   "engine": "podman",
   "remote": {
@@ -13,6 +13,11 @@
     "rp_public_origin": "https://readiness.example.invalid:8443",
     "assetlinks_origin": "https://readiness.example.invalid",
     "assetlinks_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "assetlinks_dependency": {
+      "owner": "host-tailscale-serve",
+      "mode": "persistent-read-only",
+      "run_owned_caddy": "forbidden"
+    },
     "route_attested": false
   }
 }

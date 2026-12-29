@@ -43,7 +43,9 @@
         3,
         4,
         5,
-        6
+        6,
+        7,
+        8
       ]
     },
     "run_id": {
@@ -178,6 +180,15 @@
     "caddy_tls": {
       "$ref": "#/$defs/caddyTls"
     },
+    "assetlinks_dependency": {
+      "type": "object", "additionalProperties": false,
+      "required": ["owner", "mode", "run_owned_caddy"],
+      "properties": {
+        "owner": {"const": "host-tailscale-serve"},
+        "mode": {"const": "persistent-read-only"},
+        "run_owned_caddy": {"const": "forbidden"}
+      }
+    },
     "run_topology": {
       "type": "object",
       "additionalProperties": false,
@@ -190,7 +201,7 @@
           "properties": {
             "host_ip": {"type": "string", "format": "ipv4"},
             "host_binding": {"const": "target-tailscale-ip"},
-            "published_ports": {"const": [443, 8443]}
+            "published_ports": {"enum": [[443, 8443], [8443]]}
           }
         },
         "backends": {
@@ -838,6 +849,14 @@
       "then": {"required": ["helper_jar_sha256", "caddy_image_id", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls", "run_topology"], "not": {"anyOf": [{"required": ["window"]}, {"required": ["planned_remote_operations"]}]}}
     },
     {
+      "if": {"properties": {"schema_version": {"const": 7}}, "required": ["schema_version"]},
+      "then": {"required": ["caddy_image_id", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls", "run_topology"], "not": {"anyOf": [{"required": ["helper_jar_sha256"]}, {"required": ["window"]}, {"required": ["planned_remote_operations"]}]}, "properties": {"profile": {"const": "readiness"}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 6}, "profile": {"const": "qualification"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["helper_jar_sha256"]}
+    },
+    {
       "if": {"properties": {"schema_version": {"enum": [1, 2, 3, 4]}}, "required": ["schema_version"]},
       "then": {"not": {"required": ["helper_jar_sha256"]}}
     },
@@ -848,6 +867,14 @@
     {
       "if": {"properties": {"schema_version": {"const": 6}, "profile": {"const": "readiness"}}, "required": ["schema_version", "profile"]},
       "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "verify-readiness"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 7}, "profile": {"const": "readiness"}}, "required": ["schema_version", "profile"]},
+      "then": {"required": ["remote_operations", "cleanup_operations"], "properties": {"remote_operations": {"enum": [[], ["preflight", "publish", "deploy", "configure", "verify-readiness"]]}, "cleanup_operations": {"const": ["teardown"]}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 8}}, "required": ["schema_version"]},
+      "then": {"required": ["caddy_image_id", "caddyfile_sha256", "assetlinks_sha256", "caddy_tls", "run_topology", "assetlinks_dependency"], "not": {"anyOf": [{"required": ["helper_jar_sha256"]}, {"required": ["window"]}, {"required": ["planned_remote_operations"]}]}, "properties": {"profile": {"const": "readiness"}, "run_topology": {"properties": {"caddy": {"properties": {"published_ports": {"const": [8443]}}}}}}}
     },
     {
       "if": {"properties": {"schema_version": {"const": 6}, "profile": {"const": "qualification"}}, "required": ["schema_version", "profile"]},

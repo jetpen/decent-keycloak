@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from scripts import issue74_deployment_record as ownership
+from scripts import keycloakctl_bootstrap_secret
 from scripts import keycloakctl_local_gates
 from scripts.test_issue74_deploy_plan import intent_document as base_intent_document
 
@@ -77,8 +78,8 @@ def _v3_record():
      "address": "100.64.0.2", "port": 443, "container_id": "caddy-cid"},
     {"kind": "published-endpoint", "resource_id": "service-endpoint", "owner_run_id": RUN,
      "address": "100.64.0.2", "port": 8443, "container_id": "caddy-cid"},
-    {"kind": "podman-secret", "resource_id": "issue74-bootstrap-admin",
-     "owner_run_id": RUN, "secret_name": "issue74-bootstrap-admin"},
+    {"kind": "podman-secret", "resource_id": keycloakctl_bootstrap_secret.secret_name(RUN),
+     "owner_run_id": RUN, "secret_name": keycloakctl_bootstrap_secret.secret_name(RUN)},
     {"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": RUN,
      "path": base + "/Caddyfile", "file_mode": 384, "directory_mode": 448,
      "sha256": "9" * 64},
@@ -275,8 +276,9 @@ class OwnershipRecordTest(unittest.TestCase):
 
   def test_v3_record_schema_declares_caddy_and_private_backend_bindings(self):
     schema = ownership.record_schema()
-    self.assertEqual("urn:decent-keycloak:issue-74:deployment-resources:v3", schema["$id"])
+    self.assertEqual("urn:decent-keycloak:issue-74:deployment-resources:v4", schema["$id"])
     self.assertIn(3, schema["properties"]["schema_version"]["enum"])
+    self.assertIn(4, schema["properties"]["schema_version"]["enum"])
     required_v3 = next(
       branch["then"]["required"] for branch in schema["allOf"]
       if branch["if"]["properties"]["schema_version"]["const"] == 3)
@@ -286,8 +288,46 @@ class OwnershipRecordTest(unittest.TestCase):
     topology = schema["$defs"]["runTopology"]
     self.assertFalse(topology["additionalProperties"])
     self.assertEqual(0, topology["properties"]["backends"]["properties"]["host_published_ports"]["maxItems"])
-    self.assertEqual([443, 8443], topology["properties"]["caddy"]["properties"]["published_ports"]["const"])
+    self.assertEqual([[443, 8443], [8443]], topology["properties"]["caddy"]["properties"]["published_ports"]["enum"])
+    v3_branch = next(branch for branch in schema["allOf"]
+        if branch["if"].get("properties", {}).get("schema_version", {}).get("const") == 3)
+    self.assertEqual([443, 8443], v3_branch["then"]["properties"]["run_topology"]["properties"]["caddy"]["properties"]["published_ports"]["const"])
     self.assertIn("caddy-container", schema["$defs"]["v3Resource"]["properties"]["kind"]["enum"])
+
+  def test_v5_record_binds_v8_8443_only_without_assetlinks_resources(self):
+    intent = json.loads(V6_INTENT_RAW)
+    intent.update(schema_version=8, assetlinks_dependency={
+        "owner": "host-tailscale-serve", "mode": "persistent-read-only",
+        "run_owned_caddy": "forbidden"})
+    intent.pop("helper_jar_sha256", None)
+    intent["run_topology"]["caddy"]["published_ports"] = [8443]
+    intent_raw = json.dumps(intent, sort_keys=True, separators=(",", ":")).encode("ascii")
+    record = _v3_record()
+    record["schema_version"] = 5
+    record["intent_sha256"] = sha256(intent_raw).hexdigest()
+    record.pop("helper_jar_sha256", None)
+    record["run_topology"]["caddy"]["published_ports"] = [8443]
+    record["assetlinks_dependency"] = intent["assetlinks_dependency"]
+    record["resources"] = [item for item in record["resources"]
+        if not (item["kind"] == "published-endpoint" and item["port"] == 443)
+        and not (item["kind"] == "caddy-config" and item["resource_id"] == "assetlinks")]
+    self.assertTrue(ownership.validate_record(record, RUN, intent_raw))
+
+  def test_v4_record_binds_v7_intent_without_helper_digest(self):
+    intent = json.loads(V6_INTENT_RAW)
+    intent["schema_version"] = 7
+    intent.pop("helper_jar_sha256")
+    intent_raw = json.dumps(intent, sort_keys=True, separators=(",", ":")).encode("ascii")
+    record = _v3_record()
+    record["schema_version"] = 4
+    record["intent_sha256"] = sha256(intent_raw).hexdigest()
+    record.pop("helper_jar_sha256")
+    self.assertTrue(ownership.validate_record(record, RUN, intent_raw))
+
+    with_helper = copy.deepcopy(record)
+    with_helper["helper_jar_sha256"] = "b" * 64
+    with self.assertRaises(ownership.RecordRejected):
+      ownership.validate_record(with_helper, RUN, intent_raw)
 
   def test_v3_record_binds_every_v6_intent_identity_before_readback(self):
     record = _v3_record()
@@ -360,8 +400,8 @@ class OwnershipRecordTest(unittest.TestCase):
                      "owner_run_id": RUN, "address": "100.64.0.2", "port": 18080},
                     {"kind": "published-endpoint", "resource_id": "public-rp",
                      "owner_run_id": RUN, "address": "100.64.0.2", "port": 18081},
-                    {"kind": "podman-secret", "resource_id": "issue74-bootstrap-admin",
-                     "owner_run_id": RUN, "secret_name": "issue74-bootstrap-admin"}],
+                    {"kind": "podman-secret", "resource_id": keycloakctl_bootstrap_secret.secret_name(RUN),
+                     "owner_run_id": RUN, "secret_name": keycloakctl_bootstrap_secret.secret_name(RUN)}],
     }
     self.assertEqual(v2["pre_create_locators"][0]["name"],
                      next(item["resource_id"] for item in v2["resources"] if item["kind"] == "realm"))
@@ -427,25 +467,25 @@ class OwnershipRecordTest(unittest.TestCase):
     self.assertEqual(34, len(set(keycloakctl_local_gates.PYTHON_TESTS)))
     migration_map = (Path(__file__).resolve().parents[1] / "docs/acceptance/issue-74-offline-migration-map.md").read_text()
     self.assertIn("Canonical 34-module selection", migration_map)
-    self.assertIn("This map records the bounded offline/local/CI implementation, including the public schema-v6 deploy/configure/journal-recovery teardown paths and their fake-adapter coverage", migration_map)
+    self.assertIn("including the public schema-v6/v7/v8 deploy/configure/journal-recovery teardown paths and their fake-adapter coverage", migration_map)
     self.assertNotIn("offline deploy preparation", migration_map)
     self.assertIn("Deploy writes and reads back a run-intent-bound local plan, then dispatches through the production Tailscale SSH/rootless Podman adapter", migration_map)
     self.assertNotIn("then refuses before starting containers or calling Tailscale", migration_map)
-    self.assertIn("Public CLI dispatch permits v6 deploy/configure/verify-readiness/teardown only after invocation-local `--allow-live` and exact-intent checks.", migration_map)
+    self.assertIn("Public CLI dispatch permits v6/v7/v8 deploy/configure/verify-readiness/teardown only after invocation-local `--allow-live` and exact-intent checks.", migration_map)
     self.assertNotIn("Public v6 readiness remains gated", migration_map)
     self.assertIn("Readiness recovers deployment state from the journal", migration_map)
-    self.assertIn("Caddy-only publication at target Tailscale IP :443/:8443 with no backend host ports", migration_map)
+    self.assertIn("Caddy-only publication at target Tailscale IP :443/:8443 for legacy v6/v7, versus only :8443 for v8 with private backends", migration_map)
     criteria = [line for line in migration_map.splitlines() if line.startswith(tuple(f"| {number}." for number in range(1, 11)))]
     self.assertEqual(10, len(criteria))
     criterion_nine = next(line for line in criteria if line.startswith("| 9."))
     self.assertIn("observed-record producer", criterion_nine)
-    self.assertIn("Public CLI dispatch permits v6 deploy/configure/verify-readiness/teardown only after invocation-local `--allow-live` and exact-intent checks.", criterion_nine)
-    self.assertIn("Teardown recovers exact run-owned resources from the journal", criterion_nine)
+    self.assertIn("Public CLI dispatch permits v6/v7/v8 deploy/configure/verify-readiness/teardown only after invocation-local `--allow-live` and exact-intent checks.", criterion_nine)
+    self.assertIn("teardown recovers and removes only exact run-owned resources", criterion_nine)
     self.assertNotIn("deploy/configure/teardown still reject v6", criterion_nine)
     self.assertIn("The CLI neither requires nor checks an external approval or revocation/supersession status;", migration_map)
     self.assertIn("every standalone invocation requires `--allow-live` before run-manifest reads", migration_map)
     self.assertNotIn("Revocation/supersession remains an out-of-band check", migration_map)
-    self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | Offline production dispatch exercises exact discovery and Asset Links checks, synthetic RP login, and representative deny-route probes, then writes a ready-only record; no live readiness operation or public denial observation was performed. | Open |", migration_map)
+    self.assertIn("\n| 7. Readiness run initiated with `--allow-live` | The current run `c4ac1186914a4307a68a020ee73775ab` reached readiness but failed at RP issuer discovery (HTTP 400; sanitized `issuer-discovery-fetch-failed`). No readiness-pass record was created; this does not satisfy the criterion. | Open |", migration_map)
     self.assertNotIn("preflight validates service-origin TLS without requesting a Keycloak route and checks exact, redirect-free Asset Links bytes", migration_map)
     self.assertNotIn("preflight/readiness implementation", migration_map)
     self.assertIn("\n| 8. Ten-case qualification/Android/sanitized receipt |", migration_map)

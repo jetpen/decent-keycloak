@@ -160,7 +160,7 @@ def _validate_baseline_config_inputs(baseline: dict) -> tuple[dict, dict, str]:
   if (type(baseline) is not dict
       or baseline.get("document_type") != "environment-baseline"
       or type(baseline.get("schema_version")) is not int
-      or baseline["schema_version"] != 3):
+      or baseline["schema_version"] not in (3, 4)):
     raise ValueError
   constraints = baseline.get("software_constraints")
   if type(constraints) is not dict:
@@ -207,7 +207,7 @@ def _validate_baseline_config_inputs(baseline: dict) -> tuple[dict, dict, str]:
       or re.fullmatch(r"[a-f0-9]{64}", policy["template_sha256"]) is None
       or policy.get("network_scope") != "run-scoped-private-podman-network"
       or policy.get("host_binding") != "target-tailscale-ip"
-      or policy.get("published_ports") != [443, 8443]
+      or policy.get("published_ports") != ([8443] if baseline["schema_version"] == 4 else [443, 8443])
       or policy.get("backend_host_ports") is not False):
     raise ValueError
   tls = policy.get("tls")
