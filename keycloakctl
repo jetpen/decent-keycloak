@@ -30,7 +30,7 @@ if sys.argv[1:2] != ["acceptance"] and not dependency_ready:
   command = [
       "uv", "run", "--quiet", "--isolated", "--no-project",
       "--with-requirements", str(repo_root / "requirements/issue8-oidc.lock"),
-      "--python", "3.11.13", "python", str(entrypoint), *sys.argv[1:]
+      "--with", "pip", "--python", "3.11.13", "python", str(entrypoint), *sys.argv[1:]
   ]
   try:
     os.execvp(command[0], command)

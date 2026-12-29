@@ -41,7 +41,7 @@
         "path": {"type": "string", "maxLength": 256, "pattern": "^\\$HOME/\\.local/state/keycloakctl/runs/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "file_mode": {"enum": [384]},
         "directory_mode": {"enum": [448]},
-        "secret_name": {"const": "issue74-bootstrap-admin"},
+        "secret_name": {"type": "string", "pattern": "^decent-keycloak-bootstrap-[0-9a-f]{32}$"},
         "source_ref": {"type": "string", "minLength": 1, "maxLength": 256,
           "pattern": "^(?!/)(?!.*\\.\\.)(?!.*//)[A-Za-z0-9._/-]+$"},
         "read_only": {"type": "boolean"},

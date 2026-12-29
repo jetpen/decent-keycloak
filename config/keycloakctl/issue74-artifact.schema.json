@@ -196,14 +196,7 @@
         "template_sha256": {"$ref": "#/$defs/sha256"},
         "network_scope": {"const": "run-scoped-private-podman-network"},
         "host_binding": {"const": "target-tailscale-ip"},
-        "published_ports": {
-          "type": "array",
-          "prefixItems": [{"const": 443}, {"const": 8443}],
-          "items": false,
-          "minItems": 2,
-          "maxItems": 2,
-          "uniqueItems": true
-        },
+        "published_ports": {"enum": [[443, 8443], [8443]]},
         "backend_host_ports": {"const": false},
         "tls": {
           "type": "object",
@@ -249,7 +242,7 @@
           "const": "environment-baseline"
         },
         "schema_version": {
-          "const": 3
+          "enum": [3, 4]
         },
         "baseline_id": {
           "$ref": "#/$defs/nonEmpty"
@@ -535,7 +528,13 @@
         "owner_review_ref": {
           "$ref": "#/$defs/reference"
         }
-      }
+      },
+      "allOf": [
+        {"if": {"properties": {"schema_version": {"const": 3}}, "required": ["schema_version"]},
+         "then": {"properties": {"caddy_policy": {"properties": {"published_ports": {"const": [443, 8443]}}}}}},
+        {"if": {"properties": {"schema_version": {"const": 4}}, "required": ["schema_version"]},
+         "then": {"properties": {"caddy_policy": {"properties": {"published_ports": {"const": [8443]}}}}}}
+      ]
     },
     "caseInventoryProjection": {
       "type": "object",

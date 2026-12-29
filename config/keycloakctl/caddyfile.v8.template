@@ -1,0 +1,22 @@
+https://{{HOSTNAME}}:8443 {
+  tls /run/keycloakctl/tls/certificate.pem /run/keycloakctl/tls/private-key.pem
+  @private path /admin* /realms/master /realms/master/* /health* /metrics*
+  handle @private {
+    respond 404
+  }
+  @keycloak path /realms/*
+  handle @keycloak {
+    reverse_proxy keycloak:8080 {
+      header_up -Forwarded
+    }
+  }
+  @rp path /rp/callback
+  handle @rp {
+    reverse_proxy rp:8081 {
+      header_up -Forwarded
+    }
+  }
+  handle {
+    respond 404
+  }
+}

@@ -58,7 +58,7 @@ def bootstrap_helper_script(name: str, run_id: str) -> str:
       "if IFS= read -r extra <&3; then exit 2; fi\n"
       "exec 3<&-\n"
       f"export {SECRET_ENV}\n"
-      "exec /opt/keycloak/bin/kc.sh bootstrap-admin service \\\n"
+      "exec /opt/keycloak/bin/kc.sh bootstrap-admin service --optimized \\\n"
       f"  --client-id {client_id} \\\n"
       f"  --client-secret:env={SECRET_ENV} --no-prompt\n"
   )

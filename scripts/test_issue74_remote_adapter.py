@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 from scripts import issue74_admin_rest
 from scripts import issue74_remote_adapter as remote
+from scripts import keycloakctl_cli
+from scripts import keycloakctl_bootstrap_secret
 
 RUN = "a" * 32
 TARGET = {
@@ -36,7 +38,7 @@ _AUTO = object()
 
 
 class AdminRestHelperBehaviorTest(unittest.TestCase):
-  def test_configure_reads_back_verifier_roles_before_realm_write(self):
+  def test_configure_reads_back_master_realm_verifier_roles_before_realm_write(self):
     import contextlib
     import urllib.parse
     from unittest.mock import patch
@@ -78,8 +80,11 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
       if path == "/admin/realms/master/clients" and method == "GET":
         if query.get("clientId") == [verifier_client]:
           return Response(200, [])
+        # Keycloak 26.8.0 does not install realm-management in master.
         if query.get("clientId") == ["realm-management"]:
-          return Response(200, [{"id": "management-id"}])
+          return Response(200, [])
+        if query.get("clientId") == ["master-realm"]:
+          return Response(200, [{"id": "management-id", "clientId": "master-realm"}])
       if path == "/admin/realms/master/clients" and method == "POST":
         return Response(201, headers={"Location": "/admin/realms/master/clients/verifier-id"})
       if path == "/admin/realms/master/clients/verifier-id/service-account-user":
@@ -138,6 +143,7 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
 
     calls = []
     login_credentials = []
+    required_actions = ["UPDATE_PASSWORD"]
     realm_name = "r-" + RUN
     origin = "https://readiness.example"
     issuer = origin + "/keycloak/realms/" + realm_name
@@ -155,8 +161,10 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
       def read(self, _limit): return self.raw
 
     def urlopen(request, timeout):
+      nonlocal required_actions
       self.assertEqual(4, timeout)
-      path = urllib.parse.urlsplit(request.full_url).path
+      parsed = urllib.parse.urlsplit(request.full_url)
+      path = parsed.path
       method = request.get_method()
       if request.data:
         try:
@@ -171,6 +179,11 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
       if path == "/admin/realms/" + realm_name and method == "GET":
         return Response(200, {"realm": realm_name,
             "attributes": {"io.decent.lifecycle.run-id": RUN}})
+      if path == f"/admin/realms/{realm_name}/users/user-id" and method == "GET":
+        return Response(200, {"id":"user-id", "requiredActions":list(required_actions)})
+      if path == f"/admin/realms/{realm_name}/users/user-id" and method == "PUT":
+        required_actions = body.get("requiredActions")
+        return Response(204)
       if path == "/admin/realms/" + realm_name + "/users" and method == "POST":
         return Response(201, headers={"Location": "/admin/realms/" + realm_name + "/users/user-id"})
       if path == "/admin/realms/" + realm_name + "/users/user-id/reset-password" and method == "PUT":
@@ -178,6 +191,7 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
       self.fail(f"unexpected readiness Admin REST request: {method} {path}")
 
     fake_module = types.ModuleType("issue74_readiness")
+    fake_module.ReadinessFlowError = type("ReadinessFlowError", (RuntimeError,), {})
     def fake_login(actual_origin, actual_issuer, actual_client, username, password):
       login_credentials.append((username, password))
       self.assertEqual((origin, issuer, client_id),
@@ -202,18 +216,27 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
     self.assertEqual('{"status":"authenticated"}\n', output.getvalue())
     self.assertEqual(1, len(login_credentials))
     self.assertGreaterEqual(len(calls), 4)
-    self.assertTrue(all(path == "/realms/master/protocol/openid-connect/token"
-                        for _method, path, _body in calls[:-3]))
+    self.assertEqual("/realms/master/protocol/openid-connect/token", calls[0][1])
+    self.assertIn(("GET", "/admin/realms/" + realm_name + "/users/user-id"),
+                  [(method, path) for method, path, _body in calls])
+    self.assertIn(("PUT", "/admin/realms/" + realm_name + "/users/user-id"),
+                  [(method, path) for method, path, _body in calls])
     self.assertEqual([("GET", "/admin/realms/" + realm_name),
         ("POST", "/admin/realms/" + realm_name + "/users"),
-        ("PUT", "/admin/realms/" + realm_name + "/users/user-id/reset-password")],
-        [(method, path) for method, path, _body in calls[-3:]])
+        ("PUT", "/admin/realms/" + realm_name + "/users/user-id/reset-password"),
+        ("GET", "/admin/realms/" + realm_name + "/users/user-id"),
+        ("PUT", "/admin/realms/" + realm_name + "/users/user-id"),
+        ("GET", "/admin/realms/" + realm_name + "/users/user-id")],
+        [(method, path) for method, path, _body in calls[-6:]])
     self.assertTrue(calls[0][2].get("grant_type") == ["client_credentials"])
-    self.assertTrue(calls[-2][2].get("username") == login_credentials[0][0])
-    self.assertTrue(calls[-1][2].get("value") == login_credentials[0][1],
+    reset_body = next(body for method, path, body in calls
+                      if method == "PUT" and path.endswith("/users/user-id/reset-password"))
+    self.assertEqual(login_credentials[0][0], next(body for method, path, body in calls
+        if method == "POST" and path.endswith("/users"))["username"])
+    self.assertEqual(login_credentials[0][1], reset_body.get("value"),
                     "credential was not delivered to the reset-password endpoint")
     self.assertEqual({"type": "password", "temporary": False},
-                     {key: value for key, value in calls[-1][2].items() if key != "value"})
+                     {key: value for key, value in reset_body.items() if key != "value"})
     username, password = login_credentials[0]
     self.assertNotIn(username, output.getvalue())
     self.assertNotIn(password, output.getvalue())
@@ -222,6 +245,206 @@ class AdminRestHelperBehaviorTest(unittest.TestCase):
     self.assertNotIn(origin, output.getvalue())
     self.assertNotIn(issuer, output.getvalue())
     self.assertNotIn("bootstrap-token", output.getvalue())
+
+  def test_inspect_reports_bounded_statuses_when_tokens_are_unavailable(self):
+    import contextlib
+    import urllib.error
+    import urllib.parse
+
+    config = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN}).encode()
+    output = io.StringIO()
+
+    def urlopen(request, timeout):
+      form = urllib.parse.parse_qs(request.data.decode("ascii"))
+      status = 401 if form["client_id"][0].startswith("keycloakctl-bootstrap-admin-") else 503
+      raise urllib.error.HTTPError(request.full_url, status, "hidden detail", {},
+                                   io.BytesIO(b"hidden body"))
+
+    with (patch("urllib.request.urlopen", side_effect=urlopen),
+          patch("time.sleep"),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "credential-unavailable",
+        "bootstrap_status": 401, "verifier_status": 503}},
+        json.loads(output.getvalue()))
+    self.assertNotIn("hidden", output.getvalue())
+
+  def test_inspect_retries_connection_refused_during_keycloak_startup(self):
+    import contextlib
+    import urllib.error
+    from unittest.mock import MagicMock
+
+    config = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN}).encode()
+    output = io.StringIO()
+    response = MagicMock(status=200, headers={})
+    response.__enter__.return_value = response
+    response.read.side_effect = [b'{"access_token":"bootstrap-token"}',
+        b'{"access_token":"verifier-token"}', b'[{"id":"client-id"}]', b'{"id":"user-id"}']
+    with (patch("urllib.request.urlopen", side_effect=[
+              urllib.error.URLError(ConnectionRefusedError(111, "not listening")),
+              response, response, response, response]) as request,
+          patch("time.sleep"),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"client_id": "keycloakctl-bootstrap-admin-" + RUN,
+                      "client_resource_id": "client-id", "user_id": "user-id"},
+                     json.loads(output.getvalue()))
+    self.assertEqual(5, request.call_count)
+
+  def test_inspect_reports_unexpected_token_http_status(self):
+    import contextlib
+    import urllib.error
+
+    config = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN}).encode()
+    output = io.StringIO()
+
+    def urlopen(request, timeout):
+      self.assertEqual(4, timeout)
+      raise urllib.error.HTTPError(request.full_url, 500, "private error", {},
+                                   io.BytesIO(b"private body"))
+
+    with (patch("urllib.request.urlopen", side_effect=urlopen),
+          patch("time.sleep"),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "http-status", "status": 500}},
+        json.loads(output.getvalue()))
+    self.assertNotIn("private", output.getvalue())
+
+  def test_teardown_retries_connection_refused_before_token_acquisition(self):
+    import contextlib
+    import urllib.error
+    import urllib.parse
+    from unittest.mock import MagicMock
+
+    config = json.dumps({"action": "teardown",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN,
+        "user_id": "temporary-user"}).encode()
+    output = io.StringIO()
+    response = MagicMock(status=200, headers={})
+    response.__enter__.return_value = response
+    response.read.side_effect = [
+        b'{"access_token":"bootstrap-token"}',
+        b'{"access_token":"verifier-token"}',
+        b'[]', b'[]']
+    calls = []
+
+    def urlopen(request, timeout):
+      path = urllib.parse.urlsplit(request.full_url).path
+      calls.append(path)
+      if len(calls) == 1:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "not listening"))
+      if path in ("/admin/realms/r-" + RUN,
+                  "/admin/realms/master/users/temporary-user"):
+        raise urllib.error.HTTPError(request.full_url, 404, "hidden", {}, io.BytesIO(b""))
+      return response
+
+    with (patch("urllib.request.urlopen", side_effect=urlopen),
+          patch("time.sleep"),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"admin_absent": True, "realm_absent": True,
+                      "verifier_absent": True}, json.loads(output.getvalue()))
+    self.assertEqual(8, len(calls))
+
+  def test_inspect_projects_transport_timeout_and_failure_separately(self):
+    import contextlib
+    import urllib.error
+
+    config = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN}).encode()
+    for error, expected_category in (
+        (urllib.error.URLError(TimeoutError("private timeout")), "remote-timeout"),
+        (urllib.error.URLError("private network detail"), "transport-failed")):
+      with self.subTest(category=expected_category):
+        output = io.StringIO()
+        with (patch("urllib.request.urlopen", side_effect=error),
+              patch("time.sleep"),
+              patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+              patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+              patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+              contextlib.redirect_stdout(output)):
+          with self.assertRaises(SystemExit) as exit_code:
+            exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                         "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+        self.assertEqual(0, exit_code.exception.code)
+        self.assertEqual({"admin_failure": {
+            "stage": "temporary-admin-account-readback",
+            "step": "token-acquisition", "category": expected_category}},
+            json.loads(output.getvalue()))
+        self.assertNotIn("private", output.getvalue())
+
+  def test_inspect_emits_bounded_failure_step_for_client_query(self):
+    import contextlib
+    import urllib.error
+    import urllib.parse
+
+    config = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN}).encode()
+    output = io.StringIO()
+
+    class Response:
+      status = 200
+      headers = {}
+      def __enter__(self): return self
+      def __exit__(self, *_args): return False
+      def read(self, _limit): return b'{"access_token":"secret-token"}'
+
+    def urlopen(request, timeout):
+      self.assertEqual(4, timeout)
+      path = urllib.parse.urlsplit(request.full_url).path
+      if path == "/realms/master/protocol/openid-connect/token":
+        return Response()
+      if path == "/admin/realms/master/clients":
+        raise urllib.error.HTTPError(request.full_url, 503, "secret-bearing detail", {},
+                                     io.BytesIO(b"secret-bearing body"))
+      self.fail("unexpected helper request")
+
+    with (patch("urllib.request.urlopen", side_effect=urlopen),
+          patch("builtins.open", return_value=io.BytesIO(b"bootstrap-secret")),
+          patch("sys.stdin", io.TextIOWrapper(io.BytesIO(config), encoding="utf-8")),
+          patch("sys.argv", ["issue74_admin_rest.py", RUN]),
+          contextlib.redirect_stdout(output)):
+      with self.assertRaises(SystemExit) as exit_code:
+        exec(compile(issue74_admin_rest.ADMIN_REST_HELPER,
+                     "<issue74-admin-rest-helper>", "exec"), {"__name__": "__main__"})
+    self.assertEqual(0, exit_code.exception.code)
+    self.assertEqual({"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "client-query", "category": "http-status", "status": 503}},
+        json.loads(output.getvalue()))
+    self.assertNotIn("secret", output.getvalue())
 
 
 class FakeProcess:
@@ -302,7 +525,7 @@ class AdapterTest(unittest.TestCase):
       return {"id": "net-1"}
     if method == "read_network":
       return {"id": resource_id, "name": f"issue74-{RUN}",
-          "labels": LABELS, "private": True}
+          "labels": LABELS, "private": True, "subnet_cidr": "10.89.0.0/24"}
     if method == "create_container":
       return {"id": "ctr-" + spec["role"]}
     if method == "read_container":
@@ -342,6 +565,38 @@ class AdapterTest(unittest.TestCase):
         "container_port": inner, "admin_host_port": None,
         "data_volume": f"issue74-keycloak-data-{RUN}" if role == "keycloak" else None}
 
+  def test_read_tailscale_serve_status_returns_bounded_json_bytes(self):
+    status = {"Web": {"host.example:443": {"Handlers": {
+      "/.well-known/assetlinks.json": {"Text": "[]"}}}}}
+    with patch.object(self.adapter, "_request", return_value=status) as request:
+      raw = self.adapter.read_tailscale_serve_status()
+    self.assertEqual(keycloakctl_cli.canonical_json(status), raw)
+    request.assert_called_once_with("read_tailscale_serve_status", {})
+
+  def test_teardown_absence_inventory_requires_exact_complete_readback(self):
+    resources = {key: "absent" for key in (
+        "keycloak-container", "rp-container", "caddy-container", "network",
+        "keycloak-data-volume", "podman-secret")}
+    expected = {"run_private_directory_absent": True, "resources": resources}
+    with patch.object(self.adapter, "_request", return_value=expected) as request:
+      self.assertEqual(expected, self.adapter.read_teardown_absence_inventory(RUN))
+      request.assert_called_once_with("read_teardown_absence_inventory", {})
+    for malformed in (
+        {**expected, "resources": {"keycloak-container": "absent"}},
+        {**expected, "resources": {**resources, "unexpected": "absent"}},
+        {**expected, "resources": {**resources, "network": "unknown"}},
+        {**expected, "run_private_directory_absent": 1},
+    ):
+      with self.subTest(malformed=malformed), patch.object(
+          self.adapter, "_request", return_value=malformed):
+        with self.assertRaises(remote.RemoteOperationRejected):
+          self.adapter.read_teardown_absence_inventory(RUN)
+
+  def test_read_attempt_journal_absent_run_directory_is_reported_missing(self):
+    from scripts import keycloakctl_cli
+    with patch.object(keycloakctl_cli, "open_directory", side_effect=FileNotFoundError):
+      self.assertIsNone(self.adapter.read_attempt_journal(RUN))
+
   def test_readiness_login_helper_accepts_only_fixed_sanitized_result(self):
     calls = []
     self.adapter._run_admin_action = lambda payload: calls.append(payload) or {"status": "authenticated"}
@@ -356,10 +611,90 @@ class AdapterTest(unittest.TestCase):
       self.adapter.run_readiness_login(public_origin="https://readiness.example",
           issuer="https://readiness.example/keycloak/realms/r-" + RUN, client_id="c-" + RUN)
 
+  def test_readiness_login_preserves_only_allowlisted_helper_failure(self):
+    self.adapter._run_admin_action = lambda _payload: {
+        "readiness_login_failure": {"stage": "readiness-login",
+            "step": "rp-login-status-check", "category": "issuer-endpoint-origin-mismatch",
+            "status": 400,
+            "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}}}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+          client_id="c-" + RUN)
+    self.assertEqual({"stage": "readiness-login", "step": "rp-login-status-check",
+        "category": "issuer-endpoint-origin-mismatch", "status": 400,
+        "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}},
+        self.adapter.last_diagnostic)
+
+    self.adapter._run_admin_action = lambda _payload: {
+        "readiness_login_failure": {"stage": "readiness-login",
+            "step": "rp-login-status-check", "category": "rp-route-not-found",
+            "status": 400,
+            "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}}}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+          client_id="c-" + RUN)
+    self.assertEqual({"stage": "readiness-login", "step": "rp-login-status-check",
+        "category": "rp-route-not-found", "status": 400,
+        "facts": {"body_bytes": 16, "set_cookie_count": 0, "location_count": 0}},
+        self.adapter.last_diagnostic)
+
+    self.adapter._run_admin_action = lambda _payload: {
+        "readiness_login_failure": {"stage": "readiness-login",
+            "step": "callback-validation", "category": "http-status", "status": 400}}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+          client_id="c-" + RUN)
+    self.assertEqual({"stage": "readiness-login", "step": "callback-validation",
+        "category": "http-status", "status": 400}, self.adapter.last_diagnostic)
+
+    self.adapter._run_admin_action = lambda _payload: {
+        "readiness_login_failure": {"stage": "readiness-login",
+            "step": "callback-validation", "category": "http-status", "status": 400,
+            "raw": "PRIVATE-DETAIL"}}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+          client_id="c-" + RUN)
+    self.assertEqual({"stage": "readiness-login", "step": "helper-execution",
+        "category": "invalid-response"}, self.adapter.last_diagnostic)
+    self.assertNotIn("PRIVATE-DETAIL", repr(self.adapter.last_diagnostic))
+
+    self.adapter._run_admin_action = lambda _payload: {
+        "readiness_login_failure": {"stage": "readiness-login",
+            "step": "bootstrap-token", "category": "credential-unavailable", "status": 401}}
+    with self.assertRaises(remote.RemoteOperationRejected):
+      self.adapter.run_readiness_login(public_origin="https://readiness.example",
+          issuer="https://readiness.example/keycloak/realms/r-" + RUN,
+          client_id="c-" + RUN)
+    self.assertEqual({"stage": "readiness-login", "step": "bootstrap-token",
+        "category": "credential-unavailable", "status": 401}, self.adapter.last_diagnostic)
+
+  def test_bootstrap_admin_secret_name_is_scoped_to_each_run(self):
+    from scripts import keycloakctl_bootstrap_secret
+    second_run = "b" * 32
+    names = []
+    for run_id in (RUN, second_run):
+      adapter = remote.TailscalePodmanAdapter(
+          target=TARGET, run_id=run_id, provider_image_id=PROVIDER,
+          rp_fixture_image_id=RP, timeout=3, output_limit=4096)
+      adapter._request = lambda method, args: names.append(args["secret_name"]) or {
+          "admin_id": "keycloakctl-bootstrap-admin-" + run_id,
+          "secret_name": keycloakctl_bootstrap_secret.secret_name(run_id),
+          "owner_run_id": run_id}
+      self.assertEqual(keycloakctl_bootstrap_secret.secret_name(run_id),
+          adapter.bootstrap_admin(data_volume="issue74-keycloak-data-" + run_id)["secret_name"])
+    self.assertEqual([keycloakctl_bootstrap_secret.secret_name(RUN),
+                      keycloakctl_bootstrap_secret.secret_name(second_run)], names)
+    self.assertNotEqual(*names)
+
   def test_admin_rest_helper_is_one_shot_private_and_never_embeds_a_secret(self):
+    from scripts import keycloakctl_bootstrap_secret
     argv = issue74_admin_rest.admin_rest_argv(
         network_id="network-exact", image_id=RP,
-        secret_name="issue74-bootstrap-admin", run_id=RUN)
+        secret_name=keycloakctl_bootstrap_secret.secret_name(RUN), run_id=RUN)
     self.assertIn("--rm", argv)
     self.assertIn("--interactive", argv)
     self.assertEqual("network-exact", argv[argv.index("--network") + 1])
@@ -369,16 +704,20 @@ class AdapterTest(unittest.TestCase):
     self.assertIn("view-users", argv[-2])
     self.assertIn("urllib.request.urlopen", argv[-2])
     self.assertIn("expected_status=404", argv[-2])
+    self.assertLessEqual(len(argv[-2]), remote.MAX_REMOTE_PROGRAM_CHARS,
+                         "Admin REST helper must fit the remote helper program cap")
+    self.assertIn(f"len(program)>{remote.MAX_REMOTE_PROGRAM_CHARS}", remote._REMOTE_HELPER)
     self.assertNotIn("secret-value", repr(argv))
     compile(argv[-2], "<admin-rest-helper>", "exec")
 
   def test_admin_rest_helper_rejects_unbound_resources_before_command_construction(self):
+    from scripts import keycloakctl_bootstrap_secret
     for changes in ({"network_id": "--network"},
                     {"image_id": "latest"},
                     {"run_id": "../" + RUN},
                     {"secret_name": "other-secret"}):
       args = {"network_id": "network-exact", "image_id": RP,
-              "secret_name": "issue74-bootstrap-admin", "run_id": RUN}
+              "secret_name": keycloakctl_bootstrap_secret.secret_name(RUN), "run_id": RUN}
       args.update(changes)
       with self.subTest(changes=changes), self.assertRaises(ValueError):
         issue74_admin_rest.admin_rest_argv(**args)
@@ -395,6 +734,54 @@ class AdapterTest(unittest.TestCase):
           caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
           caddy_tls=tls, timeout=5)
 
+  def test_v8_remote_adapter_requires_8443_only_and_no_assetlinks_artifact(self):
+    caddy_image = "sha256:" + "3" * 64
+    caddyfile = b"example.test:8443 { respond 200 }\n"
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256=sha256(caddyfile).hexdigest(), assetlinks_sha256=None,
+      caddy_tls=TLS, caddyfile_bytes=caddyfile, assetlinks_bytes=None,
+      caddy_intent_version=8)
+    adapter.network_id = "net-1"
+    spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+      "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+      "aliases": ["caddy"], "private_network": True,
+      "host_address": TARGET["ip_address"],
+      "published_ports": [{"host_port": 8443, "container_port": 8443}],
+      "mounts": [
+        {"source": f"$HOME/.local/state/keycloakctl/runs/{RUN}/Caddyfile",
+         "destination": "/etc/caddy/Caddyfile", "read_only": True},
+        {"source": "$HOME/" + TLS["certificate_ref"],
+         "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+        {"source": "$HOME/" + TLS["private_key_ref"],
+         "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]}
+    adapter._validate_container_spec(spec)
+    with self.assertRaises(remote.RemoteOperationRejected):
+      adapter.caddy_artifact_bytes("assetlinks", ".", RUN)
+    self.assertEqual(caddyfile, adapter.caddy_artifact_bytes("caddyfile", ".", RUN))
+    legacy_port = dict(spec, published_ports=[{"host_port": 443, "container_port": 443},
+        {"host_port": 8443, "container_port": 8443}])
+    with self.assertRaises(remote.RemoteOperationRejected):
+      adapter._validate_container_spec(legacy_port)
+    helper = remote._REMOTE_HELPER
+    compile(helper, "<remote-helper>", "exec")
+    self.assertIn('p.get("caddy_schema_version")==8', helper)
+    self.assertIn('for port in ((8443,) if v8 else (443,8443))', helper)
+
+  def test_read_network_requires_single_private_canonical_ipv4_subnet(self):
+    base = {"id": "net-1", "name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True}
+    for subnet in ("8.8.8.0/24", "10.89.0.1/24", "fd00::/64", "10.89.0.0/31"):
+      with self.subTest(subnet=subnet), patch.object(
+          self.adapter, "_request", return_value={**base, "subnet_cidr": subnet}):
+        with self.assertRaises(remote.RemoteOperationRejected):
+          self.adapter.read_network("net-1")
+    with patch.object(self.adapter, "_request", return_value={
+        **base, "subnet_cidr": ["10.89.0.0/24", "10.90.0.0/24"]}):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.read_network("net-1")
+
   def test_v6_adapter_accepts_only_unpublished_backend_container_specs(self):
     adapter = remote.TailscalePodmanAdapter(
         target=TARGET, run_id=RUN, provider_image_id=PROVIDER,
@@ -403,16 +790,17 @@ class AdapterTest(unittest.TestCase):
         caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
         caddy_tls=TLS)
     adapter.network_id = "net-1"
+    adapter.network_subnet_cidr = "10.89.0.0/24"
     adapter.data_volume_id = f"issue74-keycloak-data-{RUN}"
     for role, inner in (("keycloak", 8080), ("rp", 8081)):
       spec = {"role": role, "name": f"issue74-{role}-{RUN}",
           "labels": LABELS, "image_id": PROVIDER if role == "keycloak" else RP,
-          "network_id": "net-1",          "aliases": [role], "private_network": True,
+          "network_id": "net-1", "aliases": [role], "private_network": True,
           "host_address": None, "host_port": None, "container_port": inner,
           "admin_host_port": None,
           "data_volume": adapter.data_volume_id if role == "keycloak" else None}
       if role == "keycloak":
-        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=10.89.0.0/24"]
       adapter._validate_container_spec(spec)
       bad = dict(spec, host_address=TARGET["ip_address"], host_port=18080 if role == "keycloak" else 18081)
       with self.subTest(role=role), self.assertRaises(remote.RemoteOperationRejected):
@@ -448,6 +836,8 @@ class AdapterTest(unittest.TestCase):
     def request(op, args):
       nonlocal removed
       calls.append((op, args))
+      if op == "read_resource_by_locator":
+        return None if removed else observed
       if op == "read_exact_resource":
         return None if removed else observed
       if op == "remove_exact_resource":
@@ -455,18 +845,22 @@ class AdapterTest(unittest.TestCase):
         return {"removed": True}
       raise AssertionError(op)
     with patch.object(adapter, "_request", side_effect=request):
+      self.assertEqual(observed, adapter.read_resource_by_locator(
+        "caddy-container", f"issue74-caddy-{RUN}"))
       self.assertEqual(observed, adapter.read_exact_resource("caddy-container", "ctr-caddy"))
       self.assertIsNone(adapter.remove_exact_resource("caddy-container", "ctr-caddy"))
-    self.assertEqual(["read_exact_resource", "remove_exact_resource", "read_exact_resource"],
+    self.assertEqual(["read_resource_by_locator", "read_exact_resource",
+      "remove_exact_resource", "read_exact_resource"],
       [op for op, _args in calls])
-    self.assertEqual("caddy-container", calls[0][1]["kind"])
-    self.assertEqual("ctr-caddy", calls[0][1]["id"])
+    self.assertEqual("issue74-caddy-" + RUN, calls[0][1]["locator"])
+    self.assertEqual("caddy-container", calls[1][1]["kind"])
+    self.assertEqual("ctr-caddy", calls[1][1]["id"])
 
   def test_create_readback_and_remove_use_only_exact_run_resources(self):
     self.assertEqual("podman-rootless", self.invoke("engine_identity"))
     net_spec = self.network_spec()
     self.assertEqual("net-1", self.invoke("create_network", spec=net_spec))
-    self.assertEqual({"id": "net-1", **net_spec},
+    self.assertEqual({"id": "net-1", **net_spec, "subnet_cidr": "10.89.0.0/24"},
                          self.invoke("read_network", resource_id="net-1"))
     for role in ("keycloak", "rp"):
       spec = self.container(role)
@@ -490,11 +884,11 @@ class AdapterTest(unittest.TestCase):
         target=TARGET, run_id=RUN, provider_image_id=PROVIDER,
         rp_fixture_image_id=RP,
         baseline_raw=json.dumps(baseline, separators=(",", ":")).encode())
-    class Loaded:
-      realm_raw = realm
-      client_raw = client
+    from scripts.issue74_restricted_artifacts import RestrictedConfigs
+    loaded = RestrictedConfigs(realm=json.loads(realm), oidc_client=json.loads(client),
+                               realm_bytes=realm, oidc_client_bytes=client)
     with patch("scripts.issue74_restricted_artifacts.load_restricted_configs",
-               return_value=Loaded()) as load:
+               return_value=loaded) as load:
       self.assertEqual(realm, adapter.owner_artifact_bytes("realm-source", Path("."), RUN))
       self.assertEqual(sha256(realm).hexdigest(),
                        adapter.owner_artifact_sha256("realm-source", Path("."), RUN))
@@ -596,6 +990,42 @@ class AdapterTest(unittest.TestCase):
         self.adapter.remove_exact_resource("image", PROVIDER)
     popen.assert_not_called()
 
+  def test_bootstrap_admin_rpc_timeout_covers_remote_command_budget(self):
+    with (patch.object(remote.subprocess, "Popen"),
+          patch.object(remote, "_read_bounded", return_value=(b"{}", b"")) as read_bounded):
+      self.adapter._request("bootstrap_admin", {
+          "secret_name": keycloakctl_bootstrap_secret.secret_name(RUN)})
+      self.adapter._request("engine_identity", {})
+
+    bootstrap_timeout = read_bounded.call_args_list[0].args[1]
+    ordinary_timeout = read_bounded.call_args_list[1].args[1]
+    self.assertEqual(remote.ADMIN_HELPER_RPC_TIMEOUT, bootstrap_timeout)
+    self.assertEqual(self.adapter.timeout, ordinary_timeout)
+
+  def test_admin_rest_rpc_timeout_covers_remote_command_budget(self):
+    self.adapter.network_id = "net-1"
+    with (patch.object(remote.subprocess, "Popen"),
+          patch.object(remote, "_read_bounded", return_value=(b"{}", b"")) as read_bounded):
+      self.adapter._run_admin_action({"action": "inspect", "client_id":
+          "keycloakctl-bootstrap-admin-" + RUN})
+      self.adapter._request("engine_identity", {})
+
+    admin_rest_timeout = read_bounded.call_args_list[0].args[1]
+    ordinary_timeout = read_bounded.call_args_list[1].args[1]
+    self.assertEqual(remote.ADMIN_HELPER_RPC_TIMEOUT, admin_rest_timeout)
+    self.assertEqual(self.adapter.timeout, ordinary_timeout)
+
+  def test_start_container_rpc_deadline_exceeds_remote_startup_poll(self):
+    with (patch.object(remote.subprocess, "Popen"),
+          patch.object(remote, "_read_bounded", return_value=(b"{}", b"")) as read_bounded):
+      self.adapter._request("start_container", {"id": "ctr-keycloak", "role": "keycloak"})
+      self.adapter._request("engine_identity", {})
+    startup_timeout = read_bounded.call_args_list[0].args[1]
+    ordinary_timeout = read_bounded.call_args_list[1].args[1]
+    self.assertEqual(remote.START_CONTAINER_RPC_TIMEOUT, startup_timeout)
+    self.assertGreater(startup_timeout, 30.0)
+    self.assertEqual(self.adapter.timeout, ordinary_timeout)
+
   def test_process_output_and_timeout_are_bounded_and_diagnostics_fixed(self):
     with patch.object(remote.subprocess, "Popen") as popen:
       popen.side_effect = OSError("PRIVATE-SSH-DETAIL")
@@ -692,10 +1122,13 @@ if args[:2] == ["info", "--format"]:
 elif args[:2] == ["image", "exists"]:
   raise SystemExit(0)
 elif args[:2] == ["image", "inspect"]:
-  image_id = args[-1]
+  image_ref = args[-1]
   if os.environ.get("FAKE_IMAGE_ID_MISMATCH") == "1":
-    image_id = "sha256:" + "f" * 64
-  print(json.dumps([{"Id": image_id}]))
+    print(json.dumps([{"Id": "f" * 64}]))
+  elif os.environ.get("FAKE_PODMAN_READBACK_VARIANCE") == "1":
+    print(json.dumps([{"Id": "sha256:" + "c" * 64, "RepoDigests": [image_ref]}]))
+  else:
+    print(json.dumps([{"Id": image_ref.removeprefix("sha256:")}]))
 elif args[:2] == ["secret", "exists"]:
   raise SystemExit(0 if args[2] in s["secrets"] else 1)
 elif args[:2] == ["secret", "create"]:
@@ -714,8 +1147,8 @@ elif args[0] == "run":
     raise SystemExit(2)
   network = args[args.index("--network") + 1]
   if network == "none":
-    raise SystemExit(0)
-  if network != "net-1" or "--entrypoint" not in args:
+    raise SystemExit(int(os.environ.get("FAKE_BOOTSTRAP_EXIT_CODE", "0")))
+  if network != "a" * 64 or "--entrypoint" not in args:
     raise SystemExit(2)
   config = json.loads(sys.stdin.buffer.read())
   client_id = "keycloakctl-bootstrap-admin-" + s.get("run_id", "a" * 32)
@@ -735,11 +1168,17 @@ elif args[:2] == ["volume", "exists"]:
 elif args[:2] == ["volume", "rm"]:
   del s["volumes"][args[2]]; save()
 elif args[:2] == ["network", "create"]:
-  s["networks"]["net-1"] = {"id": "net-1", "name": args[-1],
-    "Labels": labels(args), "internal": True}
-  save(); print("net-1")
+  network_id = "a" * 64
+  s["networks"][network_id] = {"id": network_id, "name": args[-1],
+    "labels": labels(args), "internal": True,
+    "subnets": [{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}]}
+  save()
+  if os.environ.get("FAKE_NETWORK_CREATE_OUTPUT") == "name": print(args[-1])
+  else: print(("b" * 40) if os.environ.get("FAKE_SHORT_NETWORK_ID") == "1" else network_id[:40])
 elif args[:2] == ["network", "inspect"]:
   value = s["networks"].get(args[2])
+  if value is None and args[2] == "network-container-token":
+    value = next(iter(s["networks"].values()), None)
   if value is None:
     value = next((item for item in s["networks"].values() if item.get("name") == args[2]), None)
   if value is None: raise SystemExit(1)
@@ -785,14 +1224,48 @@ elif args[0] == "create":
       index += 2
     else:
       index += 1
+  if role == "caddy" and os.environ.get("FAKE_PODMAN_REORDER_CADDY_MOUNTS") == "1":
+    mounts = mounts[1:] + mounts[:1]
   image_index = next(i for i, value in enumerate(args) if value.startswith("sha256:"))
-  s["containers"][cid] = {"Id": cid, "Image": args[image_index],
+  readback_variance = os.environ.get("FAKE_PODMAN_READBACK_VARIANCE") == "1"
+  image_value = "c" * 64 if readback_variance else args[image_index]
+  network_value = "network-container-token" if readback_variance else network_id
+  aliases = [alias, "issue74-keycloak-" + labels(args)["io.decent.lifecycle.run-id"]] if readback_variance else [alias]
+  s["containers"][cid] = {"Id": cid, "Image": image_value,
     "Config": {"Labels": labels(args), "Cmd": args[image_index+1:]}, "Mounts": mounts,
-    "State": {"Running": False},
+    "State": {"Running": False, "Status": "created", "ExitCode": 0,
+      "OOMKilled": False},
     "HostConfig": {"PortBindings": bindings},
-    "NetworkSettings": {"Networks": {"network": {"NetworkID": network_id,
-      "Aliases": [alias]}}}}
+    "NetworkSettings": {"Networks": {"network": {"NetworkID": network_value,
+      "Aliases": aliases, "IPAddress": args[args.index("--ip") + 1] if "--ip" in args else ""}}}}
   save(); print(cid)
+elif args[0] == "events":
+  cid = args[args.index("--filter") + 1].split("=", 1)[1]
+  for event_id, status in ((cid, "start"), ("foreign", "stop"), (cid, "died")):
+    print(json.dumps({"ID": event_id, "Status": status, "Type": "container",
+      "ContainerExitCode": 17 if status == "died" else 0, "Name": "SECRET_EVENT"}))
+elif args[0] == "logs":
+  print("ERROR: Failed to start server SECRET_LOG", file=sys.stderr)
+elif args[0] == "top":
+  print("PID\n1")
+elif args[0] == "ps":
+  if "--sync" not in args or "--filter" not in args:
+    raise SystemExit(2)
+  filter_value = args[args.index("--filter") + 1]
+  if not filter_value.startswith("id="):
+    raise SystemExit(2)
+  cid = filter_value[3:]
+  if cid not in s["containers"]:
+    raise SystemExit(1)
+  state = s["containers"][cid]["State"]
+  exited = str(state.get("Status") in ("exited", "dead")).lower()
+  status = state.get("Status", "unknown")
+  exit_code = state.get("ExitCode", 0)
+  if (os.environ.get("FAKE_START_READBACK_PENDING") == "1"
+      and state.get("Running") is True and len(s.get("state_syncs", []))<10):
+    status, exited, exit_code = "exited", "true", 2
+  s.setdefault("state_syncs", []).append(cid)
+  save(); print("|".join((cid, status, exited, str(exit_code))))
 elif args[0] == "inspect":
   value = s["containers"].get(args[1])
   if value is None:
@@ -801,6 +1274,15 @@ elif args[0] == "inspect":
   if value is None: raise SystemExit(1)
   if os.environ.get("FAKE_READBACK_MISMATCH") == "1":
     value = json.loads(json.dumps(value)); value["Image"] = "sha256:" + "f"*64
+  if os.environ.get("FAKE_START_READBACK_PENDING") == "1" and value["State"].get("Running"):
+    counts = s.setdefault("start_readbacks", {})
+    count = counts.get(args[1], 0)
+    counts[args[1]] = count + 1
+    save()
+    if args[1] not in s.get("state_syncs", []):
+      value = json.loads(json.dumps(value))
+      value["State"] = {"Running": False, "Status": "exited",
+        "ExitCode": 2, "OOMKilled": False}
   print(json.dumps([value]))
 elif args[:2] == ["container", "exists"]:
   exists = args[2] in s["containers"] or any(
@@ -808,8 +1290,16 @@ elif args[:2] == ["container", "exists"]:
     for item in s["containers"].values())
   raise SystemExit(0 if exists else 1)
 elif args[0] == "start":
+  if os.environ.get("FAKE_START_EXIT_CODE"):
+    print("SECRET_START_OUTPUT", file=sys.stderr)
+    raise SystemExit(int(os.environ["FAKE_START_EXIT_CODE"]))
   s["started"] = s.get("started", []) + [args[1]]
-  s["containers"][args[1]]["State"]["Running"] = True
+  if os.environ.get("FAKE_START_CONTAINER_EXITED") == "1":
+    s["containers"][args[1]]["State"] = {"Running": False, "Status": "exited",
+      "ExitCode": 17, "OOMKilled": False}
+  else:
+    s["containers"][args[1]]["State"] = {"Running": True, "Status": "running",
+      "ExitCode": 0, "OOMKilled": False}
   save(); print(args[1])
 elif args[0] == "rm":
   s["removed"] = s.get("removed", []) + [args[-1]]
@@ -840,18 +1330,84 @@ else:
     return [json.loads(line) for line in self.events.read_text().splitlines()]
 
   def _create_network(self):
-    self.adapter.create_network({"name": f"issue74-{RUN}",
+    network_id = self.adapter.create_network({"name": f"issue74-{RUN}",
       "labels": LABELS, "private": True})
+    self.adapter.read_network(network_id)
     self.adapter.create_volume({"name": f"issue74-keycloak-data-{RUN}",
       "labels": LABELS, "private": True})
 
   def _container_spec(self):
     return {"role": "keycloak", "name": f"issue74-keycloak-{RUN}",
-      "labels": LABELS, "image_id": PROVIDER, "network_id": "net-1",
+      "labels": LABELS, "image_id": PROVIDER, "network_id": "a" * 64,
       "aliases": ["keycloak"], "private_network": True,
       "host_address": TARGET["ip_address"], "host_port": 18080,
       "container_port": 8080, "admin_host_port": None,
       "data_volume": f"issue74-keycloak-data-{RUN}"}
+
+  def test_oversized_admin_rest_helper_crosses_remote_boundary_and_reaches_podman(self):
+    from scripts import issue74_admin_rest
+    secret_name = "decent-keycloak-bootstrap-" + RUN
+    with patch.dict(os.environ, self.env, clear=True):
+      network_id = self.adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      state = self._state()
+      state["secrets"][secret_name] = {"Spec": {"Name": secret_name,
+        "Labels": {**LABELS, "io.decent.lifecycle.purpose": "bootstrap-admin"}}}
+      self.state.write_text(json.dumps(state))
+      helper = issue74_admin_rest.ADMIN_REST_HELPER
+      self.assertGreater(len(helper), remote.MAX_REMOTE_CONFIG_BYTES)
+      payload = json.dumps({"action": "inspect",
+        "client_id": "keycloakctl-bootstrap-admin-" + RUN},
+        separators=(",", ":")).encode("utf-8")
+
+      result = self.adapter._request("admin_rest", {
+        "network_id": network_id, "image_id": RP, "secret_name": secret_name,
+        "program": helper}, stdin_payload=payload)
+
+    self.assertEqual({"client_id": "keycloakctl-bootstrap-admin-" + RUN,
+      "client_resource_id": "client-resource-1", "user_id": "user-resource-1"}, result)
+    run_event = next(event for event in self._events()
+      if event[0] == "podman" and event[1] == "run")
+    self.assertIn("--entrypoint", run_event)
+    self.assertEqual(helper, run_event[run_event.index("-c") + 1])
+
+  def test_temporary_admin_readback_preserves_allowlisted_helper_diagnostic(self):
+    failure = {"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "credential-unavailable",
+        "bootstrap_status": 401, "verifier_status": 503}}
+    with patch.object(self.adapter, "_run_admin_action", return_value=failure):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.read_temporary_admin_account(
+            "keycloakctl-bootstrap-admin-" + RUN)
+    self.assertEqual({"stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "credential-unavailable",
+        "bootstrap_status": 401, "verifier_status": 503},
+        self.adapter.last_diagnostic)
+
+  def test_temporary_admin_readback_rejects_unknown_helper_diagnostic(self):
+    failure = {"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "secret-bearing-step", "category": "request-failed"}}
+    with patch.object(self.adapter, "_run_admin_action", return_value=failure):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.read_temporary_admin_account(
+            "keycloakctl-bootstrap-admin-" + RUN)
+    self.assertEqual({"stage": "temporary-admin-account-readback",
+        "step": "helper-execution", "category": "invalid-response"},
+        self.adapter.last_diagnostic)
+
+  def test_temporary_admin_removal_preserves_allowlisted_helper_diagnostic(self):
+    failure = {"admin_failure": {
+        "stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "http-status", "status": 500}}
+    with patch.object(self.adapter, "_run_admin_action", return_value=failure):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.remove_temporary_admin_account(
+            "keycloakctl-bootstrap-admin-" + RUN, "admin-user-id")
+    self.assertEqual({"stage": "temporary-admin-account-readback",
+        "step": "token-acquisition", "category": "http-status", "status": 500},
+        self.adapter.last_diagnostic)
 
   def test_temporary_admin_removal_returns_exact_absence_readback(self):
     proof = {"admin_absent": True, "realm_absent": True, "verifier_absent": True}
@@ -882,16 +1438,17 @@ else:
       bound_intent_sha256="a" * 64, caddy_image_id="sha256:" + "3" * 64,
       caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64, caddy_tls=TLS, timeout=5)
     with patch.dict(os.environ, self.env, clear=True):
-      adapter.create_network({"name": f"issue74-{RUN}",
+      network_id = adapter.create_network({"name": f"issue74-{RUN}",
         "labels": LABELS, "private": True})
+      adapter.read_network(network_id)
       volume = f"issue74-keycloak-data-{RUN}"
       adapter.create_volume({"name": volume, "labels": LABELS, "private": True})
       spec = {"role": "keycloak", "name": f"issue74-keycloak-{RUN}",
-        "labels": LABELS, "image_id": PROVIDER, "network_id": "net-1",
+        "labels": LABELS, "image_id": PROVIDER, "network_id": "a" * 64,
         "aliases": ["keycloak"], "private_network": True,
         "host_address": None, "host_port": None, "container_port": 8080,
         "admin_host_port": None, "data_volume": volume,
-        "command": ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]}
+        "command": ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=10.89.0.0/24"]}
       cid = adapter.create_container(spec)
       self.assertEqual({"id": cid, **spec, "running": False}, adapter.read_container(cid))
     commands = [event[1:] for event in self._events() if event[0] == "podman"]
@@ -914,7 +1471,7 @@ else:
       caddyfile_sha256="6" * 64, assetlinks_sha256="7" * 64,
       caddy_tls=tls, timeout=5)
     spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
-      "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+      "labels": LABELS, "image_id": caddy_image, "network_id": "a" * 64,
       "aliases": ["caddy"], "private_network": True,
       "host_address": TARGET["ip_address"],
       "published_ports": [{"host_port": 443, "container_port": 443},
@@ -939,6 +1496,97 @@ else:
         provider_image_id=PROVIDER, rp_fixture_image_id=RP,
         bound_intent_sha256="5" * 64, caddy_image_id=caddy_image,
         caddyfile_sha256="6" * 64, assetlinks_sha256="7" * 64, timeout=5)
+
+  def test_remote_helper_accepts_podman_image_and_network_readback_forms(self):
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, assetlinks_sha256="5" * 64,
+      caddy_tls=TLS, timeout=5)
+    env = {**self.env, "FAKE_PODMAN_READBACK_VARIANCE": "1"}
+    with patch.dict(os.environ, env, clear=True):
+      network_id = adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      adapter.read_network(network_id)
+      volume = f"issue74-keycloak-data-{RUN}"
+      adapter.create_volume({"name": volume, "labels": LABELS, "private": True})
+      spec = {"role": "keycloak", "name": f"issue74-keycloak-{RUN}",
+        "labels": LABELS, "image_id": PROVIDER, "network_id": "a" * 64,
+        "aliases": ["keycloak"], "private_network": True,
+        "host_address": None, "host_port": None, "container_port": 8080,
+        "admin_host_port": None, "data_volume": volume,
+        "command": ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=10.89.0.0/24"]}
+      cid = adapter.create_container(spec)
+      self.assertEqual({"id": cid, **spec, "running": False}, adapter.read_container(cid))
+
+  def test_v8_rp_create_supplies_exact_private_serve_command(self):
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id="sha256:" + "3" * 64,
+      caddyfile_sha256="4" * 64, caddy_tls=TLS, caddy_intent_version=8)
+    with patch.dict(os.environ, self.env, clear=True):
+      network = adapter.create_network({"name": f"issue74-{RUN}", "labels": LABELS, "private": True})
+      cid = adapter.create_container({"role": "rp", "name": f"issue74-rp-{RUN}",
+          "labels": LABELS, "image_id": RP, "network_id": network, "aliases": ["rp"],
+          "private_network": True, "host_address": None, "host_port": None,
+          "container_port": 8081, "admin_host_port": None, "data_volume": None})
+      with patch.dict(os.environ, {"FAKE_START_EXIT_CODE": "2"}):
+        with self.assertRaises(remote.RemoteOperationRejected):
+          adapter.start_container(cid)
+      self.assertEqual("rp-container-start", adapter.last_diagnostic["stage"])
+      self.assertEqual(cid, adapter.last_start_evidence["container_id"])
+      self.assertIs(adapter.start_container(cid)["running"], True)
+    create, = [e[2:] for e in self._events() if e[:2] == ["podman", "create"]]
+    self.assertNotIn("-p", create)
+    self.assertEqual("10.89.0.254", create[create.index("--ip") + 1] if "--ip" in create else None)
+    origin = f"https://{TARGET['dns_name'].rstrip('.')}:8443"
+    self.assertEqual(["--serve", "--issuer", f"{origin}/realms/r-{RUN}", "--client-id", f"c-{RUN}",
+        "--public-origin", origin, "--route-prefix", "/rp", "--bind-mode", "container-private-ip-v2",
+        "--container-ip", "10.89.0.254", "--port", "8081"], self._state()["containers"][cid]["Config"]["Cmd"])
+
+  def test_v8_remote_helper_creates_and_reads_back_only_8443_without_assetlinks(self):
+    caddy_image = "sha256:" + "3" * 64
+    caddyfile = b"site.example:8443 { respond 200 }\n"
+    adapter = remote.TailscalePodmanAdapter(target=TARGET, run_id=RUN,
+      provider_image_id=PROVIDER, rp_fixture_image_id=RP,
+      bound_intent_sha256="a" * 64, caddy_image_id=caddy_image,
+      caddyfile_sha256=sha256(caddyfile).hexdigest(), assetlinks_sha256=None,
+      caddy_tls=TLS, caddyfile_bytes=caddyfile, assetlinks_bytes=None,
+      caddy_intent_version=8)
+    tls_home = self.root / "remote-home-v8"
+    tls_dir = tls_home / Path(TLS["certificate_ref"]).parent
+    tls_dir.mkdir(parents=True, mode=0o700)
+    tls_dir.chmod(0o700)
+    for key, body in (("certificate_ref", b"certificate"), ("private_key_ref", b"key")):
+      target = tls_dir / Path(TLS[key]).name
+      target.write_bytes(body)
+      target.chmod(0o600)
+    env = {**self.env, "HOME": str(tls_home),
+      "FAKE_PODMAN_REORDER_CADDY_MOUNTS": "1"}
+    with patch.dict(os.environ, env, clear=True):
+      adapter.create_network({"name": f"issue74-{RUN}", "labels": LABELS, "private": True})
+      staged = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
+      spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
+        "labels": LABELS, "image_id": caddy_image, "network_id": "a" * 64,
+        "aliases": ["caddy"], "private_network": True,
+        "host_address": TARGET["ip_address"],
+        "published_ports": [{"host_port": 8443, "container_port": 8443}],
+        "mounts": [
+          {"source": staged["path"], "destination": "/etc/caddy/Caddyfile", "read_only": True},
+          {"source": "$HOME/" + TLS["certificate_ref"], "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+          {"source": "$HOME/" + TLS["private_key_ref"], "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]}
+      cid = adapter.create_container(spec)
+      self.assertEqual({"id": cid, **spec, "running": False}, adapter.read_container(cid))
+    state = self._state()
+    self.assertEqual({"8443/tcp": [{"HostIp": TARGET["ip_address"], "HostPort": "8443"}]},
+                     state["containers"][cid]["HostConfig"]["PortBindings"])
+    self.assertEqual(3, len(state["containers"][cid]["Mounts"]))
+    self.assertFalse(any("assetlinks" in mount.get("Destination", "")
+                         for mount in state["containers"][cid]["Mounts"]))
+    create = next(event[1:] for event in self._events()
+                  if event[0] == "podman" and event[1] == "create")
+    self.assertIn("100.64.0.2:8443:8443", create)
+    self.assertNotIn("100.64.0.2:443:443", create)
 
   def test_v6_caddy_container_binds_only_exact_tailscale_ingress_ports(self):
     caddy_image = "sha256:" + "3" * 64
@@ -968,7 +1616,7 @@ else:
       caddyfile_path = caddyfile_record["path"]
       assetlinks_path = assetlinks_record["path"]
     spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
-      "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+      "labels": LABELS, "image_id": caddy_image, "network_id": "a" * 64,
       "aliases": ["caddy"], "private_network": True,
       "host_address": TARGET["ip_address"],
       "published_ports": [
@@ -1029,7 +1677,7 @@ else:
       caddyfile_record = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
       assetlinks_record = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
       spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
-        "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+        "labels": LABELS, "image_id": caddy_image, "network_id": "a" * 64,
         "aliases": ["caddy"], "private_network": True,
         "host_address": TARGET["ip_address"],
         "published_ports": [{"host_port": 443, "container_port": 443},
@@ -1071,7 +1719,7 @@ else:
       caddyfile_record = adapter.stage_config("caddyfile", caddyfile, 0o600, 0o700)
       assetlinks_record = adapter.stage_config("assetlinks", assetlinks, 0o600, 0o700)
       spec = {"role": "caddy", "name": f"issue74-caddy-{RUN}",
-        "labels": LABELS, "image_id": caddy_image, "network_id": "net-1",
+        "labels": LABELS, "image_id": caddy_image, "network_id": "a" * 64,
         "aliases": ["caddy"], "private_network": True,
         "host_address": TARGET["ip_address"],
         "published_ports": [{"host_port": 443, "container_port": 443},
@@ -1107,9 +1755,9 @@ else:
     postcreate_inspects = [command for command in commands[create_index + 1:]
       if command[:1] == ["inspect"] or command[:2] == ["network", "inspect"]]
     self.assertIn(["inspect", cid], postcreate_inspects)
-    self.assertIn(["network", "inspect", "net-1"], postcreate_inspects)
+    self.assertIn(["network", "inspect", "a" * 64], postcreate_inspects)
     expected_create = ["create", "--pull=never", "--name",
-      f"issue74-keycloak-{RUN}", "--network", "net-1", "--network-alias",
+      f"issue74-keycloak-{RUN}", "--network", "a" * 64, "--network-alias",
       "keycloak", "--label", f"io.decent.lifecycle.run-id={RUN}", "--label",
       "io.decent.lifecycle.role=keycloak", "--label",
       f"io.decent.lifecycle.name=issue74-keycloak-{RUN}", "-p",
@@ -1130,7 +1778,7 @@ else:
           "keycloak-data-volume", f"issue74-keycloak-data-{RUN}")
       container = self.adapter.read_resource_by_locator(
           "keycloak-container", f"issue74-keycloak-{RUN}")
-      self.assertEqual("net-1", network["id"])
+      self.assertEqual("a" * 64, network["id"])
       self.assertEqual(f"issue74-keycloak-data-{RUN}", volume["name"])
       self.assertEqual(cid, container["id"])
       self.adapter.remove_exact_resource("keycloak-container", cid)
@@ -1147,6 +1795,80 @@ else:
     self.assertFalse(any(command[:1] == ["start"] for command in commands))
     self.assertEqual([], self._state().get("started", []))
 
+  def test_start_container_preserves_only_bounded_remote_start_failure(self):
+    failure = {"start_failure": {"stage": "keycloak-container-start",
+        "step": "podman-start", "category": "command-exit", "exit_code": 23}}
+    stopped = {"id": "ctr-keycloak", **self._container_spec(), "running": False}
+    with (patch.object(self.adapter, "read_container", return_value=stopped),
+          patch.object(self.adapter, "_request", return_value=failure)):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.start_container("ctr-keycloak")
+    self.assertEqual({"stage": "keycloak-container-start", "step": "podman-start",
+        "category": "command-exit", "exit_code": 23}, self.adapter.last_diagnostic)
+    self.assertNotIn("secret", repr(self.adapter.last_diagnostic).lower())
+
+  def test_start_container_rejects_unbounded_remote_diagnostic_fields(self):
+    stopped = {"id": "ctr-keycloak", **self._container_spec(), "running": False}
+    malformed = {"start_failure": {"stage": "keycloak-container-start",
+        "step": "podman-start", "category": "command-exit", "exit_code": 23,
+        "stderr": "SECRET_RAW_OUTPUT"}}
+    with (patch.object(self.adapter, "read_container", return_value=stopped),
+          patch.object(self.adapter, "_request", return_value=malformed)):
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.start_container("ctr-keycloak")
+    self.assertNotIn("SECRET_RAW_OUTPUT", repr(self.adapter.last_diagnostic))
+
+  def test_remote_start_command_failure_is_sanitized_and_correlated(self):
+    with patch.dict(os.environ, {**self.env, "FAKE_START_EXIT_CODE": "23"}, clear=True):
+      self._create_network()
+      cid = self.adapter.create_container(self._container_spec())
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.start_container(cid)
+
+    self.assertEqual({"stage": "keycloak-container-start", "step": "podman-start",
+        "category": "command-exit", "exit_code": 23}, self.adapter.last_diagnostic)
+    events = self._events()
+    self.assertTrue(any(event[:2] == ["podman", "start"] for event in events))
+    self.assertNotIn("SECRET_START_OUTPUT", repr(self.adapter.last_diagnostic))
+    self.assertEqual([], self._state().get("started", []))
+
+  def test_startup_evidence_rejects_foreign_and_malformed_fields(self):
+    sample = {"run_id": RUN, "container_id": "ctr-keycloak", "elapsed_ms": 30001,
+        "ps": {"state": "exited", "exited": True, "exit_code": 2}, "inspect": None,
+        "inspect_at_decision": False, "init_visible": None, "events": None,
+        "log_signatures": None}
+    self.assertTrue(remote.valid_start_evidence(sample, RUN, "ctr-keycloak"))
+    for invalid in ({"run_id": "b" * 32}, {"container_id": "foreign"}, {"elapsed_ms": True},
+                    {"raw": "SECRET"}, {"ps": {**sample["ps"], "exit_code": True}},
+                    {"inspect_at_decision": True}, {"log_signatures": ["SECRET"]}):
+      with self.subTest(fields=tuple(invalid)):
+        self.assertFalse(remote.valid_start_evidence({**sample, **invalid}, RUN, "ctr-keycloak"))
+
+  def test_remote_start_reports_allowlisted_exited_container_state(self):
+    with patch.dict(os.environ, {**self.env, "FAKE_START_CONTAINER_EXITED": "1"}, clear=True):
+      self._create_network()
+      cid = self.adapter.create_container(self._container_spec())
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.start_container(cid)
+    self.assertEqual({"stage": "keycloak-container-start", "step": "post-start-state",
+        "category": "container-exited", "exit_code": 17, "oom_killed": False,
+        "state": "exited"},
+        self.adapter.last_diagnostic)
+    self.assertNotIn("SECRET", repr(self.adapter.last_diagnostic))
+    evidence = getattr(self.adapter, "last_start_evidence", None)
+    self.assertIsNotNone(evidence)
+    self.assertEqual(RUN, evidence["run_id"])
+    self.assertEqual(cid, evidence["container_id"])
+    self.assertEqual({"state": "exited", "exited": True, "exit_code": 17}, evidence["ps"])
+    self.assertEqual({"state": "exited", "running": False, "exit_code": 17,
+                      "oom_killed": False}, evidence["inspect"])
+    self.assertIs(evidence["inspect_at_decision"], True)
+    self.assertIs(evidence["init_visible"], True)
+    self.assertEqual([{"status": "start", "exit_code": None},
+                      {"status": "died", "exit_code": 17}], evidence["events"])
+    self.assertEqual(["server-start-failed"], evidence["log_signatures"])
+    self.assertNotIn("SECRET", repr(evidence))
+
   def test_remote_start_requires_exact_readback(self):
     with patch.dict(os.environ, self.env, clear=True):
       self._create_network()
@@ -1154,6 +1876,16 @@ else:
       started = self.adapter.start_container(cid)
     self.assertIs(started["running"], True)
     self.assertEqual([cid], self._state()["started"])
+
+  def test_remote_start_waits_for_transient_post_start_state_readback(self):
+    self.adapter.timeout=15
+    with patch.dict(os.environ, {**self.env, "FAKE_START_READBACK_PENDING": "1"}, clear=True):
+      self._create_network()
+      cid = self.adapter.create_container(self._container_spec())
+      started = self.adapter.start_container(cid)
+    self.assertIs(started["running"], True)
+    self.assertGreaterEqual(self._state().get("state_syncs", []).count(cid), 6)
+    self.assertGreaterEqual(self._state()["start_readbacks"][cid], 1)
 
   def test_keycloak_container_requires_owned_database_volume_before_create(self):
     with patch.dict(os.environ, self.env, clear=True):
@@ -1216,6 +1948,70 @@ else:
     self.assertNotIn("\\n", script)
     self.assertEqual("set -eu", script.splitlines()[0])
     self.assertIn("exec /opt/keycloak/bin/kc.sh bootstrap-admin service", script)
+    self.assertIn("--optimized", script)
+
+  def test_bootstrap_secret_name_collision_isolated_per_run_and_foreign_secret_untouched(self):
+    legacy_name = "issue74-bootstrap-admin"
+    foreign = {"Spec": {"Name": legacy_name,
+        "Labels": {"io.decent.lifecycle.run-id": "b" * 32,
+                  "io.decent.lifecycle.purpose": "bootstrap-admin"}}}
+    state = self._state()
+    state["secrets"][legacy_name] = foreign
+    self.state.write_text(json.dumps(state))
+    volume = f"issue74-keycloak-data-{RUN}"
+    run_name = keycloakctl_bootstrap_secret.secret_name(RUN)
+    with patch.dict(os.environ, self.env, clear=True):
+      self.adapter.create_volume({"name": volume, "labels": LABELS, "private": True})
+      result = self.adapter.bootstrap_admin(data_volume=volume)
+
+    observed = self._state()
+    self.assertEqual(foreign, observed["secrets"][legacy_name])
+    self.assertIn(run_name, observed["secrets"])
+    self.assertEqual(run_name, result["secret_name"])
+    commands = [event[1:] for event in self._events() if event[0] == "podman"]
+    secret_names = [command[2] for command in commands
+                    if command[:2] == ["secret", "exists"]]
+    self.assertEqual([run_name], secret_names)
+
+  def test_bootstrap_command_failure_exposes_only_bounded_exit_diagnostic(self):
+    volume = f"issue74-keycloak-data-{RUN}"
+    with patch.dict(os.environ, {**self.env, "FAKE_BOOTSTRAP_EXIT_CODE": "23"}, clear=True):
+      self.adapter.create_volume({"name": volume, "labels": LABELS, "private": True})
+      with self.assertRaises(remote.RemoteOperationRejected):
+        self.adapter.bootstrap_admin(data_volume=volume)
+
+    self.assertEqual({"stage": "bootstrap-admin", "category": "command-exit",
+                      "exit_code": 23}, self.adapter.last_diagnostic)
+    self.assertNotIn("secret", repr(self.adapter.last_diagnostic).lower())
+    command = next(event for event in self._events()
+                   if event[0] == "podman" and event[1] == "run")
+    self.assertNotIn(self.adapter.last_diagnostic["exit_code"], command)
+    self.assertNotIn("FAKE_BOOTSTRAP_EXIT_CODE", repr(self._events()))
+
+  def test_bootstrap_remote_operation_failure_exposes_fixed_classification(self):
+    volume = f"issue74-keycloak-data-{RUN}"
+    categories = {
+      "RuntimeError": "remote-helper-failed",
+      "TimeoutError": "remote-timeout",
+      "TimeoutExpired": "remote-timeout",
+      "JSONDecodeError": "invalid-response",
+      "UnicodeDecodeError": "invalid-response",
+      "ValueError": "invalid-response",
+      "OSError": "transport-failed",
+      "BrokenPipeError": "transport-failed",
+      "UnclassifiedError": "remote-operation-failed"}
+    for error_type, category in categories.items():
+      with self.subTest(error_type=error_type):
+        def fail_request(*_args, **_kwargs):
+          self.adapter.last_error = error_type
+          raise RuntimeError("secret-bearing remote details")
+        with patch.object(self.adapter, "_request", side_effect=fail_request):
+          with self.assertRaises(remote.RemoteOperationRejected):
+            self.adapter.bootstrap_admin(data_volume=volume)
+
+        self.assertEqual({"stage": "bootstrap-admin", "category": category},
+                         self.adapter.last_diagnostic)
+        self.assertNotIn("secret-bearing", repr(self.adapter.last_diagnostic))
 
   def test_public_cli_rejects_v5_deploy_before_production_adapter_or_remote_tools(self):
     import contextlib
@@ -1334,6 +2130,24 @@ else:
         adapter.image_present(caddy_image)
     after = self._events()[before:]
     self.assertTrue(any(event[:3] == ["podman", "image", "inspect"] for event in after))
+
+  def test_network_create_short_id_is_resolved_to_full_inspected_id(self):
+    with patch.dict(os.environ, {**self.env, "FAKE_SHORT_NETWORK_ID": "1"}, clear=True):
+      network_id = self.adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      self.assertEqual("a" * 64, network_id)
+      self.assertEqual({"id": network_id, "name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True,
+        "subnet_cidr": "10.89.0.0/24"}, self.adapter.read_network(network_id))
+
+  def test_network_create_name_output_is_resolved_by_exact_inspected_readback(self):
+    with patch.dict(os.environ, {**self.env, "FAKE_NETWORK_CREATE_OUTPUT": "name"}, clear=True):
+      network_id = self.adapter.create_network({"name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True})
+      self.assertEqual("a" * 64, network_id)
+      self.assertEqual({"id": network_id, "name": f"issue74-{RUN}",
+        "labels": LABELS, "private": True,
+        "subnet_cidr": "10.89.0.0/24"}, self.adapter.read_network(network_id))
 
   def test_actual_remote_helper_stages_and_reads_private_config_through_stdin(self):
     data = b'{"realm":"issue74-' + RUN.encode("ascii") + b'","enabled":true}'

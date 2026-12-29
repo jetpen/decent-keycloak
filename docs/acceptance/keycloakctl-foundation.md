@@ -1,6 +1,6 @@
 # `keycloakctl` offline foundation
 
-> **Historical foundation reference, not the current Issue #74 CLI contract.** The readiness/qualification examples and phase-sequencing descriptions below document an earlier mixed-scope design. `full` remains a local-only orchestration path: it performs preparation/build/test and seals a local run-intent, but does not invoke live lifecycle or qualification. Separate `deploy`, `configure`, and `teardown` commands are now wired behind per-invocation `--allow-live` and have fake-adapter coverage only; no live operation has been exercised. See [the current offline/local migration map](issue-74-offline-migration-map.md) for this candidate's contract.
+> **Historical foundation reference, not the current Issue #74 CLI contract.** The readiness/qualification examples and phase-sequencing descriptions below document an earlier mixed-scope design. `full` remains a local-only orchestration path: it performs preparation/build/test and seals a local run-intent, but does not invoke live lifecycle or qualification. Separate `deploy`, `configure`, and `teardown` commands are now wired behind per-invocation `--allow-live` and have fake-adapter coverage. A later live run completed preflight, publish, deploy, and configure; readiness failed at RP issuer discovery (HTTP 400, sanitized `issuer-discovery-fetch-failed`), and teardown verified run-owned resource absence. No readiness-pass record was produced, and this run did not exercise the post-readiness Serve readback after a successful RP login. See [the current offline/local migration map](issue-74-offline-migration-map.md) for the run-bound status and remaining gates.
 
 **This candidate is a review checkpoint for Issue #74, not completion of
 that issue.** It adds the local setup/build/test path and production deploy,
@@ -104,11 +104,13 @@ against someone who can rewrite run data. Keep `target/keycloakctl/runs/` and
 
 [The closed schema](../../config/keycloakctl/config.schema.json) and the four
 examples cover `dev`, `ci`, `readiness`, and `qualification`. `dev` and `ci`
-remain version 1 local profiles. The live examples use runtime-config version 3,
+remain version 1 local profiles. The live examples use runtime-config version 4,
 preserve the explicit `same-host` topology with synthetic equal Tailscale IPs,
-and bind separate service (`:8443`) and Asset Links (standard HTTPS 443) origins.
+bind separate service (`:8443`) and Asset Links (standard HTTPS 443) origins,
+and declare the persistent host-owned Tailscale Serve dependency for Asset Links.
 They remain unready: their `.invalid` origins and `route_attested: false` are
-intentional. Without a config,
+intentional. Runtime-config v3 retains its prior split-origin/Caddy contract;
+v4 is bound to environment-baseline v4 and does not reinterpret v3 records. Without a config,
 `setup` defaults to `dev` (Podman); `ci` defaults to Docker. `--profile`, if
 supplied with a config, must match it. The CLI also rejects duplicate JSON keys,
 floating-point spellings, non-finite numbers, non-UTF-8 input and files over 8 KiB.
@@ -404,7 +406,26 @@ preflight/build/test, seals the local intent, and stops; it does not invoke the
 standalone remote read-only preflight probe. The standalone `preflight`
 command for readiness/qualification may perform those probes only with its own
 per-invocation `--allow-live`. `full` has no live phase.
-`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. These checks have synthetic-adapter coverage only; no actual target identity, transfer, readback, or live qualification has been performed. Unresolved attempts block replay. `deploy` now reads its schema-v5 run-intent-bound target/image IDs, writes and reads back the local plan, then invokes the bounded Tailscale SSH/rootless Podman adapter. It verifies the target identity, checks pinned images are already present (never pulls), creates only run-owned resources on the target's sealed IP and fixed ports, reads container/network state back before start, and writes a local compare-and-swap attempt journal. Production CLI/helper tests use fake Tailscale/Podman tools only; no live target identity or deployment has been exercised. Production configure stages bound realm/client artifacts and creates a temporary master-realm verifier service account with only `view-clients`/`view-users`, then reads the exact role mapping back before the realm write. The separate `verify readiness` operation uses that existing bootstrap-admin secret mount for one-shot in-memory synthetic credentials and exercises the RP callback/token/JWKS flow; the fake-backed production dispatch writes readiness-only inconclusive evidence because admin/management denial policy is unspecified. Journal-based teardown is fake-adapter tested for exact ownership/removal readback, but no live configure, readiness, or teardown has been run. Integration testing and qualification verification remain unavailable. No remote operation has been executed outside hermetic tests.
+`publish` remains an offline candidate implementation only: it validates the sealed same-run intent/build/test records, checks the local Tailscale peer inventory for the sealed node ID, DNS name, and IP before starting `podman save`, connects to that bound IP, and records durable per-image attempt state plus exact write-once target-manifest readback. The remote helper independently compares its Tailscale `Self.ID`, DNS name, and Tailscale IP to the sealed target before Podman loads each image; the write-once manifest readback binds those same fields. The current run `c4ac1186914a4307a68a020ee73775ab` additionally exercised this path live: preflight, publish, deploy, and configure completed, but readiness failed and teardown later verified absence. This does not imply qualification. Unresolved attempts block replay. `deploy` now reads its schema-v5 run-intent-bound target/image IDs, writes and reads back the local plan, then invokes the bounded Tailscale SSH/rootless Podman adapter. It verifies the target identity, checks pinned images are already present (never pulls), creates only run-owned resources on the target's sealed IP and fixed ports, reads container/network state back before start, and writes a local compare-and-swap attempt journal. Offline tests cover the production CLI/helper path with fake Tailscale/Podman tools. Current run `c4ac1186914a4307a68a020ee73775ab` also completed live deploy and configure, but readiness failed, and teardown verified absence. This run did not complete integration testing or qualification. Production configure stages bound realm/client artifacts and creates a temporary master-realm verifier service account with only `view-clients`/`view-users`, then reads the exact role mapping back before the realm write. The separate `verify readiness` operation uses that existing bootstrap-admin secret mount for one-shot in-memory synthetic credentials and exercises the RP callback/token/JWKS flow; the fake-backed production dispatch writes readiness-only inconclusive evidence because admin/management denial policy is unspecified. Journal-based teardown is fake-adapter tested for exact ownership/removal readback; that statement describes the earlier snapshot. The current live run reached configure, readiness failed with an allowlisted issuer-discovery-fetch-failed category, and teardown later verified run-owned absence. It produced no readiness pass. The v8 lifecycle now performs post-preflight Tailscale Serve readbacks after configure, after successful readiness login, and after teardown, as required by #123. These checkpoints are covered by offline fake-adapter regressions; they were not all exercised by the prior live run, and the RP-login failure does not establish a Serve-related cause. Integration testing and qualification verification remain unavailable. Remote execution is limited to the run-bound preflight, publish, deploy, configure, failed readiness attempt, and verified teardown for `c4ac1186914a4307a68a020ee73775ab`; no integration-test or qualification operation ran.
+
+For schema-v8 deploys, the RP fixture starts in `--serve` mode with the
+run-specific issuer and client. It binds port 8081 only on its assigned RFC1918
+address on the owned private Podman network, with no host port published. Caddy’s
+existing callback-only route is unchanged.
+
+On a Keycloak, relying-party, or Caddy startup failure, `deploy` attempts to preserve
+`target/keycloakctl/runs/<run-id>/startup-failure.json` before returning the
+failure. The private, write-once receipt binds the failure to the sealed intent,
+deploy plan, and exact journal-owned container ID. It separates the last valid
+synchronized Podman poll and the decision-time inspect (when used) from the
+immediate failure probes: an inspect fallback, PID 1 visibility through
+`podman top`, exact-container events between the start request and failure, and
+fixed startup-log signatures. These probes are not an atomic snapshot. A `null`
+observation means unavailable, including when the SSH request returns no
+snapshot; an empty list means a successful read found no allowlisted matches.
+Raw logs, event attributes, process lists, and credentials are never written.
+Teardown leaves the receipt intact; it is neither a deploy success nor proof of
+the cause of a reported exit.
 
 Exit `0` means the requested local setup, config validation, read-only preflight,
 build, or test phase succeeded. Exit `2` means a refusal, such as bad input,

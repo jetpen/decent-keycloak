@@ -40,6 +40,17 @@ def v5_intent():
 
 
 class RunIntentV6Test(unittest.TestCase):
+  def test_v8_template_has_only_service_listener_and_never_serves_assetlinks(self):
+    from scripts import issue74_caddyfile
+    template = (ROOT / "config/keycloakctl/caddyfile.v8.template").read_bytes()
+    rendered = issue74_caddyfile.render_caddyfile_v8(
+        template, sha256(template).hexdigest(), "login.example.test").decode()
+    self.assertIn("https://login.example.test:8443", rendered)
+    self.assertNotIn(":443", rendered)
+    self.assertNotIn("assetlinks.json", rendered)
+    self.assertIn("reverse_proxy keycloak:8080", rendered)
+    self.assertIn("reverse_proxy rp:8081", rendered)
+
   def test_rendered_caddyfile_strips_untrusted_forwarded_header_on_both_backends(self):
     from scripts import issue74_caddyfile
     template = (ROOT / "config/keycloakctl/caddyfile.template").read_bytes()
@@ -53,6 +64,24 @@ class RunIntentV6Test(unittest.TestCase):
       with self.subTest(upstream=upstream):
         self.assertIn("header_up -Forwarded", block)
     self.assertIn("respond 404", rendered)
+
+  def test_v6_readiness_and_qualification_still_require_helper_jar_digest(self):
+    readiness = v5_intent()
+    readiness.update(schema_version=6, caddy_image_id=IMAGE_ID,
+        caddyfile_sha256="c" * 64, assetlinks_sha256="d" * 64,
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem",
+          "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600",
+          "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+                    "published_ports": [443, 8443]},
+          "backends": {"host_published_ports": []}})
+    keycloakctl_cli.validate_run_intent_document(readiness)
+    readiness.pop("helper_jar_sha256")
+    with self.assertRaises(ValueError):
+      keycloakctl_cli.validate_run_intent_document(readiness)
 
   def test_v6_schema_requires_all_run_scoped_caddy_bindings(self):
     document = v5_intent()
@@ -87,6 +116,55 @@ class RunIntentV6Test(unittest.TestCase):
       with self.subTest(document=candidate), self.assertRaises(ValueError):
         keycloakctl_cli.validate_run_intent_document(candidate)
 
+  def test_v8_readiness_intent_uses_8443_and_host_serve_dependency(self):
+    document = v5_intent()
+    document.update(schema_version=8, caddy_image_id=IMAGE_ID,
+        caddyfile_sha256="c" * 64, assetlinks_sha256="d" * 64,
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem",
+          "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600",
+          "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+                    "published_ports": [8443]},
+          "backends": {"host_published_ports": []}},
+        assetlinks_dependency={"owner": "host-tailscale-serve",
+          "mode": "persistent-read-only", "run_owned_caddy": "forbidden"})
+    document.pop("helper_jar_sha256")
+    keycloakctl_cli.validate_run_intent_document(document)
+
+  def test_v7_readiness_intent_omits_helper_jar_digest_and_rejects_qualification(self):
+    document = v5_intent()
+    document.update(schema_version=7,
+        caddy_image_id=IMAGE_ID,
+        caddyfile_sha256="c" * 64,
+        assetlinks_sha256="d" * 64,
+        caddy_tls={"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem",
+          "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600",
+          "mount_mode": "read-only"},
+        run_topology={"network_scope": "run-scoped-private-podman-network",
+          "caddy": {"host_ip": "100.64.0.2", "host_binding": "target-tailscale-ip",
+                    "published_ports": [443, 8443]},
+          "backends": {"host_published_ports": []}})
+    document.pop("helper_jar_sha256")
+    keycloakctl_cli.validate_run_intent_document(document)
+
+    qualification = copy.deepcopy(document)
+    qualification.update(profile="qualification", case_ids=[
+        "LOGIN-01", "TLS-01", "TLS-02", "NEG-01", "NEG-02", "NEG-03",
+        "NEG-04", "NEG-05", "NEG-06", "NEG-07"], remote_operations=[
+            "preflight", "publish", "deploy", "configure", "integration-test",
+            "verify-qualification"])
+    with self.assertRaises(ValueError):
+      keycloakctl_cli.validate_run_intent_document(qualification)
+    candidate_with_helper = copy.deepcopy(document)
+    candidate_with_helper["helper_jar_sha256"] = DIGEST
+    with self.assertRaises(ValueError):
+      keycloakctl_cli.validate_run_intent_document(candidate_with_helper)
+
   def test_v1_to_v5_wire_formats_remain_accepted(self):
     document = v5_intent()
     keycloakctl_cli.validate_run_intent_document(document)
@@ -110,15 +188,63 @@ class RunIntentV6Test(unittest.TestCase):
         candidate["planned_remote_operations"] = ["publish", "deploy"]
       keycloakctl_cli.validate_run_intent_document(candidate)
 
-  def test_full_intent_input_guard_accepts_runtime_config_v1_v2_v3(self):
-    for version in (1, 2, 3):
+  def test_full_intent_input_guard_accepts_runtime_config_v1_v2_v3_v4(self):
+    for version in (1, 2, 3, 4):
       config = {"version": version, "profile": "readiness", "engine": "podman"}
       keycloakctl_cli.validate_run_intent_inputs(
         config, "readiness", config_raw=keycloakctl_cli.canonical_json(config))
-    unsupported = {"version": 4, "profile": "readiness", "engine": "podman"}
+    unsupported = {"version": 5, "profile": "readiness", "engine": "podman"}
     with self.assertRaisesRegex(ValueError, "version invalid"):
       keycloakctl_cli.validate_run_intent_inputs(
         unsupported, "readiness", config_raw=keycloakctl_cli.canonical_json(unsupported))
+
+  def test_runtime_config_v4_requires_explicit_host_serve_dependency(self):
+    config = json.loads((ROOT / "config/keycloakctl/readiness.json").read_bytes())
+    config["version"] = 4
+    dependency = {"owner": "host-tailscale-serve",
+                  "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}
+    config["remote"]["assetlinks_dependency"] = dependency
+
+    keycloakctl_cli.validate_config(config, "readiness")
+    with self.assertRaises(ValueError):
+      keycloakctl_cli.validate_config(
+          {**config, "remote": {key: value for key, value in config["remote"].items()
+                                if key != "assetlinks_dependency"}}, "readiness")
+
+  def test_v8_producer_binds_only_8443_and_keeps_assetlinks_host_owned(self):
+    from scripts import issue74_caddyfile
+    template = (ROOT / "config/keycloakctl/caddyfile.v8.template").read_bytes()
+    baseline = {"schema_version": 4,
+      "target": {"dns_name": "login.example.test", "ip_address": "100.64.0.2"},
+      "route": {"public_origin": "https://login.example.test:8443",
+        "rp_public_origin": "https://login.example.test:8443",
+        "assetlinks_origin": "https://login.example.test"},
+      "caddy_policy": {"image_reference": "docker.io/library/caddy:2.11.9",
+        "image_digest": "sha256:" + "1" * 64,
+        "template_sha256": sha256(template).hexdigest(),
+        "network_scope": "run-scoped-private-podman-network",
+        "host_binding": "target-tailscale-ip", "published_ports": [8443],
+        "backend_host_ports": False,
+        "tls": {"source": "tailscale-issued-https",
+          "certificate_ref": "tls/certificate.pem",
+          "private_key_ref": "tls/private-key.pem",
+          "directory_mode": "0700", "private_key_mode": "0600",
+          "mount_mode": "read-only"}}}
+    with patch.object(keycloakctl_cli, "local_command", return_value=json.dumps([{
+        "Id": IMAGE_ID, "RepoDigests": ["docker.io/library/caddy@sha256:" + "1" * 64]}])):
+      resolved = keycloakctl_cli.resolve_run_intent_v6_bindings(
+          baseline, {"schema_version": 4, "version": 4,
+            "remote": {"assetlinks_sha256": "f" * 64,
+              "assetlinks_dependency": {"owner": "host-tailscale-serve",
+                "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}}},
+          {"schema_version": 8, "caddy_image_id": IMAGE_ID},
+          template, sha256(template).hexdigest())
+    self.assertEqual([8443], resolved["run_topology"]["caddy"]["published_ports"])
+    self.assertEqual({"owner": "host-tailscale-serve", "mode": "persistent-read-only",
+        "run_owned_caddy": "forbidden"}, resolved["assetlinks_dependency"])
+    rendered = issue74_caddyfile.render_caddyfile_v8(
+        template, sha256(template).hexdigest(), "login.example.test")
+    self.assertEqual(sha256(rendered).hexdigest(), resolved["caddyfile_sha256"])
 
   def test_v6_producer_derives_rendered_caddyfile_and_seals_selected_plan_image(self):
     baseline = {
@@ -143,7 +269,7 @@ class RunIntentV6Test(unittest.TestCase):
     template_sha256 = sha256(template).hexdigest()
     with patch.object(keycloakctl_cli, "local_command", return_value=json.dumps([{
         "Id": IMAGE_ID, "RepoDigests": [
-          "docker.io/library/caddy:2.11.9@sha256:" + "1" * 64]}])) as inspect:
+          "docker.io/library/caddy@sha256:" + "1" * 64]}])) as inspect:
       resolved = keycloakctl_cli.resolve_run_intent_v6_bindings(
         baseline, config, plan, template, template_sha256)
     inspect.assert_called_once_with("podman", ["image", "inspect", IMAGE_ID],
@@ -177,12 +303,12 @@ class RunIntentV6Test(unittest.TestCase):
 
     for inspect_document in (
         [{"Id": "sha256:" + "e" * 64,
-          "RepoDigests": ["docker.io/library/caddy:2.11.9@sha256:" + "1" * 64]}],
+          "RepoDigests": ["docker.io/library/caddy@sha256:" + "1" * 64]}],
         [{"Id": IMAGE_ID,
-          "RepoDigests": ["docker.io/library/caddy:2.11.9@sha256:" + "2" * 64]}],
+          "RepoDigests": ["docker.io/library/caddy@sha256:" + "2" * 64]}],
         [{"Id": IMAGE_ID, "RepoDigests": []}],
         {"Id": IMAGE_ID,
-         "RepoDigests": ["docker.io/library/caddy:2.11.9@sha256:" + "1" * 64]},
+         "RepoDigests": ["docker.io/library/caddy@sha256:" + "1" * 64]},
     ):
       with (self.subTest(inspect_document=inspect_document),
             patch.object(keycloakctl_cli, "local_command",
@@ -281,30 +407,33 @@ class RunIntentV6Test(unittest.TestCase):
       with self.subTest(field=field), self.assertRaises(journal_module.JournalRejected):
         journal_module.validate_journal(candidate, intent["run_id"], intent_raw)
 
-  def test_v6_run_plan_schema_versions_the_caddy_image_binding(self):
+  def test_v7_run_plan_versions_caddy_binding_without_helper_jar(self):
     import jsonschema
     schema = json.loads((ROOT / "config/keycloakctl/issue74-local-run-plan.schema.json").read_bytes())
     validator = jsonschema.Draft202012Validator(schema)
-    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 6,
+    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 7,
       "profile": "readiness", "scope": "local-only",
       "operations": ["local-preflight", "local-build", "local-test"],
       "remote_operations": [], "cleanup_operations": ["teardown"], "case_ids": [],
       "assigned_operators": {"principals": ["operator"], "scope_ref": "scope"},
-      "helper_jar_sha256": DIGEST, "caddy_image_id": IMAGE_ID}
+      "caddy_image_id": IMAGE_ID}
     self.assertFalse(list(validator.iter_errors(plan)))
     for bad in (None, "docker.io/library/caddy:2.11.9", "sha256:abcd"):
       candidate = copy.deepcopy(plan)
       candidate["caddy_image_id"] = bad
       with self.subTest(caddy_image_id=bad):
         self.assertTrue(list(validator.iter_errors(candidate)))
+    candidate = copy.deepcopy(plan)
+    candidate["helper_jar_sha256"] = DIGEST
+    self.assertTrue(list(validator.iter_errors(candidate)))
     legacy = copy.deepcopy(plan)
-    legacy["schema_version"] = 5
-    legacy.pop("caddy_image_id")
+    legacy["schema_version"] = 6
+    legacy["helper_jar_sha256"] = DIGEST
     self.assertFalse(list(validator.iter_errors(legacy)))
-    legacy["caddy_image_id"] = IMAGE_ID
+    legacy.pop("helper_jar_sha256")
     self.assertTrue(list(validator.iter_errors(legacy)))
 
-  def test_public_run_plan_validator_produces_v6_seal_bindings(self):
+  def test_public_run_plan_validator_produces_v7_seal_bindings(self):
     template = (ROOT / "config/keycloakctl/caddyfile.template").read_bytes()
     template_hash = sha256(template).hexdigest()
     baseline = {"baseline_id": "baseline-1", "revision": 1,
@@ -325,18 +454,18 @@ class RunIntentV6Test(unittest.TestCase):
           "mount_mode": "read-only"}}}
     config = {"version": 3, "profile": "readiness",
       "remote": {"assetlinks_sha256": "f" * 64}}
-    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 6,
+    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 7,
       "profile": "readiness", "scope": "local-only",
       "operations": ["local-preflight", "local-build", "local-test"],
       "remote_operations": [], "cleanup_operations": ["teardown"], "case_ids": [],
       "assigned_operators": {"principals": ["operator"], "scope_ref": "scope"},
-      "helper_jar_sha256": DIGEST, "caddy_image_id": IMAGE_ID}
+      "caddy_image_id": IMAGE_ID}
     baseline_raw = json.dumps(baseline).encode()
     projection_raw = b"{}"
     config_raw = json.dumps(config).encode()
     plan_raw = json.dumps(plan).encode()
     caddy_inspect = json.dumps([{"Id": IMAGE_ID, "RepoDigests": [
-      "docker.io/library/caddy:2.11.9@sha256:" + "1" * 64]}])
+      "docker.io/library/caddy@sha256:" + "1" * 64]}])
     with (
         patch.object(keycloakctl_cli, "validate_artifact_bytes", return_value={
             "baseline_sha256": sha256(baseline_raw).hexdigest(),
@@ -353,7 +482,7 @@ class RunIntentV6Test(unittest.TestCase):
     self.assertEqual(sha256((template.replace(b"{{HOSTNAME}}", b"login.example.test"))).hexdigest(),
                      resolved["caddyfile_sha256"])
 
-  def test_run_intent_sealer_writes_canonical_v6_with_all_bindings(self):
+  def test_run_intent_sealer_writes_canonical_v7_without_helper_digest(self):
     temporary = tempfile.TemporaryDirectory(prefix="issue74-v6-seal-")
     self.addCleanup(temporary.cleanup)
     root = Path(temporary.name)
@@ -389,12 +518,12 @@ class RunIntentV6Test(unittest.TestCase):
     projection_raw = b"{}"
     config_raw = json.dumps({"version": 3, "profile": "readiness",
       "remote": {"assetlinks_sha256": "f" * 64}}).encode()
-    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 6,
+    plan = {"document_type": "keycloakctl-local-run-plan", "schema_version": 7,
       "profile": "readiness", "scope": "local-only",
       "operations": ["local-preflight", "local-build", "local-test"],
       "remote_operations": [], "cleanup_operations": ["teardown"], "case_ids": [],
       "assigned_operators": {"principals": ["operator"], "scope_ref": "scope"},
-      "helper_jar_sha256": DIGEST, "caddy_image_id": IMAGE_ID}
+      "caddy_image_id": IMAGE_ID}
     plan_raw = json.dumps(plan).encode()
     artifact_hashes = {"baseline_sha256": sha256(baseline_raw).hexdigest(),
       "projection_sha256": sha256(projection_raw).hexdigest()}
@@ -409,23 +538,26 @@ class RunIntentV6Test(unittest.TestCase):
       "config_sha256": sha256(config_raw).hexdigest(), "baseline_raw": baseline_raw,
       "projection_raw": projection_raw, "config_raw": config_raw, "run_plan_raw": plan_raw}
     caddy_inspect = json.dumps([{"Id": IMAGE_ID, "RepoDigests": [
-      "docker.io/library/caddy:2.11.9@sha256:" + "1" * 64]}])
+      "docker.io/library/caddy@sha256:" + "1" * 64]}])
     with (
         patch.object(keycloakctl_cli, "ROOT", root),
         patch.object(keycloakctl_cli, "validate_artifact_bytes", return_value=artifact_hashes),
         patch.object(keycloakctl_cli, "read_build_bundle", return_value=bundle),
         patch.object(keycloakctl_cli, "read_test_receipt", return_value=test_receipt),
         patch.object(keycloakctl_cli, "local_command", return_value=caddy_inspect),
+        patch.object(keycloakctl_cli, "capture_source_manifest", return_value=source_raw),
     ):
       resolved = keycloakctl_cli.validate_run_plan_bytes(
           plan_raw, "readiness", baseline_raw, projection_raw, config_raw)
       artifact_hashes.update(resolved)
-      artifact_hashes["helper_jar_sha256"] = DIGEST
       keycloakctl_cli.seal_local_run_intent(state, source_raw, artifact_hashes)
+      keycloakctl_cli.validate_persisted_full_intent(
+          state, artifact_hashes, source_includes=source_paths)
       raw = (run_dir / "run-intent.json").read_bytes()
       intent = json.loads(raw)
       keycloakctl_cli.validate_run_intent_document(intent)
-    self.assertEqual(6, intent["schema_version"])
+      self.assertNotIn("helper_jar_sha256", intent)
+    self.assertEqual(7, intent["schema_version"])
     self.assertEqual(IMAGE_ID, intent["caddy_image_id"])
     self.assertEqual("f" * 64, intent["assetlinks_sha256"])
     self.assertEqual("100.64.0.2", intent["run_topology"]["caddy"]["host_ip"])

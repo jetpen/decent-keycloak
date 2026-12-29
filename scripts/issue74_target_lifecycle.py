@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import ipaddress
 import json
 import re
 from pathlib import Path
 
 from scripts import issue74_attempt_journal
 from scripts import issue74_deployment_record
+from scripts import issue74_remote_adapter
+from scripts import keycloakctl_bootstrap_secret
 
 RUN_RE = re.compile(r"[0-9a-f]{32}\Z")
 IMAGE_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
-SECRET_NAME = "issue74-bootstrap-admin"
+def bootstrap_secret_name(run_id: str) -> str:
+  return keycloakctl_bootstrap_secret.secret_name(run_id)
 
 
 class LifecycleRejected(ValueError):
@@ -46,14 +50,23 @@ def _derive_config(source: bytes, run_id: str, kind: str) -> bytes:
   return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
 
 
-def _validate_inputs(intent, plan, run_id, root, adapter, operation):
+def _intent_bytes(intent, intent_raw=None):
+  canonical = _canonical_intent(intent)
+  if intent_raw is None:
+    return canonical
+  if type(intent_raw) is not bytes or intent_raw not in (canonical, canonical + b"\n"):
+    raise ValueError
+  return intent_raw
+
+
+def _validate_inputs(intent, plan, run_id, root, adapter, operation, intent_raw=None):
   if adapter is None:
     raise ValueError
   if type(intent) is not dict or type(plan) is not dict or type(run_id) is not str or RUN_RE.fullmatch(run_id) is None:
     raise ValueError
-  if type(intent.get("schema_version")) is not int or intent.get("schema_version") not in (5, 6):
+  if type(intent.get("schema_version")) is not int or intent.get("schema_version") not in (5, 6, 7, 8):
     raise ValueError
-  if intent.get("schema_version") == 6:
+  if intent.get("schema_version") in (6, 7):
     caddy_resources = [item for item in plan.get("resources", [])
                        if type(item) is dict and item.get("role") == "caddy"]
     if (plan.get("schema_version") != 2 or len(caddy_resources) != 1
@@ -65,6 +78,20 @@ def _validate_inputs(intent, plan, run_id, root, adapter, operation):
         or plan.get("run_topology") != intent.get("run_topology")
         or intent.get("run_topology", {}).get("backends", {}).get("host_published_ports") != []):
       raise LifecycleRejected("v6 plan does not match the sealed Caddy/private-topology intent")
+  elif intent.get("schema_version") == 8:
+    caddy_resources = [item for item in plan.get("resources", [])
+                       if type(item) is dict and item.get("role") == "caddy"]
+    if (plan.get("schema_version") != 3 or len(caddy_resources) != 1
+        or caddy_resources[0].get("owner_run_id") != run_id
+        or caddy_resources[0].get("image_id") != intent.get("caddy_image_id")
+        or plan.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
+        or "assetlinks_sha256" in plan
+        or plan.get("assetlinks_dependency") != intent.get("assetlinks_dependency")
+        or plan.get("caddy_tls") != intent.get("caddy_tls")
+        or plan.get("run_topology") != intent.get("run_topology")
+        or intent.get("run_topology", {}).get("caddy", {}).get("published_ports") != [8443]
+        or intent.get("run_topology", {}).get("backends", {}).get("host_published_ports") != []):
+      raise LifecycleRejected("v8 plan does not match the sealed 8443-only topology")
   elif plan.get("schema_version") != 1:
     raise ValueError
   if intent.get("run_id") != run_id or plan.get("run_id") != run_id:
@@ -78,7 +105,8 @@ def _validate_inputs(intent, plan, run_id, root, adapter, operation):
       raise ValueError
   elif operation not in intent.get("remote_operations", []):
     raise ValueError
-  if plan.get("intent_sha256") != hashlib.sha256(_canonical_intent(intent)).hexdigest():
+  if plan.get("intent_sha256") != hashlib.sha256(
+      _intent_bytes(intent, intent_raw)).hexdigest():
     raise ValueError
   if not isinstance(root, (str, Path)):
     raise ValueError
@@ -99,17 +127,19 @@ def _resource(kind, resource_id, run_id, **observed):
 
 
 def _v2_base(intent, plan, run_id):
-  return {
+  record = {
     "document_type": "keycloakctl-local-deployment-resources",
     "schema_version": 2,
     "run_id": run_id,
     "intent_sha256": plan["intent_sha256"],
-    "helper_jar_sha256": intent["helper_jar_sha256"],
     "config_sources": [],
     "derived_configs": [],
     "pre_create_locators": [],
     "resources": [],
   }
+  if "helper_jar_sha256" in intent:
+    record["helper_jar_sha256"] = intent["helper_jar_sha256"]
+  return record
 
 
 def _persist_record(record, run_id, intent_raw, adapter):
@@ -124,6 +154,24 @@ def _persist_record(record, run_id, intent_raw, adapter):
     raise ValueError
 
 
+def _network_subnet_cidr(network, resource_id, run_id):
+  if (type(network) is not dict or set(network) != {
+      "id", "name", "labels", "private", "subnet_cidr"}
+      or network.get("id") != resource_id
+      or network.get("name") != f"issue74-{run_id}"
+      or network.get("labels") != {"io.decent.lifecycle.run-id": run_id}
+      or network.get("private") is not True
+      or type(network.get("subnet_cidr")) is not str):
+    raise ValueError
+  try:
+    cidr = ipaddress.ip_network(network["subnet_cidr"], strict=True)
+  except ValueError:
+    raise ValueError from None
+  if cidr.version != 4 or not cidr.is_private or cidr.prefixlen > 30:
+    raise ValueError
+  return str(cidr)
+
+
 def _record_valid(record, run_id, intent_raw):
   return issue74_deployment_record.validate_record(record, run_id, intent_raw)
 
@@ -132,39 +180,63 @@ def _reject_unsupported_v6(intent, operation):
   version = intent.get("schema_version") if type(intent) is dict else None
   if version == 5 and operation != "teardown":
     raise LifecycleRejected("schema-v5 lifecycle intents permit teardown only")
-  if version == 6 and operation not in ("deploy", "configure", "teardown"):
-    raise LifecycleRejected("schema-v6 lifecycle operation is not yet fully wired")
+  if version in (6, 7, 8) and operation not in ("deploy", "configure", "teardown"):
+    raise LifecycleRejected("schema-v6/v7 lifecycle operation is not yet fully wired")
 
 
-def deploy(intent, deploy_plan, run_id, root, adapter=None):
+_DEPLOY_DIAGNOSTIC_STAGES = frozenset((
+    "bootstrap-admin", "bootstrap-secret-readback", "keycloak-container-start",
+    "temporary-admin-account-readback", "rp-container-start", "caddy-container-start"))
+
+
+def _deploy_step(adapter, stage, operation):
+  if stage != "bootstrap-admin":
+    adapter.last_diagnostic = None
+  try:
+    return operation()
+  except Exception:
+    diagnostic = getattr(adapter, "last_diagnostic", None)
+    if not (type(diagnostic) is dict and diagnostic.get("stage") == stage):
+      adapter.last_diagnostic = {"stage": stage, "category": "operation-failed"}
+    raise
+
+
+def _deploy_step_invalid(adapter, stage):
+  adapter.last_diagnostic = {"stage": stage, "category": "invalid-response"}
+  raise ValueError
+
+
+def deploy(intent, deploy_plan, run_id, root, adapter=None, intent_raw=None):
   """Create run-owned resources only for a fully supported lifecycle version."""
+  active_start = None
   try:
     _reject_unsupported_v6(intent, "deploy")
-    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "deploy")
+    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "deploy", intent_raw)
     assert adapter is not None
-    raw = _canonical_intent(intent)
-    journal = issue74_attempt_journal.new_journal(intent, deploy_plan, run_id, "deploy")
+    raw = _intent_bytes(intent, intent_raw)
+    journal = issue74_attempt_journal.new_journal(
+        intent, deploy_plan, run_id, "deploy", intent_raw=raw)
     journal = issue74_attempt_journal.persist_journal(journal, run_id, raw, adapter)
     provider = intent["provider_image_id"]
     rp_image = intent["rp_fixture_image_id"]
     if IMAGE_RE.fullmatch(provider) is None or IMAGE_RE.fullmatch(rp_image) is None:
       raise ValueError
     image_ids = [provider, rp_image]
-    if intent.get("schema_version") == 6:
+    if intent.get("schema_version") in (6, 7, 8):
       caddy_image = intent.get("caddy_image_id")
       if type(caddy_image) is not str or IMAGE_RE.fullmatch(caddy_image) is None:
         raise ValueError
       image_ids.append(caddy_image)
-    is_v6 = intent.get("schema_version") == 6
+    is_v6 = intent.get("schema_version") in (6, 7, 8)
+    is_v8 = intent.get("schema_version") == 8
     caddy_config_bytes = {}
     if is_v6:
       caddy_reader = getattr(adapter, "caddy_artifact_bytes", None)
       if not callable(caddy_reader):
         raise ValueError
-      caddy_config_bytes = {
-          "caddyfile": caddy_reader("caddyfile", root, run_id),
-          "assetlinks": caddy_reader("assetlinks", root, run_id),
-      }
+      caddy_config_bytes = {"caddyfile": caddy_reader("caddyfile", root, run_id)}
+      if not is_v8:
+        caddy_config_bytes["assetlinks"] = caddy_reader("assetlinks", root, run_id)
       if any(type(data) is not bytes or len(data) > 16384
              or hashlib.sha256(data).hexdigest() != intent.get(name + "_sha256")
              for name, data in caddy_config_bytes.items()):
@@ -188,7 +260,9 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
         journal, raw, adapter, network_entry, state="creating")
     network_id = adapter.create_network(net_spec)
     network = adapter.read_network(network_id)
-    expected_network = {"id": network_id, **net_spec}
+    network_subnet_cidr = _network_subnet_cidr(network, network_id, run_id)
+    expected_network = {"id": network_id, **net_spec,
+                        "subnet_cidr": network_subnet_cidr}
     if type(network_id) is not str or not network_id or network != expected_network:
       raise ValueError
     network_entry = {**network_entry, "resource_id": network_id}
@@ -220,8 +294,9 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
         journal, raw, adapter, volume_entry, state="verified")
     resources.append(_resource("keycloak-data-volume", volume_id, run_id))
     if is_v6:
-      for name, filename in (("caddyfile", "Caddyfile"),
-                             ("assetlinks", "assetlinks.json")):
+      config_files = (("caddyfile", "Caddyfile"),) if is_v8 else (
+          ("caddyfile", "Caddyfile"), ("assetlinks", "assetlinks.json"))
+      for name, filename in config_files:
         path_name = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{filename}"
         config_spec = {"kind": "caddy-config", "locator": filename,
             "resource_id": name, "path": path_name,
@@ -254,7 +329,8 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
               "container_port": internal_port, "admin_host_port": None,
               "data_volume": volume_id if role == "keycloak" else None}
       if is_v6 and role == "keycloak":
-        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded",
+                            f"--proxy-trusted-addresses={network_subnet_cidr}"]
       kind = "keycloak-container" if role == "keycloak" else "rp-container"
       journal_entry = {"kind": kind, "owner_run_id": run_id,
           "locator": spec["name"], "spec_sha256": hashlib.sha256(
@@ -285,9 +361,16 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
           "labels": labels, "image_id": intent["caddy_image_id"],
           "network_id": network_id, "aliases": ["caddy"], "private_network": True,
           "host_address": intent["target"]["ip_address"],
-          "published_ports": [{"host_port": 443, "container_port": 443},
-                               {"host_port": 8443, "container_port": 8443}],
-          "mounts": [
+          "published_ports": ([{"host_port": 8443, "container_port": 8443}] if is_v8 else
+                              [{"host_port": 443, "container_port": 443},
+                               {"host_port": 8443, "container_port": 8443}]),
+          "mounts": ([
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+               "destination": "/etc/caddy/Caddyfile", "read_only": True},
+              {"source": "$HOME/" + intent["caddy_tls"]["certificate_ref"],
+               "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+              {"source": "$HOME/" + intent["caddy_tls"]["private_key_ref"],
+               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}] if is_v8 else [
               {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
                "destination": "/etc/caddy/Caddyfile", "read_only": True},
               {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
@@ -295,7 +378,7 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
               {"source": "$HOME/" + intent["caddy_tls"]["certificate_ref"],
                "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
               {"source": "$HOME/" + intent["caddy_tls"]["private_key_ref"],
-               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]),
       }
       caddy_entry = {"kind": "caddy-container", "owner_run_id": run_id,
           "locator": caddy_spec["name"], "spec_sha256": hashlib.sha256(json.dumps(
@@ -331,13 +414,14 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
             journal, raw, adapter, mount_entry, state="creating")
         journal = issue74_attempt_journal.record_resource_progress(
             journal, raw, adapter, mount_entry, state="verified")
-    secret_spec = {"name": SECRET_NAME, "owner_run_id": run_id,
+    secret_name = bootstrap_secret_name(run_id)
+    secret_spec = {"name": secret_name, "owner_run_id": run_id,
                    "purpose": "bootstrap-admin"}
     secret_entry = {"kind": "podman-secret", "owner_run_id": run_id,
-        "locator": SECRET_NAME,
+        "locator": secret_name,
         "spec_sha256": hashlib.sha256(json.dumps(
             secret_spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-        "secret_name": SECRET_NAME, "state": "planned"}
+        "secret_name": secret_name, "state": "planned"}
     admin_client_id = "keycloakctl-bootstrap-admin-" + run_id
     admin_spec = {"client_id": admin_client_id, "purpose": "bootstrap-admin"}
     admin_entry = {"kind": "temporary-admin-account", "owner_run_id": run_id,
@@ -353,48 +437,64 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
         journal, raw, adapter, admin_entry)
     journal = issue74_attempt_journal.record_resource_progress(
         journal, raw, adapter, admin_entry, state="creating")
-    admin = adapter.bootstrap_admin(data_volume=volume_id)
+    admin = _deploy_step(adapter, "bootstrap-admin",
+                         lambda: adapter.bootstrap_admin(data_volume=volume_id))
     if (type(admin) is not dict or admin.get("admin_id") != admin_client_id
-        or admin.get("secret_name") != SECRET_NAME):
-      raise ValueError
-    secret_observed = adapter.read_bootstrap_secret(SECRET_NAME)
+        or admin.get("secret_name") != secret_name):
+      _deploy_step_invalid(adapter, "bootstrap-admin")
+    secret_observed = _deploy_step(
+        adapter, "bootstrap-secret-readback",
+        lambda: adapter.read_bootstrap_secret(secret_name))
     if secret_observed != secret_spec:
-      raise ValueError
+      _deploy_step_invalid(adapter, "bootstrap-secret-readback")
     journal = issue74_attempt_journal.record_resource_progress(
-        journal, raw, adapter, {**secret_entry, "resource_id": SECRET_NAME},
+        journal, raw, adapter, {**secret_entry, "resource_id": secret_name},
         state="verified")
     keycloak_id = next(item["resource_id"] for item in resources
                        if item["kind"] == "keycloak-container")
-    running_keycloak = adapter.start_container(keycloak_id)
+    adapter.last_start_evidence = None
+    active_start = ("keycloak-container-start", keycloak_id)
+    running_keycloak = _deploy_step(
+        adapter, "keycloak-container-start",
+        lambda: adapter.start_container(keycloak_id))
     if (type(running_keycloak) is not dict or running_keycloak.get("id") != keycloak_id
         or running_keycloak.get("running") is not True
         or running_keycloak.get("role") != "keycloak"):
-      raise ValueError
-    admin_observed = adapter.read_temporary_admin_account(admin_client_id)
+      _deploy_step_invalid(adapter, "keycloak-container-start")
+    active_start = None
+    admin_observed = _deploy_step(
+        adapter, "temporary-admin-account-readback",
+        lambda: adapter.read_temporary_admin_account(admin_client_id))
     if (type(admin_observed) is not dict
         or admin_observed.get("client_id") != admin_client_id
         or type(admin_observed.get("client_resource_id")) is not str
         or not admin_observed["client_resource_id"]
         or type(admin_observed.get("user_id")) is not str
         or not admin_observed["user_id"]):
-      raise ValueError
+      _deploy_step_invalid(adapter, "temporary-admin-account-readback")
     journal = issue74_attempt_journal.record_resource_progress(
         journal, raw, adapter,
         {**admin_entry, "resource_id": admin_observed["user_id"]},
         state="verified")
     rp_id = next(item["resource_id"] for item in resources
                  if item["kind"] == "rp-container")
-    running_rp = adapter.start_container(rp_id)
+    adapter.last_start_evidence = None
+    active_start = ("rp-container-start", rp_id)
+    running_rp = _deploy_step(adapter, active_start[0], lambda: adapter.start_container(rp_id))
     if (type(running_rp) is not dict or running_rp.get("id") != rp_id
         or running_rp.get("running") is not True or running_rp.get("role") != "rp"):
-      raise ValueError
+      _deploy_step_invalid(adapter, active_start[0])
+    active_start = None
     if is_v6:
-      running_caddy = adapter.start_container(caddy_id)
-      caddy_readback = adapter.read_container(caddy_id)
+      adapter.last_start_evidence = None
+      active_start = ("caddy-container-start", caddy_id)
+      running_caddy = _deploy_step(adapter, active_start[0], lambda: adapter.start_container(caddy_id))
+      caddy_readback = _deploy_step(adapter, active_start[0], lambda: adapter.read_container(caddy_id))
       if (type(running_caddy) is not dict or running_caddy.get("id") != caddy_id
           or running_caddy.get("running") is not True or running_caddy.get("role") != "caddy"
           or caddy_readback != {**caddy_spec, "id": caddy_id, "running": True}):
-        raise ValueError
+        _deploy_step_invalid(adapter, active_start[0])
+      active_start = None
       containers.append(caddy_readback)
     containers = [adapter.read_container(item["id"]) for item in containers]
     if any(item.get("running") is not True for item in containers):
@@ -406,22 +506,30 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
                                   address=ip, port=18081)))
     record = _v2_base(intent, deploy_plan, run_id)
     if is_v6:
-      record.update(schema_version=3, caddyfile_sha256=intent["caddyfile_sha256"],
-          assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+      record.update(schema_version=5 if is_v8 else 4 if intent["schema_version"] == 7 else 3,
+          caddyfile_sha256=intent["caddyfile_sha256"],
+          caddy_tls=intent["caddy_tls"],
           run_topology=intent["run_topology"])
-      record["resources"].extend((
+      if not is_v8:
+        record["assetlinks_sha256"] = intent["assetlinks_sha256"]
+      else:
+        record["assetlinks_dependency"] = intent["assetlinks_dependency"]
+      record["resources"].append(
           {"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": run_id,
               "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
-              "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
+              "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700})
+      if not is_v8:
+        record["resources"].append(
           {"kind": "caddy-config", "resource_id": "assetlinks", "owner_run_id": run_id,
               "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
-              "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
-          _resource("caddy-container", caddy_id, run_id, image_id=intent["caddy_image_id"],
-              network_id=network_id, container_id=caddy_id),
-          _resource("published-endpoint", "assetlinks-endpoint", run_id,
-              address=intent["target"]["ip_address"], port=443, container_id=caddy_id),
-          _resource("published-endpoint", "service-endpoint", run_id,
-              address=intent["target"]["ip_address"], port=8443, container_id=caddy_id)))
+              "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700})
+      record["resources"].append(_resource("caddy-container", caddy_id, run_id,
+              image_id=intent["caddy_image_id"], network_id=network_id, container_id=caddy_id))
+      if not is_v8:
+        record["resources"].append(_resource("published-endpoint", "assetlinks-endpoint", run_id,
+              address=intent["target"]["ip_address"], port=443, container_id=caddy_id))
+      record["resources"].append(_resource("published-endpoint", "service-endpoint", run_id,
+              address=intent["target"]["ip_address"], port=8443, container_id=caddy_id))
       for locator, source_key, path_name in (
           ("caddy-tls-cert", "certificate_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-cert.pem"),
           ("caddy-tls-key", "private_key_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-key.pem")):
@@ -439,18 +547,133 @@ def deploy(intent, deploy_plan, run_id, root, adapter=None):
             "record": record, "journal": journal,
             "intent_sha256": deploy_plan["intent_sha256"]}
   except Exception:
-    raise LifecycleRejected("target deploy unresolved; retain resources for authorized teardown") from None
+    message = "target deploy unresolved; retain resources for authorized teardown"
+    startup_failure = None
+    diagnostic = getattr(adapter, "last_diagnostic", None)
+    if (type(diagnostic) is dict
+        and active_start is not None and diagnostic.get("stage") == active_start[0]
+        and diagnostic.get("step") in {
+            "container-validation", "pre-start-readback", "target-check-before-start",
+            "podman-start", "target-check-after-start", "post-start-readback",
+            "post-start-state", "start-request"}
+        and diagnostic.get("category") in {
+            "remote-helper-failed", "command-exit", "command-timeout",
+            "command-start-failed", "not-running", "transport-failed",
+            "invalid-response", "remote-operation-failed", "remote-timeout",
+            "container-exited", "startup-deadline", "state-unavailable"}
+        and ((diagnostic.get("category") == "command-exit"
+              and type(diagnostic.get("exit_code")) is int
+              and -255 <= diagnostic["exit_code"] <= 255
+              and diagnostic["exit_code"] != 0
+              and set(diagnostic) == {"stage", "step", "category", "exit_code"})
+             or (diagnostic.get("category") == "container-exited"
+                 and diagnostic.get("step") == "post-start-state"
+                 and type(diagnostic.get("exit_code")) is int
+                 and -255 <= diagnostic["exit_code"] <= 255
+                 and type(diagnostic.get("oom_killed")) is bool
+                 and diagnostic.get("state") in ("exited", "dead")
+                 and set(diagnostic) == {"stage", "step", "category", "exit_code",
+                                         "oom_killed", "state"})
+             or (diagnostic.get("category") == "startup-deadline"
+                 and diagnostic.get("step") == "post-start-state"
+                 and diagnostic.get("state") in {
+                     "created", "running", "paused", "restarting", "removing",
+                     "initialized", "stopping", "stopped", "unknown", "exited", "dead"}
+                 and set(diagnostic) == {"stage", "step", "category", "state"})
+             or (diagnostic.get("category") != "command-exit"
+                 and diagnostic.get("category") not in {
+                     "container-exited", "startup-deadline"}
+                 and set(diagnostic) == {"stage", "step", "category"}))):
+      detail = f"{diagnostic['stage']} {diagnostic['step']} {diagnostic['category']}"
+      if diagnostic["category"] == "command-exit":
+        detail += f" exit code {diagnostic['exit_code']}"
+      elif diagnostic["category"] == "container-exited":
+        detail += (f" state {diagnostic['state']} exit code {diagnostic['exit_code']}"
+                   f" oom-killed {str(diagnostic['oom_killed']).lower()}")
+      elif diagnostic["category"] == "startup-deadline":
+        detail += f" state {diagnostic['state']}"
+      message += f"; sanitized deploy step {detail}"
+      container_id = active_start[1]
+      observations = getattr(adapter, "last_start_evidence", None)
+      startup_failure = {"version": 1, "run_id": run_id,
+          "intent_sha256": journal["intent_sha256"], "plan_sha256": journal["plan_sha256"],
+          "container_id": container_id, "failure": dict(diagnostic),
+          "observations": copy.deepcopy(observations) if
+              issue74_remote_adapter.valid_start_evidence(observations, run_id, container_id) else None}
+    elif (type(diagnostic) is dict
+        and diagnostic.get("stage") == "bootstrap-admin"
+        and diagnostic.get("category") == "command-exit"
+        and type(diagnostic.get("exit_code")) is int
+        and -255 <= diagnostic["exit_code"] <= 255
+        and set(diagnostic) == {"stage", "category", "exit_code"}):
+      message += f"; sanitized bootstrap command exit code {diagnostic['exit_code']}"
+    elif (type(diagnostic) is dict
+          and diagnostic.get("stage") == "temporary-admin-account-readback"
+          and diagnostic.get("step") == "token-acquisition"
+          and diagnostic.get("category") == "credential-unavailable"
+          and set(diagnostic) == {"stage", "step", "category",
+                                  "bootstrap_status", "verifier_status"}
+          and type(diagnostic.get("bootstrap_status")) is int
+          and 100 <= diagnostic["bootstrap_status"] <= 599
+          and type(diagnostic.get("verifier_status")) is int
+          and 100 <= diagnostic["verifier_status"] <= 599):
+      message += ("; sanitized deploy step temporary-admin-account-readback "
+                  "token-acquisition credential-unavailable "
+                  f"bootstrap status {diagnostic['bootstrap_status']} "
+                  f"verifier status {diagnostic['verifier_status']}")
+    elif (type(diagnostic) is dict
+          and diagnostic.get("stage") == "temporary-admin-account-readback"
+          and diagnostic.get("step") in {
+              "token-acquisition", "client-query", "service-account-user-query",
+              "helper-execution", "response-validation"}
+          and diagnostic.get("category") in {
+              "credential-unavailable", "request-failed", "http-status",
+              "response-too-large", "invalid-json", "invalid-response",
+              "remote-timeout", "transport-failed", "remote-operation-failed"}
+          and ((diagnostic.get("category") == "http-status"
+                and set(diagnostic) == {"stage", "step", "category", "status"}
+                and type(diagnostic.get("status")) is int
+                and 100 <= diagnostic["status"] <= 599)
+               or (diagnostic.get("category") != "http-status"
+                   and set(diagnostic) == {"stage", "step", "category"}))):
+      message += (f"; sanitized deploy step {diagnostic['stage']} "
+                  f"{diagnostic['step']} {diagnostic['category']}")
+      if diagnostic["category"] == "http-status":
+        message += f" HTTP status {diagnostic['status']}"
+    elif (type(diagnostic) is dict
+          and diagnostic.get("stage") in _DEPLOY_DIAGNOSTIC_STAGES
+          and diagnostic.get("stage") != "bootstrap-admin"
+          and diagnostic.get("category") in ("operation-failed", "invalid-response")
+          and set(diagnostic) == {"stage", "category"}):
+      message += (f"; sanitized deploy step {diagnostic['stage']} "
+                  f"{diagnostic['category']}")
+    elif (type(diagnostic) is dict
+          and diagnostic.get("stage") == "bootstrap-admin"
+          and diagnostic.get("category") in (
+              "command-timeout", "command-start-failed", "remote-operation-failed",
+              "remote-helper-failed", "remote-timeout", "invalid-response",
+              "transport-failed")
+          and set(diagnostic) == {"stage", "category"}):
+      message += f"; sanitized bootstrap category {diagnostic['category']}"
+    error = LifecycleRejected(message)
+    error.startup_failure = startup_failure
+    raise error from None
 
 
-def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
+def _verify_v6_deployed_state(intent, run_id, deployed, adapter, *, intent_raw=None):
   record = deployed["record"]
-  raw = _canonical_intent(intent)
-  if (record.get("schema_version") != 3
+  raw = _intent_bytes(intent, intent_raw)
+  expected_record_version = 5 if intent.get("schema_version") == 8 else 4 if intent.get("schema_version") == 7 else 3
+  if (record.get("schema_version") != expected_record_version
       or record.get("run_id") != run_id
       or record.get("intent_sha256") != hashlib.sha256(raw).hexdigest()
-      or record.get("helper_jar_sha256") != intent.get("helper_jar_sha256")
+      or (intent.get("schema_version") == 6
+          and record.get("helper_jar_sha256") != intent.get("helper_jar_sha256"))
+      or (intent.get("schema_version") == 7 and "helper_jar_sha256" in record)
       or record.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
-      or record.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+      or (intent.get("schema_version") != 8 and record.get("assetlinks_sha256") != intent.get("assetlinks_sha256"))
+      or (intent.get("schema_version") == 8 and
+          record.get("assetlinks_dependency") != intent.get("assetlinks_dependency"))
       or record.get("caddy_tls") != intent.get("caddy_tls")
       or record.get("run_topology") != intent.get("run_topology")):
     raise ValueError
@@ -461,17 +684,21 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
                           "published-endpoint")}
   if any(len(by_kind[kind]) != count for kind, count in {
       "network": 1, "keycloak-data-volume": 1, "keycloak-container": 1,
-      "rp-container": 1, "caddy-container": 1, "caddy-config": 2,
-      "published-endpoint": 2}.items()):
+      "rp-container": 1, "caddy-container": 1,
+      "caddy-config": 1 if intent.get("schema_version") == 8 else 2,
+      "published-endpoint": 1 if intent.get("schema_version") == 8 else 2}.items()):
     raise ValueError
   network_id = by_kind["network"][0]["resource_id"]
   volume_id = by_kind["keycloak-data-volume"][0]["resource_id"]
   caddy_id = by_kind["caddy-container"][0]["resource_id"]
   if deployed.get("network_id") != network_id:
     raise ValueError
-  if adapter.read_network(network_id) != {"id": network_id,
+  network_readback = adapter.read_network(network_id)
+  network_subnet_cidr = _network_subnet_cidr(network_readback, network_id, run_id)
+  if network_readback != {"id": network_id,
       "name": f"issue74-{run_id}",
-      "labels": {"io.decent.lifecycle.run-id": run_id}, "private": True}:
+      "labels": {"io.decent.lifecycle.run-id": run_id}, "private": True,
+      "subnet_cidr": network_subnet_cidr}:
     raise ValueError
   if adapter.read_volume(volume_id) != {"name": volume_id,
       "labels": {"io.decent.lifecycle.run-id": run_id},
@@ -491,7 +718,8 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
         "data_volume": volume_id if role == "keycloak" else None,
         "id": container_id, "running": True}
     if role == "keycloak":
-      expected["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+      expected["command"] = ["start-dev", "--proxy-headers=xforwarded",
+                             f"--proxy-trusted-addresses={network_subnet_cidr}"]
     if (entry.get("container_id") != container_id
         or entry.get("network_id") != network_id or entry.get("image_id") != image_id
         or adapter.read_container(container_id) != expected):
@@ -499,32 +727,20 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
     containers.append(expected)
   caddy_entry = by_kind["caddy-container"][0]
   caddy_id = caddy_entry["resource_id"]
-  caddy_spec = _journal_expected_spec({"kind": "caddy-container",
-      "network_id": network_id, "owner_run_id": run_id,
-      "locator": f"issue74-caddy-{run_id}", "image_id": intent["caddy_image_id"],
-      "spec_sha256": hashlib.sha256(json.dumps({
-          "role": "caddy", "name": f"issue74-caddy-{run_id}",
-          "labels": {"io.decent.lifecycle.run-id": run_id},
-          "image_id": intent["caddy_image_id"], "network_id": network_id,
-          "aliases": ["caddy"], "private_network": True,
-          "host_address": intent["target"]["ip_address"],
-          "published_ports": [{"host_port":443,"container_port":443},
-                               {"host_port":8443,"container_port":8443}],
-          "mounts": [{"source":f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile","destination":"/etc/caddy/Caddyfile","read_only":True},
-                     {"source":f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json","destination":"/run/keycloakctl/assetlinks/assetlinks.json","read_only":True},
-                     {"source":"$HOME/"+intent["caddy_tls"]["certificate_ref"],"destination":"/run/keycloakctl/tls/certificate.pem","read_only":True},
-                     {"source":"$HOME/"+intent["caddy_tls"]["private_key_ref"],"destination":"/run/keycloakctl/tls/private-key.pem","read_only":True}]},
-          sort_keys=True,separators=(",", ":")).encode()).hexdigest()},
-      {"resources": [{"kind": "network", "resource_id": network_id}]}, intent, run_id)
+  caddy_spec = _journal_expected_spec(
+      next(item for item in deployed["journal"]["resources"]
+           if item.get("kind") == "caddy-container"),
+      deployed["journal"], intent, run_id)
   caddy_expected = {**caddy_spec, "id": caddy_id, "running": True}
   if (caddy_entry.get("container_id") != caddy_id
       or caddy_entry.get("network_id") != network_id
       or caddy_entry.get("image_id") != intent["caddy_image_id"]
       or adapter.read_container(caddy_id) != caddy_expected):
     raise ValueError
-  for name, file_name, digest in (
+  config_files = (("caddyfile", "Caddyfile", intent["caddyfile_sha256"]),) if intent.get("schema_version") == 8 else (
       ("caddyfile", "Caddyfile", intent["caddyfile_sha256"]),
-      ("assetlinks", "assetlinks.json", intent["assetlinks_sha256"])):
+      ("assetlinks", "assetlinks.json", intent["assetlinks_sha256"]))
+  for name, file_name, digest in config_files:
     path_name = f"$HOME/.local/state/keycloakctl/runs/{run_id}/{file_name}"
     entry = next(item for item in by_kind["caddy-config"]
                  if item.get("resource_id") == name)
@@ -534,7 +750,8 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
         or hashlib.sha256(observed["bytes"]).hexdigest() != digest
         or observed.get("mode") != 0o600 or observed.get("directory_mode") != 0o700):
       raise ValueError
-  expected_endpoints = {"assetlinks-endpoint": 443, "service-endpoint": 8443}
+  expected_endpoints = {"service-endpoint": 8443} if intent.get("schema_version") == 8 else {
+      "assetlinks-endpoint": 443, "service-endpoint": 8443}
   if ({item["resource_id"]: item["port"] for item in by_kind["published-endpoint"]}
       != expected_endpoints
       or any(item.get("container_id") != caddy_id
@@ -544,9 +761,9 @@ def _verify_v6_deployed_state(intent, run_id, deployed, adapter):
   deployed["containers"] = containers + [caddy_expected]
 
 
-def _verify_deployed_state(intent, run_id, deployed, adapter):
-  if intent.get("schema_version") == 6:
-    return _verify_v6_deployed_state(intent, run_id, deployed, adapter)
+def _verify_deployed_state(intent, run_id, deployed, adapter, *, intent_raw=None):
+  if intent.get("schema_version") in (6, 7, 8):
+    return _verify_v6_deployed_state(intent, run_id, deployed, adapter, intent_raw=intent_raw)
   record = deployed["record"]
   resources = record.get("resources")
   if type(resources) is not list or any(type(item) is not dict for item in resources):
@@ -566,7 +783,10 @@ def _verify_deployed_state(intent, run_id, deployed, adapter):
   ip = intent["target"].get("ip_address")
   labels = {"io.decent.lifecycle.run-id": run_id}
   network_spec = {"name": f"issue74-{run_id}", "labels": labels, "private": True}
-  if adapter.read_network(network_id) != {"id": network_id, **network_spec}:
+  network_readback = adapter.read_network(network_id)
+  network_subnet_cidr = _network_subnet_cidr(network_readback, network_id, run_id)
+  if network_readback != {"id": network_id, **network_spec,
+                          "subnet_cidr": network_subnet_cidr}:
     raise ValueError
   volume_id = by_kind["keycloak-data-volume"][0].get("resource_id")
   expected_volume_name = f"issue74-keycloak-data-{run_id}"
@@ -616,18 +836,27 @@ def _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter):
       raise ValueError
     required_counts = {"network": 1, "keycloak-data-volume": 1,
         "keycloak-container": 1, "rp-container": 1, "caddy-container": 1,
-        "caddy-config": 2, "tls-material-mount": 2,
+        "caddy-config": 1 if intent.get("schema_version") == 8 else 2,
+        "tls-material-mount": 2,
         "podman-secret": 1, "temporary-admin-account": 1}
     by_kind = {kind: [item for item in journal["resources"]
                      if item.get("kind") == kind]
                for kind in required_counts}
     if any(len(by_kind[kind]) != count for kind, count in required_counts.items()):
       raise ValueError
+    network_id = by_kind["network"][0]["resource_id"]
+    network_readback = adapter.read_network(network_id)
+    network_subnet_cidr = _network_subnet_cidr(network_readback, network_id, run_id)
+    if network_readback != {"id": network_id, "name": f"issue74-{run_id}",
+        "labels": {"io.decent.lifecycle.run-id": run_id}, "private": True,
+        "subnet_cidr": network_subnet_cidr}:
+      raise ValueError
     for entries in by_kind.values():
       for entry in entries:
         if entry.get("state") != "verified":
           raise ValueError
-        spec = _journal_expected_spec(entry, journal, intent, run_id)
+        spec = _journal_expected_spec(entry, journal, intent, run_id,
+                                      network_subnet_cidr=network_subnet_cidr)
         observed = _read_journal_resource(adapter, entry, run_id, journal)
         _validate_journal_observation(entry, observed, spec, run_id)
         if observed is None:
@@ -647,20 +876,20 @@ def _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter):
           **({"data_volume": volume_id} if role == "keycloak" else {})))
       containers.append(adapter.read_container(resource_id))
     caddy_id = by_kind["caddy-container"][0]["resource_id"]
-    resources.extend((
-        {"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": run_id,
-         "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
-         "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
-        {"kind": "caddy-config", "resource_id": "assetlinks", "owner_run_id": run_id,
-         "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
-         "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700},
-        _resource("caddy-container", caddy_id, run_id,
-            image_id=intent["caddy_image_id"], network_id=network_id,
-            container_id=caddy_id),
-        _resource("published-endpoint", "assetlinks-endpoint", run_id,
-            address=intent["target"]["ip_address"], port=443, container_id=caddy_id),
-        _resource("published-endpoint", "service-endpoint", run_id,
-            address=intent["target"]["ip_address"], port=8443, container_id=caddy_id)))
+    resources.append({"kind": "caddy-config", "resource_id": "caddyfile", "owner_run_id": run_id,
+        "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
+        "sha256": intent["caddyfile_sha256"], "file_mode": 0o600, "directory_mode": 0o700})
+    if intent.get("schema_version") != 8:
+      resources.append({"kind": "caddy-config", "resource_id": "assetlinks", "owner_run_id": run_id,
+          "path": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
+          "sha256": intent["assetlinks_sha256"], "file_mode": 0o600, "directory_mode": 0o700})
+    resources.append(_resource("caddy-container", caddy_id, run_id,
+        image_id=intent["caddy_image_id"], network_id=network_id, container_id=caddy_id))
+    if intent.get("schema_version") != 8:
+      resources.append(_resource("published-endpoint", "assetlinks-endpoint", run_id,
+          address=intent["target"]["ip_address"], port=443, container_id=caddy_id))
+    resources.append(_resource("published-endpoint", "service-endpoint", run_id,
+        address=intent["target"]["ip_address"], port=8443, container_id=caddy_id))
     for locator, source_key, path_name in (
         ("caddy-tls-cert", "certificate_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-cert.pem"),
         ("caddy-tls-key", "private_key_ref", f"$HOME/.local/state/keycloakctl/runs/{run_id}/tls-key.pem")):
@@ -668,20 +897,27 @@ def _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter):
           source_ref=intent["caddy_tls"][source_key], path=path_name,
           read_only=True, file_mode=0o600, directory_mode=0o700))
     record = _v2_base(intent, deploy_plan, run_id)
-    record.update(schema_version=3, caddyfile_sha256=intent["caddyfile_sha256"],
-        assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
-        run_topology=intent["run_topology"], resources=resources)
+    if intent.get("schema_version") == 8:
+      record.update(schema_version=5, caddyfile_sha256=intent["caddyfile_sha256"],
+          caddy_tls=intent["caddy_tls"], run_topology=intent["run_topology"],
+          assetlinks_dependency=intent["assetlinks_dependency"])
+    else:
+      record.update(schema_version=4 if intent["schema_version"] == 7 else 3,
+          caddyfile_sha256=intent["caddyfile_sha256"],
+          assetlinks_sha256=intent["assetlinks_sha256"], caddy_tls=intent["caddy_tls"],
+          run_topology=intent["run_topology"])
+    record["resources"] = resources
     deployed = {"network_id": network_id, "containers": containers,
         "record": record, "journal": journal,
         "intent_sha256": deploy_plan["intent_sha256"]}
-    _verify_v6_deployed_state(intent, run_id, deployed, adapter)
+    _verify_v6_deployed_state(intent, run_id, deployed, adapter, intent_raw=raw)
     return deployed
   except Exception:
     raise LifecycleRejected("target deployed state unresolved; preserve journal and resources") from None
 
 
 def deployed_from_journal(intent, deploy_plan, run_id, raw, adapter):
-  if intent.get("schema_version") == 6:
+  if intent.get("schema_version") in (6, 7, 8):
     return _deployed_v6_from_journal(intent, deploy_plan, run_id, raw, adapter)
   _reject_unsupported_v6(intent, "configure")
   journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
@@ -742,22 +978,36 @@ def deployed_from_journal(intent, deploy_plan, run_id, raw, adapter):
   return deployed
 
 
-def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
+def _verify_host_serve_dependency(intent, adapter):
+  if type(intent) is not dict or intent.get("schema_version") != 8:
+    return
+  target = intent.get("target")
+  dns_name = target.get("dns_name") if type(target) is dict else None
+  reader = getattr(adapter, "read_tailscale_serve_status", None)
+  if type(dns_name) is not str or not callable(reader):
+    raise ValueError
+  raw = reader()
+  from scripts import keycloakctl_cli
+  keycloakctl_cli.validate_tailscale_serve_status(raw, dns_name)
+
+
+def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None, intent_raw=None):
   """Stage derived configs from exact owner-baseline-bound artifact bytes.
 
   The adapter supplies each expected artifact digest from the verified owner
   baseline; this coordinator compares the returned bytes before staging them.
   """
+  step = "input-validation"
   try:
     _reject_unsupported_v6(intent, "configure")
-    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "configure")
+    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "configure", intent_raw)
     assert adapter is not None
     if type(deployed) is not dict or type(deployed.get("record")) is not dict:
       raise ValueError
-    raw = _canonical_intent(intent)
+    raw = _intent_bytes(intent, intent_raw)
     record = json.loads(json.dumps(deployed["record"]))
-    is_v6 = intent.get("schema_version") == 6
-    expected_record_version = 3 if is_v6 else 2
+    is_v6 = intent.get("schema_version") in (6, 7, 8)
+    expected_record_version = 5 if intent.get("schema_version") == 8 else 4 if intent.get("schema_version") == 7 else 3 if is_v6 else 2
     required_kinds = {"network", "keycloak-container", "rp-container"}
     if is_v6:
       required_kinds |= {"caddy-container", "caddy-config", "tls-material-mount",
@@ -766,18 +1016,24 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
       required_kinds.add("published-endpoint")
     if (record.get("schema_version") != expected_record_version or record.get("run_id") != run_id
         or record.get("intent_sha256") != hashlib.sha256(raw).hexdigest()
-        or record.get("helper_jar_sha256") != intent.get("helper_jar_sha256")
+        or (intent.get("schema_version") in (5, 6)
+            and record.get("helper_jar_sha256") != intent.get("helper_jar_sha256"))
+        or (intent.get("schema_version") == 7 and "helper_jar_sha256" in record)
         or not required_kinds <= {item.get("kind") for item in record.get("resources", [])}):
       raise ValueError
-    _verify_deployed_state(intent, run_id, deployed, adapter)
+    step = "deployed-state-readback"
+    _verify_deployed_state(intent, run_id, deployed, adapter, intent_raw=raw)
+    step = "journal-readback"
     journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
     sources = {}
     derived = {}
     derived_bytes = {}
     for name, kind in (("realm-source", "realm-marker-config"),
                        ("client-source", "client-marker-config")):
+      step = "realm-source-read" if name == "realm-source" else "client-source-read"
       # The digest comes from the owner-baseline binding, not from these bytes.
       source = adapter.owner_artifact_bytes(name, root, run_id)
+      step = "realm-source-digest" if name == "realm-source" else "client-source-digest"
       expected_source_sha256 = adapter.owner_artifact_sha256(name, root, run_id)
       if (type(source) is not bytes or type(expected_source_sha256) is not str
           or re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256) is None
@@ -797,9 +1053,11 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
           journal, raw, adapter, config_entry, journal_state="configuring")
       journal = issue74_attempt_journal.record_resource_progress(
           journal, raw, adapter, config_entry, state="creating")
+      step = "realm-config-stage" if name == "realm-source" else "client-config-stage"
       staged = adapter.stage_config(kind, data, 0o600, 0o700)
       if staged != expected:
         raise ValueError
+      step = "realm-config-readback" if name == "realm-source" else "client-config-readback"
       readback = adapter.read_staged_config(path_name)
       if readback != {"bytes": data, "mode": 0o600, "directory_mode": 0o700}:
         raise ValueError
@@ -809,6 +1067,7 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
       derived[kind] = {"kind": kind, "sha256": expected["sha256"],
                        "path": path_name, "file_mode": 0o600, "directory_mode": 0o700}
       derived_bytes[kind] = data
+    step = "temporary-admin-account-readback"
     admin_id = "keycloakctl-bootstrap-admin-" + run_id
     admin_observed = adapter.read_temporary_admin_account(admin_id)
     if (type(admin_observed) is not dict
@@ -820,6 +1079,7 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
         "realm": json.loads(derived_bytes["realm-marker-config"].decode("utf-8")),
         "client": json.loads(derived_bytes["client-marker-config"].decode("utf-8")),
       }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    step = "admin-helper"
     helper_result = adapter.run_admin_helper(
         network_id=next(item["resource_id"] for item in record["resources"]
                         if item["kind"] == "network"), config_bytes=config_bytes)
@@ -849,15 +1109,23 @@ def configure(intent, deploy_plan, run_id, root, adapter=None, deployed=None):
     record["resources"].append(_resource("verifier-principal",
         helper_result["verifier_client_id"], run_id,
         verifier_user_id=helper_result["verifier_user_id"]))
-    record["resources"].append(_resource("podman-secret", SECRET_NAME, run_id,
-                                         secret_name=SECRET_NAME))
+    secret_name = bootstrap_secret_name(run_id)
+    record["resources"].append(_resource("podman-secret", secret_name, run_id,
+                                         secret_name=secret_name))
+    step = "deployment-record-persist"
     _persist_record(record, run_id, raw, adapter)
+    step = "host-serve-readback"
+    _verify_host_serve_dependency(intent, adapter)
     return {"record": record}
   except Exception:
-    raise LifecycleRejected("target configure unresolved; retain resources for authorized teardown") from None
+    error = LifecycleRejected("target configure unresolved; retain resources for authorized teardown")
+    error.configure_failure = {"version": 1, "run_id": run_id,
+        "intent_sha256": deploy_plan.get("intent_sha256") if type(deploy_plan) is dict else None,
+        "step": step, "category": "operation-failed"}
+    raise error from None
 
 
-def _journal_expected_spec(entry, journal, intent, run_id):
+def _journal_expected_spec(entry, journal, intent, run_id, *, network_subnet_cidr=None):
   kind = entry.get("kind")
   labels = {"io.decent.lifecycle.run-id": run_id}
   if kind == "network":
@@ -881,7 +1149,7 @@ def _journal_expected_spec(entry, journal, intent, run_id):
       if role == "keycloak" and (
           type(data_volume) is not str or volume.get("resource_id") != data_volume):
         raise ValueError
-      private = intent.get("schema_version") == 6
+      private = intent.get("schema_version") in (6, 7, 8)
       spec = {"role": role, "name": f"issue74-{role}-{run_id}",
           "labels": labels, "image_id": image_id, "network_id": network_id,
           "aliases": [role], "private_network": True,
@@ -890,23 +1158,29 @@ def _journal_expected_spec(entry, journal, intent, run_id):
           "container_port": 8080 if role == "keycloak" else 8081,
           "admin_host_port": None, "data_volume": data_volume}
       if private and role == "keycloak":
-        spec["command"] = ["start-dev", "--proxy-headers=xforwarded", "--proxy-trusted-addresses=caddy"]
+        if network_subnet_cidr is None:
+          raise ValueError
+        spec["command"] = ["start-dev", "--proxy-headers=xforwarded",
+                            f"--proxy-trusted-addresses={network_subnet_cidr}"]
     else:
       tls = intent.get("caddy_tls")
       topology = intent.get("run_topology")
       target = intent.get("target")
       target_ip = target.get("ip_address") if type(target) is dict else None
-      if (intent.get("schema_version") != 6 or type(tls) is not dict
+      expected_ports = [8443] if intent.get("schema_version") == 8 else [443, 8443]
+      if (intent.get("schema_version") not in (6, 7, 8) or type(tls) is not dict
           or topology != {"network_scope": "run-scoped-private-podman-network",
               "caddy": {"host_ip": target_ip, "host_binding": "target-tailscale-ip",
-                        "published_ports": [443, 8443]},
+                        "published_ports": expected_ports},
               "backends": {"host_published_ports": []}}
           or type(target_ip) is not str
           or type(intent.get("caddy_image_id")) is not str
           or IMAGE_RE.fullmatch(intent["caddy_image_id"]) is None
-          or any(type(intent.get(field)) is not str
-                 or re.fullmatch(r"[0-9a-f]{64}", intent[field]) is None
-                 for field in ("caddyfile_sha256", "assetlinks_sha256"))
+          or type(intent.get("caddyfile_sha256")) is not str
+          or re.fullmatch(r"[0-9a-f]{64}", intent["caddyfile_sha256"]) is None
+          or (intent.get("schema_version") != 8 and
+              (type(intent.get("assetlinks_sha256")) is not str or
+               re.fullmatch(r"[0-9a-f]{64}", intent["assetlinks_sha256"]) is None))
           or set(tls) != {"source", "certificate_ref", "private_key_ref",
                           "directory_mode", "private_key_mode", "mount_mode"}
           or tls.get("source") != "tailscale-issued-https"
@@ -924,20 +1198,20 @@ def _journal_expected_spec(entry, journal, intent, run_id):
           "labels": labels, "image_id": intent["caddy_image_id"],
           "network_id": network_id, "aliases": ["caddy"], "private_network": True,
           "host_address": target_ip,
-          "published_ports": [{"host_port": 443, "container_port": 443},
-                               {"host_port": 8443, "container_port": 8443}],
-          "mounts": [
-              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile",
-               "destination": "/etc/caddy/Caddyfile", "read_only": True},
-              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json",
-               "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
-              {"source": "$HOME/" + tls["certificate_ref"],
-               "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
-              {"source": "$HOME/" + tls["private_key_ref"],
-               "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}],
+          "published_ports": ([{"host_port": 8443, "container_port": 8443}] if intent.get("schema_version") == 8 else
+                              [{"host_port": 443, "container_port": 443}, {"host_port": 8443, "container_port": 8443}]),
+          "mounts": ([
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile", "destination": "/etc/caddy/Caddyfile", "read_only": True},
+              {"source": "$HOME/" + tls["certificate_ref"], "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+              {"source": "$HOME/" + tls["private_key_ref"], "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}] if intent.get("schema_version") == 8 else [
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/Caddyfile", "destination": "/etc/caddy/Caddyfile", "read_only": True},
+              {"source": f"$HOME/.local/state/keycloakctl/runs/{run_id}/assetlinks.json", "destination": "/run/keycloakctl/assetlinks/assetlinks.json", "read_only": True},
+              {"source": "$HOME/" + tls["certificate_ref"], "destination": "/run/keycloakctl/tls/certificate.pem", "read_only": True},
+              {"source": "$HOME/" + tls["private_key_ref"], "destination": "/run/keycloakctl/tls/private-key.pem", "read_only": True}]),
       }
   elif kind == "podman-secret":
-    spec = {"name": SECRET_NAME, "owner_run_id": run_id,
+    secret_name = bootstrap_secret_name(run_id)
+    spec = {"name": secret_name, "owner_run_id": run_id,
             "purpose": "bootstrap-admin"}
   elif kind == "temporary-admin-account":
     client_id = "keycloakctl-bootstrap-admin-" + run_id
@@ -956,7 +1230,7 @@ def _journal_expected_spec(entry, journal, intent, run_id):
         "resource_id": binding[0], "path": expected_path,
         "config_sha256": intent.get(binding[0] + "_sha256"),
         "file_mode": 0o600, "directory_mode": 0o700}
-    if (intent.get("schema_version") != 6
+    if (intent.get("schema_version") not in (6, 7, 8)
         or any(entry.get(field) != value for field, value in config_spec.items())
         or hashlib.sha256(json.dumps(config_spec, sort_keys=True,
              separators=(",", ":")).encode()).hexdigest() != entry.get("spec_sha256")):
@@ -969,7 +1243,7 @@ def _journal_expected_spec(entry, journal, intent, run_id):
         "/run/keycloakctl/tls/private-key.pem": ("private_key_ref", "caddy-tls-key"),
     }
     binding = expected_mounts.get(entry.get("mount_destination"))
-    if intent.get("schema_version") != 6 or type(tls) is not dict or binding is None:
+    if intent.get("schema_version") not in (6, 7, 8) or type(tls) is not dict or binding is None:
       raise ValueError
     mount_spec = {"kind": "tls-material-mount", "locator": binding[1],
         "resource_id": binding[1], "mount_destination": entry.get("mount_destination"),
@@ -1090,25 +1364,167 @@ def _validate_journal_observation(entry, observed, spec, run_id):
   return observed["id"]
 
 
-def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
+def _teardown_step(adapter, step, resource_kind, operation, category="operation-failed"):
+  try:
+    return operation()
+  except Exception:
+    diagnostic = getattr(adapter, "last_diagnostic", None)
+    failure = {"stage": "teardown", "step": step,
+        "resource_kind": resource_kind, "category": category}
+    if (resource_kind == "temporary-admin-account"
+        and type(diagnostic) is dict
+        and diagnostic.get("stage") == "temporary-admin-account-readback"
+        and diagnostic.get("step") == "token-acquisition"
+        and diagnostic.get("category") == "credential-unavailable"
+        and set(diagnostic) == {"stage", "step", "category",
+                                "bootstrap_status", "verifier_status"}
+        and type(diagnostic.get("bootstrap_status")) is int
+        and 100 <= diagnostic["bootstrap_status"] <= 599
+        and type(diagnostic.get("verifier_status")) is int
+        and 100 <= diagnostic["verifier_status"] <= 599):
+      failure["bootstrap_status"] = diagnostic["bootstrap_status"]
+      failure["verifier_status"] = diagnostic["verifier_status"]
+    elif (resource_kind == "temporary-admin-account"
+          and type(diagnostic) is dict
+          and diagnostic.get("stage") == "temporary-admin-account-readback"
+          and diagnostic.get("category") == "http-status"
+          and set(diagnostic) == {"stage", "step", "category", "status"}
+          and diagnostic.get("step") in {"token-acquisition", "client-query",
+                                          "service-account-user-query"}
+          and type(diagnostic.get("status")) is int
+          and 100 <= diagnostic["status"] <= 599):
+      failure["status"] = diagnostic["status"]
+    adapter.last_diagnostic = failure
+    raise
+
+
+def _teardown_validation(adapter, step, resource_kind, operation):
+  return _teardown_step(adapter, step, resource_kind, operation,
+                        category="invalid-response")
+
+
+def _teardown_reject(adapter, step, resource_kind, category):
+  adapter.last_diagnostic = {"stage": "teardown", "step": step,
+      "resource_kind": resource_kind, "category": category}
+  raise ValueError
+
+
+def _teardown_diagnostic_message(adapter):
+  message = "target teardown unresolved; preserve remaining resources and evidence"
+  diagnostic = getattr(adapter, "last_diagnostic", None)
+  kinds = {"journal", "network", "keycloak-data-volume", "keycloak-container",
+           "rp-container", "caddy-container", "caddy-config", "tls-material-mount",
+           "podman-secret", "temporary-admin-account", "private-directory"}
+  steps = {"journal-readback", "journal-validation", "network-readback",
+           "resource-spec", "resource-readback", "resource-validation",
+           "journal-transition-write", "journal-progress-write", "journal-completion-write",
+           "resource-removal", "resource-absence-readback", "private-directory-remove",
+           "private-directory-absence-readback"}
+  categories = {"operation-failed", "invalid-response", "journal-write-failed",
+                "absence-unverified"}
+  if (type(diagnostic) is dict
+      and set(diagnostic) == {"stage", "step", "resource_kind", "category",
+                              "status"}
+      and diagnostic.get("stage") == "teardown"
+      and diagnostic.get("step") in steps
+      and diagnostic.get("resource_kind") == "temporary-admin-account"
+      and diagnostic.get("category") in categories
+      and type(diagnostic.get("status")) is int
+      and 100 <= diagnostic["status"] <= 599):
+    message += (f"; sanitized teardown step {diagnostic['step']} "
+                f"{diagnostic['resource_kind']} {diagnostic['category']} "
+                f"HTTP status {diagnostic['status']}")
+  elif (type(diagnostic) is dict
+      and set(diagnostic) == {"stage", "step", "resource_kind", "category",
+                              "bootstrap_status", "verifier_status"}
+      and diagnostic.get("stage") == "teardown"
+      and diagnostic.get("step") in steps
+      and diagnostic.get("resource_kind") == "temporary-admin-account"
+      and diagnostic.get("category") in categories
+      and type(diagnostic.get("bootstrap_status")) is int
+      and 100 <= diagnostic["bootstrap_status"] <= 599
+      and type(diagnostic.get("verifier_status")) is int
+      and 100 <= diagnostic["verifier_status"] <= 599):
+    message += (f"; sanitized teardown step {diagnostic['step']} "
+                f"{diagnostic['resource_kind']} {diagnostic['category']} "
+                f"bootstrap status {diagnostic['bootstrap_status']} "
+                f"verifier status {diagnostic['verifier_status']}")
+  elif (type(diagnostic) is dict
+      and set(diagnostic) == {"stage", "step", "resource_kind", "category"}
+      and diagnostic.get("stage") == "teardown"
+      and diagnostic.get("step") in steps
+      and diagnostic.get("resource_kind") in kinds
+      and diagnostic.get("category") in categories):
+    message += (f"; sanitized teardown step {diagnostic['step']} "
+                f"{diagnostic['resource_kind']} {diagnostic['category']}")
+  return message
+
+
+def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None, intent_raw=None):
   """Recover and tear down only exact resources proven by the durable journal."""
   try:
+    if adapter is not None:
+      adapter.last_diagnostic = None
     _reject_unsupported_v6(intent, "teardown")
-    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown")
-    raw = _canonical_intent(intent)
-    journal = issue74_attempt_journal.load_journal(run_id, raw, adapter)
-    plan_digest = hashlib.sha256(json.dumps(
-        deploy_plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if (journal.get("plan_sha256") != plan_digest
-        or journal.get("operation") not in ("deploy", "configure")
-        or journal.get("state") not in ("deploying", "configuring", "teardown-required",
-                                         "tearing-down", "complete")):
+    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown", intent_raw)
+    assert adapter is not None
+    raw = _intent_bytes(intent, intent_raw)
+    journal_reader = getattr(adapter, "read_attempt_journal", None)
+    if not callable(journal_reader):
       raise ValueError
-    entries = list(journal["resources"])
-    if journal["state"] == "complete":
-      if any(entry.get("state") != "absent" for entry in entries):
+    available_journal = _teardown_step(adapter, "journal-readback", "journal",
+                                       lambda: journal_reader(run_id))
+    if available_journal is None:
+      inventory_reader = getattr(adapter, "read_teardown_absence_inventory", None)
+      if not callable(inventory_reader):
         raise ValueError
+      inventory = _teardown_step(adapter, "resource-readback", "journal",
+          lambda: inventory_reader(run_id))
+      def validate_absence_inventory():
+        expected_resources = {"keycloak-container", "rp-container", "caddy-container",
+                              "network", "keycloak-data-volume", "podman-secret"}
+        if (type(inventory) is not dict
+            or set(inventory) != {"run_private_directory_absent", "resources"}
+            or inventory.get("run_private_directory_absent") is not True
+            or type(inventory.get("resources")) is not dict
+            or set(inventory["resources"]) != expected_resources
+            or any(status != "absent" for status in inventory["resources"].values())):
+          raise ValueError
+        return {"status": "verified-absent",
+                "method": "read-only-inventory",
+                "resources": dict(inventory["resources"])}
+      receipt = _teardown_validation(adapter, "resource-validation", "journal",
+                                      validate_absence_inventory)
+      _verify_host_serve_dependency(intent, adapter)
+      return receipt
+    journal = _teardown_step(adapter, "journal-readback", "journal",
+        lambda: issue74_attempt_journal.load_journal(run_id, raw, adapter))
+    def validate_journal_header():
+      plan_digest = hashlib.sha256(json.dumps(
+          deploy_plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+      if (journal.get("plan_sha256") != plan_digest
+          or journal.get("operation") not in ("deploy", "configure")
+          or journal.get("state") not in ("deploying", "configuring", "teardown-required",
+                                           "tearing-down", "complete")):
+        raise ValueError
+      return list(journal["resources"])
+    entries = _teardown_validation(adapter, "journal-validation", "journal",
+                                   validate_journal_header)
+    if journal["state"] == "complete":
+      _teardown_validation(adapter, "journal-validation", "journal",
+          lambda: None if all(entry.get("state") == "absent" for entry in entries)
+          else (_ for _ in ()).throw(ValueError()))
+      _verify_host_serve_dependency(intent, adapter)
       return True
+    network_subnet_cidr = None
+    network_entries = [item for item in entries if item.get("kind") == "network"]
+    if len(network_entries) == 1 and network_entries[0].get("state") != "absent":
+      network_id = network_entries[0].get("resource_id")
+      if type(network_id) is str and network_id:
+        network_readback = _teardown_step(adapter, "network-readback", "network",
+            lambda: adapter.read_network(network_id))
+        network_subnet_cidr = _teardown_validation(adapter, "resource-validation", "network",
+            lambda: _network_subnet_cidr(network_readback, network_id, run_id))
     preflight = []
     for entry in entries:
       if entry.get("owner_run_id") != run_id:
@@ -1117,83 +1533,157 @@ def teardown_from_journal(intent, deploy_plan, run_id, root, adapter=None):
       if state not in ("planned", "creating", "uncertain", "created", "verified",
                        "removing", "absent"):
         raise ValueError
-      spec = _journal_expected_spec(entry, journal, intent, run_id)
-      if journal["state"] == "complete" and state != "absent":
-        raise ValueError
-      if state == "absent" and entry["kind"] == "temporary-admin-account":
+      if state == "absent":
+        spec = {}
         observed = None
       else:
-        observed = _read_journal_resource(adapter, entry, run_id, journal)
+        kind = entry.get("kind")
+        spec = _teardown_validation(adapter, "resource-spec", kind,
+            lambda: _journal_expected_spec(entry, journal, intent, run_id,
+                                           network_subnet_cidr=network_subnet_cidr))
+        if kind == "temporary-admin-account":
+          observed = {"deferred_read": True}
+        else:
+          observed = _teardown_step(adapter, "resource-readback", kind,
+              lambda: _read_journal_resource(adapter, entry, run_id, journal))
       if state == "absent" and observed is not None:
-        raise ValueError
-      resource_id = _validate_journal_observation(entry, observed, spec, run_id)
+        _teardown_reject(adapter, "resource-validation", entry["kind"], "invalid-response")
+      resource_id = (None if observed == {"deferred_read": True} else
+                     _teardown_validation(adapter, "resource-validation", entry["kind"],
+                         lambda: _validate_journal_observation(entry, observed, spec, run_id)))
       preflight.append((entry, spec, resource_id, observed))
+
+    admin_records = [item for item in preflight
+                     if item[0]["kind"] == "temporary-admin-account"]
+    if admin_records:
+      if len(admin_records) != 1:
+        raise ValueError
+      admin_item = admin_records[0]
+      if admin_item[3] == {"deferred_read": True}:
+        keycloak_records = [item for item in preflight
+                            if item[0]["kind"] == "keycloak-container"]
+        volume_records = [item for item in preflight
+                          if item[0]["kind"] == "keycloak-data-volume"]
+        if len(keycloak_records) != 1 or len(volume_records) != 1:
+          raise ValueError
+        # Both service-account credentials are stored in the same owned Keycloak
+        # data volume. Removing one account invalidates its token, so an Admin REST
+        # readback cannot safely prove cleanup of both accounts. Defer the logical
+        # account's absent state until the exact backing volume is removed/read back.
+        admin_item = (admin_item[0], admin_item[1], None,
+                      {"deferred_to_data_volume": True})
+        preflight[preflight.index(admin_records[0])] = admin_item
 
     transitioning = copy.deepcopy(journal)
     transitioning["state"] = "tearing-down"
-    journal = issue74_attempt_journal.persist_journal(
-        transitioning, run_id, raw, adapter)
+    journal = _teardown_step(adapter, "journal-transition-write", "journal",
+        lambda: issue74_attempt_journal.persist_journal(
+            transitioning, run_id, raw, adapter), category="journal-write-failed")
     order = {"temporary-admin-account": 0, "podman-secret": 1,
              "caddy-container": 2, "caddy-config": 3, "tls-material-mount": 4,
              "rp-container": 5, "keycloak-container": 6,
              "keycloak-data-volume": 7, "network": 8, "derived-config": 9}
     for entry, spec, resource_id, observed in sorted(
-        preflight, key=lambda item: order[item[0]["kind"]]):
+        preflight, key=lambda item: (
+            8 if (item[0]["kind"] == "temporary-admin-account"
+                  and item[3] == {"deferred_to_data_volume": True})
+            else order[item[0]["kind"]])):
       current = next(item for item in journal["resources"]
                      if (item["kind"], item.get("locator") or item.get("resource_id"))
                      == (entry["kind"], entry.get("locator") or entry.get("resource_id")))
       if observed is None:
         if current["state"] != "absent":
-          journal = issue74_attempt_journal.record_resource_progress(
-              journal, raw, adapter, current, state="absent")
+          journal = _teardown_step(adapter, "journal-progress-write", current["kind"],
+              lambda: issue74_attempt_journal.record_resource_progress(
+                  journal, raw, adapter, current, state="absent"),
+              category="journal-write-failed")
+        continue
+      if observed == {"deferred_to_data_volume": True}:
+        volume_entries = [item for item in journal["resources"]
+                          if item["kind"] == "keycloak-data-volume"]
+        if len(volume_entries) != 1:
+          _teardown_reject(adapter, "resource-validation", "temporary-admin-account",
+                           "invalid-response")
+        volume_id = volume_entries[0].get("resource_id") or volume_entries[0].get("locator")
+        volume_observed = _teardown_step(adapter, "resource-readback", "keycloak-data-volume",
+            lambda: adapter.read_exact_resource("keycloak-data-volume", volume_id))
+        if volume_observed is not None:
+          _teardown_reject(adapter, "resource-validation", "temporary-admin-account",
+                           "invalid-response")
+        journal = _teardown_step(adapter, "journal-progress-write", "temporary-admin-account",
+            lambda: issue74_attempt_journal.record_resource_progress(
+                journal, raw, adapter, current, state="absent"),
+            category="journal-write-failed")
         continue
       if resource_id is None:
-        raise ValueError
-      removing = {**current, "resource_id": resource_id}
-      journal = issue74_attempt_journal.record_resource_progress(
-          journal, raw, adapter, removing, state="removing")
+        _teardown_reject(adapter, "resource-validation", current["kind"], "invalid-response")
       kind = current["kind"]
+      removing = {**current, "resource_id": resource_id}
+      journal = _teardown_step(adapter, "journal-progress-write", kind,
+          lambda: issue74_attempt_journal.record_resource_progress(
+              journal, raw, adapter, removing, state="removing"),
+          category="journal-write-failed")
       if kind in ("derived-config", "caddy-config"):
-        adapter.remove_derived_config(current["path"], current["config_sha256"])
-        absent = adapter.derived_config_absent(current["path"])
+        _teardown_step(adapter, "resource-removal", kind,
+            lambda: adapter.remove_derived_config(current["path"], current["config_sha256"]))
+        absent = _teardown_step(adapter, "resource-absence-readback", kind,
+            lambda: adapter.derived_config_absent(current["path"]))
       elif kind == "tls-material-mount":
-        absent = _read_journal_resource(adapter, current, run_id, journal) is None
+        absent = _teardown_step(adapter, "resource-absence-readback", kind,
+            lambda: _read_journal_resource(adapter, current, run_id, journal) is None)
       elif kind == "podman-secret":
-        adapter.remove_bootstrap_secret()
-        absent = adapter.read_bootstrap_secret(current["locator"]) is None
+        _teardown_step(adapter, "resource-removal", kind, adapter.remove_bootstrap_secret)
+        absent = _teardown_step(adapter, "resource-absence-readback", kind,
+            lambda: adapter.read_bootstrap_secret(current["locator"]) is None)
       elif kind == "temporary-admin-account":
-        absence = adapter.remove_temporary_admin_account(current["locator"], resource_id)
+        absence = _teardown_step(adapter, "resource-removal", kind,
+            lambda: adapter.remove_temporary_admin_account(current["locator"], resource_id))
         absent = absence == {"admin_absent": True, "realm_absent": True,
                              "verifier_absent": True}
       else:
-        adapter.remove_exact_resource(kind, resource_id)
-        absent = adapter.read_exact_resource(kind, resource_id) is None
+        _teardown_step(adapter, "resource-removal", kind,
+            lambda: adapter.remove_exact_resource(kind, resource_id))
+        absent = _teardown_step(adapter, "resource-absence-readback", kind,
+            lambda: adapter.read_exact_resource(kind, resource_id) is None)
       if absent is not True:
-        raise ValueError
-      journal = issue74_attempt_journal.record_resource_progress(
-          journal, raw, adapter, removing, state="absent")
+        _teardown_reject(adapter, "resource-absence-readback", kind, "absence-unverified")
+      journal = _teardown_step(adapter, "journal-progress-write", kind,
+          lambda: issue74_attempt_journal.record_resource_progress(
+              journal, raw, adapter, removing, state="absent"),
+          category="journal-write-failed")
 
-    if adapter.private_directory_absent(run_id, root) is not True:
-      adapter.remove_private_directory(run_id, root)
-    if adapter.private_directory_absent(run_id, root) is not True:
-      raise ValueError
     completed = copy.deepcopy(journal)
     completed["state"] = "complete"
-    journal = issue74_attempt_journal.persist_journal(completed, run_id, raw, adapter)
-    if any(item["state"] != "absent" for item in journal["resources"]):
-      raise ValueError
+    journal = _teardown_step(adapter, "journal-completion-write", "journal",
+        lambda: issue74_attempt_journal.persist_journal(completed, run_id, raw, adapter),
+        category="journal-write-failed")
+    def validate_completed_journal():
+      if any(item["state"] != "absent" for item in journal["resources"]):
+        raise ValueError
+    _teardown_validation(adapter, "journal-validation", "journal",
+                         validate_completed_journal)
+    directory_absent = _teardown_step(adapter, "private-directory-absence-readback",
+        "private-directory", lambda: adapter.private_directory_absent(run_id, root))
+    if directory_absent is not True:
+      _teardown_step(adapter, "private-directory-remove", "private-directory",
+          lambda: adapter.remove_private_directory(run_id, root))
+    if _teardown_step(adapter, "private-directory-absence-readback", "private-directory",
+        lambda: adapter.private_directory_absent(run_id, root)) is not True:
+      _teardown_reject(adapter, "private-directory-absence-readback", "private-directory",
+                       "absence-unverified")
+    _verify_host_serve_dependency(intent, adapter)
     return True
   except Exception:
-    raise LifecycleRejected("target teardown unresolved; preserve remaining resources and evidence") from None
+    raise LifecycleRejected(_teardown_diagnostic_message(adapter)) from None
 
 
-def teardown(intent, deploy_plan, run_id, root, adapter=None, record=None):
+def teardown(intent, deploy_plan, run_id, root, adapter=None, record=None, intent_raw=None):
   """Preflight every recorded exact resource before any ordered deletion."""
   try:
     _reject_unsupported_v6(intent, "teardown")
-    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown")
+    _validate_inputs(intent, deploy_plan, run_id, root, adapter, "teardown", intent_raw)
     assert adapter is not None
-    raw = _canonical_intent(intent)
+    raw = _intent_bytes(intent, intent_raw)
     if type(record) is not dict or not _record_valid(record, run_id, raw) or record["schema_version"] != 2:
       raise ValueError
     reader = getattr(adapter, "read_ownership_record", None)
@@ -1270,8 +1760,9 @@ def teardown(intent, deploy_plan, run_id, root, adapter=None, record=None):
              or admin_observed.get("user_id") != admin_item["resource_id"])):
       raise ValueError
     secret_item = next(item for item in resources if item["kind"] == "podman-secret")
-    secret_observed = adapter.read_bootstrap_secret(SECRET_NAME)
-    if secret_observed not in (None, {"name": SECRET_NAME, "owner_run_id": run_id,
+    secret_name = bootstrap_secret_name(run_id)
+    secret_observed = adapter.read_bootstrap_secret(secret_name)
+    if secret_observed not in (None, {"name": secret_name, "owner_run_id": run_id,
                                       "purpose": "bootstrap-admin"}):
       raise ValueError
     directory_absent = adapter.private_directory_absent(run_id, root)
@@ -1288,7 +1779,7 @@ def teardown(intent, deploy_plan, run_id, root, adapter=None, record=None):
         raise ValueError
     if secret_observed is not None:
       adapter.remove_bootstrap_secret()
-      if adapter.read_bootstrap_secret(SECRET_NAME) is not None:
+      if adapter.read_bootstrap_secret(secret_name) is not None:
         raise ValueError
     order = {"rp-container": 0, "keycloak-container": 1,
              "keycloak-data-volume": 2, "network": 3}

@@ -7,17 +7,210 @@ stdin; credentials are read from a Podman secret mount and never emitted.
 
 import re
 
+READINESS_LOGIN_STEPS = frozenset({
+    "helper-execution", "input-validation", "bootstrap-token",
+    "realm-readback", "user-create", "user-create-response",
+    "password-reset", "user-readback", "required-actions-readback",
+    "required-actions-clear", "issuer-validation", "rp-login-request",
+    "rp-login-status-check", "rp-login-body-check", "rp-login-location-count",
+    "rp-login-cookie-parse", "rp-login-cookie-policy",
+    "authorization-request-validation", "issuer-auth-request",
+    "login-form-validation", "credential-submit", "callback-validation",
+    "callback-consume", "rp-outcome-validation", "result-validation",
+})
+READINESS_LOGIN_CATEGORIES = frozenset({
+    "credential-unavailable", "http-status", "remote-timeout",
+    "transport-failed", "connection-refused", "connection-reset", "tls-failed",
+    "request-failed", "response-too-large", "invalid-json", "invalid-response",
+    "invalid-input", "unexpected-response", "cookie-policy-mismatch",
+    "rp-route-not-found", "issuer-metadata-rejected",
+    "rp-flow-failed", "helper-execution-failed",
+    "issuer-discovery-fetch-failed", "issuer-discovery-http-status",
+    "issuer-discovery-invalid-json", "issuer-metadata-not-object",
+    "issuer-identity-mismatch", "issuer-required-field-invalid",
+    "issuer-configured-url-invalid", "issuer-endpoint-url-invalid",
+    "issuer-endpoint-scheme-rejected", "issuer-endpoint-origin-mismatch",
+    "issuer-endpoint-userinfo-rejected", "issuer-endpoint-query-fragment-rejected",
+})
+READINESS_LOGIN_FACTS = {
+    "rp-login-status-check": frozenset({"body_bytes", "set_cookie_count", "location_count"}),
+    "rp-login-body-check": frozenset({"body_bytes", "set_cookie_count", "location_count"}),
+    "rp-login-location-count": frozenset({"body_bytes", "set_cookie_count", "location_count"}),
+    "rp-login-cookie-parse": frozenset({"set_cookie_count"}),
+    "rp-login-cookie-policy": frozenset({"rp_cookie_present", "rp_cookie_path_match"}),
+    "authorization-request-validation": frozenset({"redirect_origin_match", "redirect_path_match"}),
+    "credential-submit": frozenset({"body_bytes", "location_count"}),
+    "callback-validation": frozenset({"callback_state_match", "callback_issuer_match"}),
+    "rp-outcome-validation": frozenset({"body_bytes", "authenticated_marker_match"}),
+}
+READINESS_LOGIN_COUNT_FACTS = frozenset({"body_bytes", "set_cookie_count", "location_count"})
+READINESS_LOGIN_BOOLEAN_FACTS = frozenset({
+    "rp_cookie_present", "rp_cookie_path_match", "redirect_origin_match",
+    "redirect_path_match", "callback_state_match", "callback_issuer_match",
+    "authenticated_marker_match",
+})
+
+
+def validate_readiness_login_failure(value):
+  """Return the exact allowlisted helper failure, or None if malformed."""
+  if (type(value) is not dict or value.get("stage") != "readiness-login"
+      or value.get("step") not in READINESS_LOGIN_STEPS
+      or value.get("category") not in READINESS_LOGIN_CATEGORIES):
+    return None
+  result = {"stage": "readiness-login", "step": value["step"],
+            "category": value["category"]}
+  allowed = {"stage", "step", "category"}
+  if "status" in value:
+    status = value["status"]
+    if (value["category"] not in ("http-status", "unexpected-response",
+                                   "cookie-policy-mismatch", "credential-unavailable",
+                                   "rp-route-not-found", "issuer-metadata-rejected",
+                                   "issuer-discovery-fetch-failed", "issuer-discovery-http-status",
+                                   "issuer-discovery-invalid-json", "issuer-metadata-not-object",
+                                   "issuer-identity-mismatch", "issuer-required-field-invalid",
+                                   "issuer-configured-url-invalid", "issuer-endpoint-url-invalid",
+                                   "issuer-endpoint-scheme-rejected", "issuer-endpoint-origin-mismatch",
+                                   "issuer-endpoint-userinfo-rejected",
+                                   "issuer-endpoint-query-fragment-rejected")
+        or type(status) is not int or not 100 <= status <= 599):
+      return None
+    result["status"] = status
+    allowed.add("status")
+  if value["category"] == "http-status" and "status" not in value:
+    return None
+  if "facts" in value:
+    facts = value["facts"]
+    permitted = READINESS_LOGIN_FACTS.get(value["step"])
+    if (type(facts) is not dict or not facts or permitted is None
+        or not set(facts).issubset(permitted)):
+      return None
+    for key, fact in facts.items():
+      if key in READINESS_LOGIN_COUNT_FACTS:
+        if type(fact) is not int or not 0 <= fact <= 1_048_577:
+          return None
+        if key != "body_bytes" and fact > 64:
+          return None
+      elif key in READINESS_LOGIN_BOOLEAN_FACTS:
+        if type(fact) is not bool:
+          return None
+      else:
+        return None
+    result["facts"] = dict(facts)
+    allowed.add("facts")
+  if set(value) != allowed:
+    return None
+  return result
+
 ADMIN_REST_HELPER = r'''import hashlib, hmac, json, os, sys, time
 import urllib.error, urllib.parse, urllib.request
 
-SECRET_PATH = "/run/secrets/issue74-bootstrap-admin"
 BASE = "http://keycloak:8080"
 RUN = sys.argv[1]
+SECRET_PATH = "/run/secrets/decent-keycloak-bootstrap-" + RUN
 
 def fail():
   raise SystemExit("admin helper failed")
 
-def req(path, *, method="GET", token=None, body=None, form=None, expected=None):
+def admin_readback_failure(step, category, status=None, statuses=None):
+  failure = {"stage":"temporary-admin-account-readback",
+             "step":step,"category":category}
+  if status is not None:
+    failure["status"] = status
+  if statuses is not None:
+    failure.update(statuses)
+  print(json.dumps({"admin_failure":failure},
+      sort_keys=True,separators=(",",":")))
+  raise SystemExit(0)
+
+def readiness_failure(step, category, status=None, facts=None):
+  steps = {"helper-execution", "input-validation", "bootstrap-token",
+      "realm-readback", "user-create", "user-create-response", "password-reset",
+      "user-readback", "required-actions-readback", "required-actions-clear",
+      "issuer-validation", "rp-login-request", "rp-login-status-check",
+      "rp-login-body-check", "rp-login-location-count", "rp-login-cookie-parse",
+      "rp-login-cookie-policy", "authorization-request-validation",
+      "issuer-auth-request", "login-form-validation", "credential-submit",
+      "callback-validation", "callback-consume", "rp-outcome-validation",
+      "result-validation"}
+  categories = {"credential-unavailable", "http-status", "remote-timeout",
+      "transport-failed", "connection-refused", "connection-reset", "tls-failed",
+      "request-failed", "response-too-large", "invalid-json", "invalid-response",
+      "invalid-input", "unexpected-response", "cookie-policy-mismatch",
+      "rp-route-not-found", "issuer-metadata-rejected",
+      "rp-flow-failed", "helper-execution-failed",
+      "issuer-discovery-fetch-failed", "issuer-discovery-http-status",
+      "issuer-discovery-invalid-json", "issuer-metadata-not-object",
+      "issuer-identity-mismatch", "issuer-required-field-invalid",
+      "issuer-configured-url-invalid", "issuer-endpoint-url-invalid",
+      "issuer-endpoint-scheme-rejected", "issuer-endpoint-origin-mismatch",
+      "issuer-endpoint-userinfo-rejected", "issuer-endpoint-query-fragment-rejected"}
+  failure = {"stage":"readiness-login",
+      "step":step if step in steps else "helper-execution",
+      "category":category if category in categories else "helper-execution-failed"}
+  status_categories = {"http-status", "unexpected-response", "cookie-policy-mismatch",
+                       "credential-unavailable", "rp-route-not-found",
+                       "issuer-metadata-rejected", "issuer-discovery-fetch-failed",
+                       "issuer-discovery-http-status", "issuer-discovery-invalid-json",
+                       "issuer-metadata-not-object", "issuer-identity-mismatch",
+                       "issuer-required-field-invalid", "issuer-configured-url-invalid",
+                       "issuer-endpoint-url-invalid", "issuer-endpoint-scheme-rejected",
+                       "issuer-endpoint-origin-mismatch", "issuer-endpoint-userinfo-rejected",
+                       "issuer-endpoint-query-fragment-rejected"}
+  if status is not None:
+    if type(status) is int and 100 <= status <= 599 and failure["category"] in status_categories:
+      failure["status"] = status
+    else:
+      failure["step"] = "helper-execution"
+      failure["category"] = "invalid-response"
+  if failure["category"] == "http-status" and "status" not in failure:
+    failure["step"] = "helper-execution"
+    failure["category"] = "invalid-response"
+  if facts is not None:
+    facts_by_step = {
+        "rp-login-status-check": {"body_bytes", "set_cookie_count", "location_count"},
+        "rp-login-body-check": {"body_bytes", "set_cookie_count", "location_count"},
+        "rp-login-location-count": {"body_bytes", "set_cookie_count", "location_count"},
+        "rp-login-cookie-parse": {"set_cookie_count"},
+        "rp-login-cookie-policy": {"rp_cookie_present", "rp_cookie_path_match"},
+        "authorization-request-validation": {"redirect_origin_match", "redirect_path_match"},
+        "credential-submit": {"body_bytes", "location_count"},
+        "callback-validation": {"callback_state_match", "callback_issuer_match"},
+        "rp-outcome-validation": {"body_bytes", "authenticated_marker_match"}}
+    count_facts = {"body_bytes", "set_cookie_count", "location_count"}
+    boolean_facts = {"rp_cookie_present", "rp_cookie_path_match",
+        "redirect_origin_match", "redirect_path_match", "callback_state_match",
+        "callback_issuer_match", "authenticated_marker_match"}
+    allowed = facts_by_step.get(failure["step"], set())
+    valid = type(facts) is dict and bool(facts) and set(facts).issubset(allowed)
+    if valid:
+      for key, value in facts.items():
+        if key in count_facts:
+          valid = type(value) is int and 0 <= value <= (1048577 if key == "body_bytes" else 64)
+        elif key in boolean_facts:
+          valid = type(value) is bool
+        else:
+          valid = False
+        if not valid:
+          break
+    if valid:
+      failure["facts"] = dict(facts)
+    else:
+      failure = {"stage":"readiness-login", "step":"helper-execution",
+                 "category":"invalid-response"}
+  print(json.dumps({"readiness_login_failure":failure},
+      sort_keys=True,separators=(",",":")))
+  raise SystemExit(0)
+
+def req(path, *, method="GET", token=None, body=None, form=None,
+        expected=None, failure_step=None, failure_stage=None,
+        retry_connection_refused=False):
+  def fail_request(category, status=None):
+    if failure_stage == "readiness-login":
+      readiness_failure(failure_step, category, status)
+    if failure_step is not None:
+      admin_readback_failure(failure_step, category, status)
+    fail()
+
   headers = {}
   data = None
   if token:
@@ -37,28 +230,53 @@ def req(path, *, method="GET", token=None, body=None, form=None, expected=None):
       location = response.headers.get("Location")
   except urllib.error.HTTPError as error:
     status = error.code
-    raw = error.read(65537)
+    try:
+      raw = error.read(65537)
+    finally:
+      error.close()
     location = None
+  except urllib.error.URLError as error:
+    if retry_connection_refused and isinstance(error.reason, ConnectionRefusedError):
+      raise ConnectionRefusedError from None
+    category = ("remote-timeout" if isinstance(error.reason, TimeoutError)
+                else "transport-failed")
+    fail_request(category)
+  except TimeoutError:
+    fail_request("remote-timeout")
+  except OSError:
+    fail_request("transport-failed")
   except Exception:
-    fail()
-  if len(raw) > 65536 or status not in expected:
-    fail()
+    fail_request("request-failed")
+  if len(raw) > 65536:
+    fail_request("response-too-large")
+  if status not in expected:
+    if type(status) is int and 100 <= status <= 599:
+      fail_request("http-status", status)
+    fail_request("request-failed")
   if status in (200, 201):
     try:
       value = json.loads(raw.decode("utf-8")) if raw else None
     except Exception:
-      fail()
+      fail_request("invalid-json")
   else:
     value = None
   return status, value, location
 
-def token_once(client_id, secret):
+def token_once_with_status(client_id, secret, *, retry_connection_refused=False,
+                           failure_stage=None, failure_step="token-acquisition"):
   status, value, _ = req("/realms/master/protocol/openid-connect/token",
       method="POST", form={"grant_type":"client_credentials",
-      "client_id":client_id,"client_secret":secret}, expected=(200, 400, 401, 404, 503))
+      "client_id":client_id,"client_secret":secret},
+      expected=(200, 400, 401, 404, 503), failure_step=failure_step,
+      failure_stage=failure_stage,
+      retry_connection_refused=retry_connection_refused)
   if status == 200 and type(value) is dict and type(value.get("access_token")) is str:
-    return value["access_token"]
-  return None
+    return value["access_token"], status
+  return None, status
+
+def token_once(client_id, secret):
+  value, _status = token_once_with_status(client_id, secret)
+  return value
 
 def token(client_id, secret):
   for _ in range(60):
@@ -72,23 +290,29 @@ def derive_verifier_secret(bootstrap_secret):
   return hmac.new(bootstrap_secret.encode("utf-8"),
       ("issue74-verifier:" + RUN).encode("ascii"), hashlib.sha256).hexdigest()
 
-def exact_get(path, auth, expected_status=200):
-  status, value, _ = req(path, token=auth, expected=(200, 404))
+def exact_get(path, auth, expected_status=200, *, failure_step=None, failure_stage=None):
+  status, value, _ = req(path, token=auth, expected=(200, 404),
+      failure_step=failure_step, failure_stage=failure_stage)
   if status != expected_status:
+    if failure_step is not None and type(status) is int and 100 <= status <= 599:
+      if failure_stage == "readiness-login":
+        readiness_failure(failure_step, "http-status", status)
+      admin_readback_failure(failure_step, "http-status", status)
     fail()
   return value
 
+action = None
 try:
   config = json.loads(sys.stdin.buffer.read(32769).decode("utf-8"))
   if (type(config) is not dict
       or len(RUN) != 32 or any(ch not in "0123456789abcdef" for ch in RUN)):
     fail()
+  action = config.get("action", "configure")
   bootstrap_client = "keycloakctl-bootstrap-admin-" + RUN
   with open(SECRET_PATH, "rb") as source:
     bootstrap_secret = source.read(4097).decode("utf-8")
   if not bootstrap_secret or "\n" in bootstrap_secret or "\r" in bootstrap_secret:
     fail()
-  action = config.get("action", "configure")
   verifier_client = "keycloakctl-verifier-" + RUN
   derived_verifier_secret = derive_verifier_secret(bootstrap_secret)
   if action == "configure":
@@ -97,56 +321,102 @@ try:
   else:
     bootstrap_token = None
     verifier_token = None
-    for _ in range(60):
-      if bootstrap_token is None:
-        bootstrap_token = token_once(bootstrap_client, bootstrap_secret)
-      if verifier_token is None:
-        verifier_token = token_once(verifier_client, derived_verifier_secret)
-      if ((action == "teardown" and
-           (verifier_token is not None or bootstrap_token is not None))
-          or (action != "teardown" and
-              (bootstrap_token is not None or verifier_token is not None))):
-        break
-      time.sleep(1)
+    bootstrap_status = None
+    verifier_status = None
+    try:
+      for attempt in range(60):
+        if bootstrap_token is None:
+          try:
+            bootstrap_token, bootstrap_status = token_once_with_status(
+                bootstrap_client, bootstrap_secret,
+                failure_stage="readiness-login" if action == "readiness-login" else None,
+                failure_step="bootstrap-token" if action == "readiness-login" else "token-acquisition",
+                retry_connection_refused=action in ("inspect", "teardown"))
+          except ConnectionRefusedError:
+            # Podman running does not mean Keycloak is listening yet.
+            if attempt == 59:
+              admin_readback_failure("token-acquisition", "transport-failed")
+            time.sleep(1)
+            continue
+        if verifier_token is None:
+          verifier_token, verifier_status = token_once_with_status(
+              verifier_client, derived_verifier_secret)
+        if ((action == "teardown" and
+             (verifier_token is not None or bootstrap_token is not None))
+            or (action != "teardown" and
+                (bootstrap_token is not None or verifier_token is not None))):
+          break
+        time.sleep(1)
+    except SystemExit as error:
+      if type(error.code) is int and error.code == 0:
+        raise
+      if action == "inspect":
+        admin_readback_failure("token-acquisition", "request-failed")
+      raise
   if action == "readiness-login":
     if set(config) != {"action", "public_origin", "issuer", "client_id"}:
-      fail()
+      readiness_failure("input-validation", "invalid-input")
     public_origin, issuer, client_id = (config.get("public_origin"),
         config.get("issuer"), config.get("client_id"))
     if any(type(value) is not str or not value for value in
            (public_origin, issuer, client_id)):
-      fail()
-    # Synthetic credentials exist only in this helper process and the disposable
-    # realm. Never print, serialize, or persist them outside the password hash.
+      readiness_failure("input-validation", "invalid-input")
+    # Synthetic credentials stay inside this helper and the disposable realm.
     import secrets
     username = "issue74-" + secrets.token_hex(16)
     password = secrets.token_urlsafe(48)
-    bootstrap_token = token(bootstrap_client, bootstrap_secret)
+    if bootstrap_token is None:
+      readiness_failure("bootstrap-token", "credential-unavailable", bootstrap_status)
     realm_name = "r-" + RUN
     realm = exact_get("/admin/realms/" + urllib.parse.quote(realm_name, safe="/"),
-        bootstrap_token)
+        bootstrap_token, failure_step="realm-readback", failure_stage="readiness-login")
     if (type(realm) is not dict or realm.get("realm") != realm_name
         or (realm.get("attributes") or {}).get("io.decent.lifecycle.run-id") != RUN):
-      fail()
+      readiness_failure("realm-readback", "invalid-response")
     _status, _value, location = req("/admin/realms/" +
         urllib.parse.quote(realm_name, safe="/") + "/users",
         method="POST", token=bootstrap_token,
-        body={"username":username,"enabled":True,"emailVerified":True},
-        expected=(201,))
+        body={"username":username,"firstName":"Readiness","lastName":"Probe",
+              "email":username+"@readiness.invalid","enabled":True,
+              "emailVerified":True},
+        expected=(201,), failure_step="user-create", failure_stage="readiness-login")
     if type(location) is not str or not location.rsplit("/", 1)[-1]:
-      fail()
+      readiness_failure("user-create-response", "invalid-response")
     user_id = location.rsplit("/", 1)[-1]
+    user_url = "/admin/realms/" + urllib.parse.quote(realm_name, safe="/") + "/users/" + urllib.parse.quote(user_id, safe="")
     try:
-      req("/admin/realms/" + urllib.parse.quote(realm_name, safe="/") +
-          "/users/" + urllib.parse.quote(user_id, safe="") + "/reset-password",
-          method="PUT", token=bootstrap_token,
+      req(user_url + "/reset-password", method="PUT", token=bootstrap_token,
           body={"type":"password","value":password,"temporary":False},
-          expected=(204,))
-      from issue74_readiness import run_login
-      if run_login(public_origin, issuer, client_id, username, password) != {"status":"authenticated"}:
-        fail()
+          expected=(204,), failure_step="password-reset", failure_stage="readiness-login")
+      created_user = exact_get(user_url, bootstrap_token,
+          failure_step="user-readback", failure_stage="readiness-login")
+      if type(created_user) is not dict or created_user.get("id") != user_id:
+        readiness_failure("user-readback", "invalid-response")
+      required_actions = created_user.get("requiredActions", [])
+      if type(required_actions) is not list:
+        readiness_failure("required-actions-readback", "invalid-response")
+      if required_actions:
+        req(user_url, method="PUT", token=bootstrap_token,
+            body={"id": user_id, "requiredActions": []}, expected=(204,),
+            failure_step="required-actions-clear", failure_stage="readiness-login")
+        created_user = exact_get(user_url, bootstrap_token,
+            failure_step="required-actions-readback", failure_stage="readiness-login")
+        if (type(created_user) is not dict or created_user.get("id") != user_id
+            or created_user.get("requiredActions")):
+          readiness_failure("required-actions-readback", "invalid-response")
+      from issue74_readiness import ReadinessFlowError, run_login
+      try:
+        result = run_login(public_origin, issuer, client_id, username, password)
+      except ReadinessFlowError as error:
+        readiness_failure(error.step, error.category, error.status, error.facts)
+      except Exception:
+        readiness_failure("helper-execution", "helper-execution-failed")
+      if result != {"status":"authenticated"}:
+        readiness_failure("result-validation", "invalid-response")
+    except SystemExit:
+      raise
     except Exception:
-      fail()
+      readiness_failure("helper-execution", "helper-execution-failed")
     print('{"status":"authenticated"}')
     raise SystemExit(0)
   if action == "inspect":
@@ -154,22 +424,28 @@ try:
       fail()
     auth_token = bootstrap_token or verifier_token
     if auth_token is None:
-      fail()
+      statuses = {key: value for key, value in (
+          ("bootstrap_status", bootstrap_status),
+          ("verifier_status", verifier_status))
+          if type(value) is int and 100 <= value <= 599}
+      admin_readback_failure("token-acquisition", "credential-unavailable",
+                             statuses=statuses)
     query = urllib.parse.urlencode({"clientId": bootstrap_client})
     status, matches, _ = req("/admin/realms/master/clients?" + query,
-        token=auth_token, expected=(200,))
+        token=auth_token, expected=(200,), failure_step="client-query")
     if type(matches) is not list or len(matches) > 1:
-      fail()
+      admin_readback_failure("client-query", "invalid-response")
     if not matches:
       print("null")
       raise SystemExit(0)
     client_id = matches[0].get("id")
     if type(client_id) is not str or not client_id:
-      fail()
+      admin_readback_failure("client-query", "invalid-response")
     status, user, _ = req("/admin/realms/master/clients/" + client_id +
-        "/service-account-user", token=auth_token, expected=(200,))
+        "/service-account-user", token=auth_token, expected=(200,),
+        failure_step="service-account-user-query")
     if type(user) is not dict or type(user.get("id")) is not str or not user["id"]:
-      fail()
+      admin_readback_failure("service-account-user-query", "invalid-response")
     print(json.dumps({"client_id":bootstrap_client,"client_resource_id":client_id,
         "user_id":user["id"]}, sort_keys=True, separators=(",",":")))
     raise SystemExit(0)
@@ -278,13 +554,16 @@ try:
   if type(service_user) is not dict or type(service_user.get("id")) is not str:
     fail()
   verifier_user_id = service_user["id"]
+  # Keycloak installs master-realm in master; realm-management is for non-master realms.
+  management_client = "master-realm"
   status, management, _ = req("/admin/realms/master/clients?"+
-      urllib.parse.urlencode({"clientId":"realm-management"}),
+      urllib.parse.urlencode({"clientId":management_client}),
       token=bootstrap_token, expected=(200,))
-  if type(management) is not list or len(management) != 1:
+  if (type(management) is not list or len(management) != 1
+      or type(management[0]) is not dict or management[0].get("clientId") != management_client):
     fail()
   management_id = management[0].get("id")
-  if type(management_id) is not str:
+  if type(management_id) is not str or not management_id:
     fail()
   roles = []
   for role_name in ("view-clients", "view-users"):
@@ -353,6 +632,8 @@ try:
 except SystemExit:
   raise
 except Exception:
+  if action == "readiness-login":
+    readiness_failure("helper-execution", "helper-execution-failed")
   fail()
 '''
 
@@ -360,10 +641,11 @@ except Exception:
 def admin_rest_argv(*, network_id: str, image_id: str, secret_name: str,
                     run_id: str) -> list[str]:
   """Construct the one-shot helper invocation without embedding credentials."""
+  from scripts import keycloakctl_bootstrap_secret
   if (type(network_id) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", network_id) is None
       or type(image_id) is not str or re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None
       or type(run_id) is not str or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
-      or secret_name != "issue74-bootstrap-admin"):
+      or secret_name != keycloakctl_bootstrap_secret.secret_name(run_id)):
     raise ValueError("invalid helper invocation")
   return ["podman", "run", "--pull=never", "--rm", "--interactive",
       "--network", network_id, "--secret",

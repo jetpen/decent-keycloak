@@ -7,6 +7,8 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
+from scripts import keycloakctl_bootstrap_secret
+
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "config/keycloakctl/issue74-deployment-resources.schema.json"
 RUN_RE = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -65,16 +67,19 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
       if identifier in identifiers:
         raise ValueError
       identifiers.add(identifier)
-    if record["schema_version"] in (2, 3):
+    if record["schema_version"] in (2, 3, 4, 5):
       intent = json.loads(intent_raw.decode("utf-8"))
       if type(intent) is not dict:
         raise ValueError
       from scripts import keycloakctl_cli
       keycloakctl_cli.validate_run_intent_document(intent)
-      expected_intent_version = 5 if record["schema_version"] == 2 else 6
+      expected_intent_version = {2: 5, 3: 6, 4: 7, 5: 8}[record["schema_version"]]
       if (type(intent.get("schema_version")) is not int
           or intent["schema_version"] != expected_intent_version
-          or intent.get("helper_jar_sha256") != record["helper_jar_sha256"]):
+          or (record["schema_version"] in (2, 3)
+              and intent.get("helper_jar_sha256") != record.get("helper_jar_sha256"))
+          or (record["schema_version"] in (4, 5)
+              and "helper_jar_sha256" in intent)):
         raise ValueError
       sources = {entry["name"]: entry["sha256"] for entry in record["config_sources"]}
       derived = {entry["kind"]: entry for entry in record["derived_configs"]}
@@ -113,13 +118,20 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
           "keycloak-container": 1, "rp-container": 1,
           "realm": 1, "client": 1, "temporary-admin-account": 1,
           "verifier-principal": 1, "published-endpoint": 2, "podman-secret": 1})
-      if record["schema_version"] == 3:
+      if record["schema_version"] == 5:
+        expected_roles["published-endpoint"] = 1
+      if record["schema_version"] in (3, 4):
         expected_roles.update({"caddy-container": 1, "caddy-config": 2,
+                               "tls-material-mount": 2})
+      elif record["schema_version"] == 5:
+        expected_roles.update({"caddy-container": 1, "caddy-config": 1,
                                "tls-material-mount": 2})
       target = intent.get("target")
       expected_endpoints = {"public-keycloak": 18080, "public-rp": 18081}
-      if record["schema_version"] == 3:
+      if record["schema_version"] in (3, 4):
         expected_endpoints = {"assetlinks-endpoint": 443, "service-endpoint": 8443}
+      elif record["schema_version"] == 5:
+        expected_endpoints = {"service-endpoint": 8443}
       common_invalid = (
           type(target) is not dict or type(target.get("ip_address")) is not str
           or Counter(item["kind"] for item in resources) != expected_roles
@@ -145,11 +157,11 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
           or {item["resource_id"]: item.get("port") for item in endpoints} != expected_endpoints
           or any(item.get("address") != target["ip_address"] for item in endpoints)
           or len(podman_secrets) != 1
-          or podman_secrets[0].get("secret_name") != "issue74-bootstrap-admin"
-          or podman_secrets[0]["resource_id"] != "issue74-bootstrap-admin")
+          or podman_secrets[0].get("secret_name") != keycloakctl_bootstrap_secret.secret_name(run_id)
+          or podman_secrets[0]["resource_id"] != keycloakctl_bootstrap_secret.secret_name(run_id))
       if common_invalid:
         raise ValueError
-      if record["schema_version"] == 3:
+      if record["schema_version"] in (3, 4, 5):
         topology = intent["run_topology"]
         caddy_containers = [item for item in resources if item["kind"] == "caddy-container"]
         caddy_configs = [item for item in resources if item["kind"] == "caddy-config"]
@@ -161,15 +173,19 @@ def validate_record(record: object, run_id: str, intent_raw: bytes) -> bool:
         }
         expected_configs = {
             "caddyfile": (base_path + "/Caddyfile", intent.get("caddyfile_sha256")),
-            "assetlinks": (base_path + "/assetlinks.json", intent.get("assetlinks_sha256")),
         }
+        if record["schema_version"] in (3, 4):
+          expected_configs["assetlinks"] = (base_path + "/assetlinks.json", intent.get("assetlinks_sha256"))
         actual_configs = {item.get("resource_id"): item for item in caddy_configs}
         expected_tls_sources = {
             "caddy-tls-cert": intent["caddy_tls"]["certificate_ref"],
             "caddy-tls-key": intent["caddy_tls"]["private_key_ref"],
         }
         if (record.get("caddyfile_sha256") != intent.get("caddyfile_sha256")
-            or record.get("assetlinks_sha256") != intent.get("assetlinks_sha256")
+            or (record["schema_version"] != 5 and
+                record.get("assetlinks_sha256") != intent.get("assetlinks_sha256"))
+            or (record["schema_version"] == 5 and
+                record.get("assetlinks_dependency") != intent.get("assetlinks_dependency"))
             or record.get("caddy_tls") != intent.get("caddy_tls")
             or record.get("run_topology") != topology
             or topology.get("caddy", {}).get("host_ip") != target["ip_address"]

@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "keycloakctl non-secret configuration (versions 1, 2, and 3)",
+  "title": "keycloakctl non-secret configuration (versions 1, 2, 3, and 4)",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "profile", "engine"],
   "properties": {
-    "version": {"type": "integer", "enum": [1, 2, 3]},
+    "version": {"type": "integer", "enum": [1, 2, 3, 4]},
     "profile": {"enum": ["dev", "ci", "readiness", "qualification"]},
     "engine": {"enum": ["podman", "docker"]},
     "remote": {
@@ -59,8 +59,19 @@
         },
         "assetlinks_sha256": {
           "type": "string",
-          "description": "Version 3 only. Expected SHA-256 of the exact redirect-free Asset Links response body.",
+          "description": "Version 3 and 4 only. Expected SHA-256 of the exact redirect-free Asset Links response body.",
           "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+        },
+        "assetlinks_dependency": {
+          "type": "object",
+          "description": "Version 4 only. Persistent host-owned Tailscale Serve is a read-only dependency; run-owned Caddy must not own the Asset Links route.",
+          "additionalProperties": false,
+          "required": ["owner", "mode", "run_owned_caddy"],
+          "properties": {
+            "owner": {"const": "host-tailscale-serve"},
+            "mode": {"const": "persistent-read-only"},
+            "run_owned_caddy": {"const": "forbidden"}
+          }
         },
         "route_attested": {
           "type": "boolean",
@@ -74,7 +85,8 @@
       "if": {"properties": {"version": {"const": 1}}, "required": ["version"]},
       "then": {"properties": {"remote": {"not": {"anyOf": [
         {"required": ["proxy_topology"]}, {"required": ["assetlinks_origin"]},
-        {"required": ["assetlinks_sha256"]}
+        {"required": ["assetlinks_sha256"]},
+        {"required": ["assetlinks_dependency"]}
       ]}}}}
     },
     {
@@ -83,7 +95,8 @@
         "required": ["proxy_topology"],
         "not": {"anyOf": [
           {"required": ["assetlinks_origin"]},
-          {"required": ["assetlinks_sha256"]}
+          {"required": ["assetlinks_sha256"]},
+          {"required": ["assetlinks_dependency"]}
         ]}
       }}}
     },
@@ -94,6 +107,7 @@
         "properties": {"remote": {
           "required": ["proxy_topology", "public_origin", "rp_public_origin",
                        "assetlinks_origin", "assetlinks_sha256"],
+          "not": {"required": ["assetlinks_dependency"]},
           "properties": {
             "public_origin": {
               "description": "For version 3, the service origin must use HTTPS port 8443. The standalone schema validates each role's port; keycloakctl enforces exact service/RP equality and the shared hostname across both origins.",
@@ -107,6 +121,34 @@
                 {"$ref": "#/properties/remote/properties/rp_public_origin"},
                 {"pattern": ":8443(?![\\s\\S])"}
               ]
+            }
+          }
+        }}
+      }
+    },
+    {
+      "if": {"properties": {"version": {"const": 4}}, "required": ["version"]},
+      "then": {
+        "required": ["remote"],
+        "properties": {"remote": {
+          "required": ["proxy_topology", "public_origin", "rp_public_origin",
+                       "assetlinks_origin", "assetlinks_sha256", "assetlinks_dependency"],
+          "properties": {
+            "public_origin": {
+              "allOf": [
+                {"$ref": "#/properties/remote/properties/public_origin"},
+                {"pattern": ":8443(?![\\s\\S])"}
+              ]
+            },
+            "rp_public_origin": {
+              "allOf": [
+                {"$ref": "#/properties/remote/properties/rp_public_origin"},
+                {"pattern": ":8443(?![\\s\\S])"}
+              ]
+            },
+            "assetlinks_dependency": {
+              "const": {"owner": "host-tailscale-serve",
+                         "mode": "persistent-read-only", "run_owned_caddy": "forbidden"}
             }
           }
         }}

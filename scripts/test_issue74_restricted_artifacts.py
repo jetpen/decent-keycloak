@@ -4,6 +4,7 @@ from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 import io
+import copy
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from scripts import issue74_restricted_artifacts as restricted
 from scripts import issue74_caddyfile
+from scripts import issue74_remote_adapter
 from scripts import keycloakctl_cli
 
 
@@ -139,6 +141,20 @@ class RestrictedArtifactTests(unittest.TestCase):
     self.assertEqual(self.realm_raw, result.realm_bytes)
     self.assertEqual(self.client_raw, result.oidc_client_bytes)
 
+  def test_configure_adapter_returns_exact_bytes_from_real_restricted_store(self):
+    run_id = "a" * 32
+    adapter = issue74_remote_adapter.TailscalePodmanAdapter(
+        target={"tailscale_node_id": "node-123", "dns_name": "target.example.ts.net",
+                "ip_address": "100.64.0.2", "os_account": "runner"},
+        run_id=run_id, provider_image_id="sha256:" + "1" * 64,
+        rp_fixture_image_id="sha256:" + "2" * 64,
+        baseline_raw=keycloakctl_cli.canonical_json(self.baseline))
+    for name, expected in (("realm-source", self.realm_raw), ("client-source", self.client_raw)):
+      with self.subTest(name=name):
+        self.assertEqual(expected, adapter.owner_artifact_bytes(name, self.root, run_id))
+        self.assertEqual(sha256(expected).hexdigest(),
+                         adapter.owner_artifact_sha256(name, self.root, run_id))
+
   def test_explicit_reader_rejects_non_v3_and_malformed_reference_pairs_before_store_access(self):
     cases = []
     for version in (1, 2):
@@ -189,6 +205,17 @@ class RestrictedArtifactTests(unittest.TestCase):
           restricted, "_open_store", side_effect=AssertionError("opened store for invalid route policy")):
         with self.assertRaises(restricted.Rejected):
           restricted.load_restricted_configs(candidate)
+
+  def test_v4_baseline_policy_is_8443_only_while_v3_remains_unchanged(self):
+    baseline = fixture_baseline()
+    candidate = copy.deepcopy(baseline)
+    candidate.update(schema_version=4)
+    candidate["caddy_policy"]["published_ports"] = [8443]
+    restricted._validate_baseline_config_inputs(candidate)
+    candidate["caddy_policy"]["published_ports"] = [443, 8443]
+    with self.assertRaises(ValueError):
+      restricted._validate_baseline_config_inputs(candidate)
+    self.assertEqual([443, 8443], baseline["caddy_policy"]["published_ports"])
 
   def test_canonical_baseline_schema_is_v3_and_config_refs_are_closed_pairs(self):
     import jsonschema

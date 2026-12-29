@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +19,8 @@ LOCK_PATH = ROOT / "container/resolver-runtime.lock.json"
 RUNTIME_REQUIREMENTS = ROOT / "container/resolver-requirements.lock.txt"
 REGISTRY_CONSTRAINTS = ROOT / "container/registry-lock-constraints.txt"
 SOURCE_NAMES = ("identity", "registry")
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_SOCKET_TIMEOUT_SECONDS = 20
 
 
 def sha256(path: Path) -> str:
@@ -162,11 +165,28 @@ def _download_verified(url: str, destination: Path, expected_sha256: str, *,
     raise RuntimeError(f"locked binary dependency source is invalid: {destination.name}")
   request = urllib.request.Request(url, headers={"User-Agent": "decent-keycloak-resolver-dependencies/1"})
   opener = urllib.request.build_opener(_SameHostRedirect())
+  for _ in range(DOWNLOAD_ATTEMPTS):
+    try:
+      _download_verified_once(opener, request, destination, expected_sha256,
+                              host=host, path_prefix=path_prefix)
+      return
+    except TimeoutError:
+      pass
+    except urllib.error.URLError as error:
+      if not isinstance(error.reason, TimeoutError):
+        raise
+  raise RuntimeError(f"binary dependency download timed out: {destination.name}")
+
+
+def _download_verified_once(opener, request: urllib.request.Request, destination: Path,
+    expected_sha256: str, *, host: str, path_prefix: str) -> None:
+  from verify_resolver_runtime_inputs import _valid_source_url
+
   temporary = destination.with_name(destination.name + ".part")
   digest = hashlib.sha256()
   total = 0
   try:
-    with opener.open(request, timeout=90) as response, temporary.open("xb") as output:
+    with opener.open(request, timeout=DOWNLOAD_SOCKET_TIMEOUT_SECONDS) as response, temporary.open("xb") as output:
       final_url = response.geturl()
       if not _valid_source_url(final_url, host=host, filename=destination.name, path_prefix=path_prefix):
         raise RuntimeError(f"binary dependency redirected to an untrusted source: {destination.name}")
